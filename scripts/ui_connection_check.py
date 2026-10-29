@@ -73,12 +73,18 @@ class Driver:
     def click_button(self, text: str) -> bool:
         # 用 textContent 而不是 innerText：面板收起时按钮仍在 DOM 里但不可见，
         # innerText 会返回空串，导致"找不到按钮"的假失败。
-        return bool(
-            self.js(
-                "(() => {const b=[...document.querySelectorAll('button')].find("
-                f"e=>e.textContent.trim()==={text!r}); if(!b) return false; b.click(); return true;}})()"
-            )
+        #
+        # 为什么要重试：Streamlit 每次 rerun 会先渲染骨架占位（那时按钮 textContent 是空串），
+        # 再过一帧才换成真按钮。上一版只查一次，恰好在骨架期就报"找不到按钮"。
+        expr = (
+            "(() => {const b=[...document.querySelectorAll('button')].find("
+            f"e=>e.textContent.trim()==={text!r}); if(!b) return false; b.click(); return true;}})()"
         )
+        for _ in range(40):
+            if self.js(expr):
+                return True
+            time.sleep(0.1)
+        return False
 
 
 def main() -> int:

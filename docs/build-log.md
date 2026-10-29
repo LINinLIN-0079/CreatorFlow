@@ -545,3 +545,43 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 1. **"能切换模型"必须是拉清单，不是写死几个名字**：写死的那一刻就注定了用户手里的新模型用不上。
 2. **CHECK 约束的迁移要一次做对**：SQLite 只能重建表，所以迁移函数必须复制数据 + 复核外键，且新表 DDL 从 schema.sql 抠出来，别手抄。
 3. **新入口要提供"关闭时也能用"的路径**：检索默认 `none`，界面就说"粘贴资料照样跑"——否则没配 API 的人会以为功能坏了。
+
+---
+
+## P5 补记四 · 在浏览器里真的点一遍（模型切换 / 读图 / 检索）
+
+### 为什么补这一遍
+
+单元用例是 AppTest（进程内、无浏览器、无渲染），它能证明"状态转对了"，但不能证明"按钮看得见、点得动、文字没被挤成省略号"。这一轮补的是后者。
+
+### 工具与坑
+
+- 复用 `scripts/ui_connection_check.py` 的 `Driver`（CDP：`Runtime.evaluate` + `Page.captureScreenshot`），临时脚本放 `build/cdp_*.py`。
+- **坑 1（真的浪费了两轮）**：`click_button()` 精确匹配 `textContent.trim() === text`，但 Streamlit 每次 rerun 会先渲染一帧骨架占位（按钮 textContent 是空串），恰好在那一帧调用就会报"找不到按钮"——而同一时刻手工 `querySelectorAll` 又能列出按钮。修法：`click_button()` 改成 40×100ms 轮询，找到才点。
+- **坑 2**：`Page.reload` 后立刻断言会读到**半渲染**的页面（selectbox/dataframe 是空白灰框）。必须 `wait("document.body.textContent.includes('主模型')")` 再等 1s。
+- **坑 3**：`Driver.shot()` 返回的路径不带 `.png` 后缀，直接喂给 `read_image` 会报"二进制文件"。
+
+### 真的验到了什么（截图在 `build/ui-test/`）
+
+| 步骤 | 结果 | 证据 |
+|---|---|---|
+| 侧栏面板 | `主模型（生成用）` / `视觉模型（读图用）` / `联网检索` / `检索服务` / `刷新模型` 全部可见 | `22-panel-models-ready.png` |
+| ① 页新入口 | `🖼 导入图片（AI 读图成资料）`、`🔎 联网检索候选资料（勾选后入库）` | `21-page1-image-search.png` |
+| 不填 key 点「刷新模型」 | 提示「先填密钥，才能拉取该服务商的模型清单。」 | `23-refresh-model-no-key` |
+| 填假 key 点「应用」 | 侧栏与页头同时变 `live`（密钥来自本次会话） | `24-refresh-model-auth-error.png` |
+| 填假 key 点「刷新模型」 | **真的发出了 GET /models**，返回 `HTTP 401`，界面显示「拉取模型列表失败（HTTP 401）；可以直接手填模型名。」没有崩 | `24-…png`、`25-…png` |
+| 「清除」 | 回到 `mock（未配置密钥）`，页头横幅恢复离线样式 | 脚本断言 |
+
+### 顺手修的一个可见问题
+
+四个按钮放在 `st.columns(4)` 里，侧栏宽度不够，中文标签被截成「应…」「测…」「刷…」「清…」（截图 `25-…png` 就是这个状态）。改成两行两列后标签完整（截图 `26-panel-buttons-two-rows.png`）。
+
+**教训**：紧凑容器里放中文按钮，按"列数"排版就要按"最窄可用宽度"验一遍，`width="stretch"` 不会自动换行。
+
+### 仍然没有验的（只有真 key 能验）
+
+1. 真实 `/models` 返回哪些 id；
+2. 哪个模型真的吃 `image_url`（Flash 系列按用户说明应该是）；
+3. DeepSeek 检索端点的真实路径与返回形状。
+
+这三条在界面上都留了手填/换服务/换模型的出口，失败会给出中文原因而不是崩。

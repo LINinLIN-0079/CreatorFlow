@@ -327,9 +327,12 @@ def render_panel(base: Settings, effective: Settings) -> None:
                 placeholder="留空用服务的默认地址",
             )
 
-        col_apply, col_test, col_refresh, col_clear = st.columns(4)
+        # 侧栏很窄，四个按钮挤在一行会把中文标签截成"应…/测…"（用户实测反馈过这个问题）。
+        # 拆成两行两列，每个按钮约半个侧栏宽，中文标签能完整显示。
+        col_apply, col_test = st.columns(2)
         col_apply.form_submit_button("应用", type="primary", width="stretch", on_click=_apply)
         test_clicked = col_test.form_submit_button("测试连接", width="stretch")
+        col_refresh, col_clear = st.columns(2)
         refresh_clicked = col_refresh.form_submit_button("刷新模型", width="stretch")
         clear_clicked = col_clear.form_submit_button("清除", width="stretch", on_click=clear_session)
 
