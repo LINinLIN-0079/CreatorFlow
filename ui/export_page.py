@@ -61,7 +61,7 @@ def _export_tab(repo, project_id: str, settings: Settings) -> None:
         clicked = st.button("生成 Markdown 导出", type="primary")
     with right:
         st.caption(
-            "导出内容 = 策略 + 两类内容 + 来源清单 + 待核实清单 + 审核记录。"
+            "导出内容 = 策略 + 已生成的内容（脚本 / 口播文案 / 社交文案）+ 来源清单 + 待核实清单 + 审核记录。"
             "文件名形如 `prj_xxx_20261029-1233_s1-v1-p1.md`。"
         )
 

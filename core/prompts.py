@@ -57,6 +57,10 @@ CONTENT_TYPE_HINTS: dict[ContentType, str] = {
         "口播（vo）、屏幕文字（on_screen）与时长（duration_s，秒）。"
     ),
     ContentType.social_post: "产出可直接发布的一条社交平台文案：标题 + 正文 + 话题标签（hashtags）。",
+    ContentType.video_copy: (
+        "产出短视频的配套口播文案：按分镜顺序给出一段段能直接念的稿子（speech），"
+        "每段标出对应镜号与大致时长；句子要短、能一口气念完，不要写画面描述。"
+    ),
 }
 
 _SYSTEM_COMMON = """你是中文传播策划助手，为一个地方文化 / 文旅 / 文创项目设计可执行、可核对的传播内容。
@@ -247,6 +251,7 @@ _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("strategy", "strategy_v1", STRATEGY_SYSTEM, _STRATEGY_USER),
     PromptSpec("video_script", "video_script_v1", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("social_post", "social_post_v1", CONTENT_SYSTEM, _CONTENT_USER),
+    PromptSpec("video_copy", "video_copy_v1", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("claim_repair", "claim_repair_v1", REPAIR_SYSTEM, _REPAIR_USER),
     PromptSpec("research_plan", "research_plan_v1", _RESEARCH_PLAN_SYSTEM, _RESEARCH_PLAN_USER),
     PromptSpec(
@@ -289,7 +294,7 @@ class PromptRegistry:
         extra: dict[str, str] | None = None,
     ) -> list[Message]:
         spec = self.spec(module)
-        if module in ("video_script", "social_post") and content_type is None:
+        if module in ("video_script", "social_post", "video_copy") and content_type is None:
             content_type = ContentType(module)
         variables = {
             "project_name": project.name,
@@ -339,6 +344,12 @@ class PromptRegistry:
             )
         if content_type is ContentType.social_post:
             return 'structured_sections 必须是 {"hashtags": ["#话题1", "#话题2"]}。'
+        if content_type is ContentType.video_copy:
+            return (
+                'structured_sections 必须是 {"segments": [{"no": 1, "speech": "…", '
+                '"duration_s": 8, "shot_no": 1}]}，segments 至少 3 段，'
+                "每段的 shot_no 要与视频脚本的分镜号对应。"
+            )
         return ""
 
 

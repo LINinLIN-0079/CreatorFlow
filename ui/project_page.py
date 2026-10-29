@@ -410,6 +410,77 @@ def _research_panel(settings: Settings, repo, project, sources) -> None:
             st.rerun()
 
 
+_SOURCE_ZH = {
+    "user_provided": "手工录入",
+    "image_analysis": "图片读图",
+    "web_search": "联网检索",
+    "other": "其它",
+}
+
+
+def _source_detail(repo, project_id: str, sources: list[SourceDocument]) -> None:
+    """看某条资料的全文，改它，或者删掉。
+
+    改正文时不悄悄改：`repo.update_source()` 会把这条资料的「已验证」关联清空，
+    受影响的主张会退回待核实——改资料就得重审，这是刻意的。
+    """
+    labels = [f"{item.source_id} · {item.title}" for item in sources]
+    picked = st.selectbox("选一条资料", labels, key=f"cf_src_pick_{project_id}")
+    source = sources[labels.index(picked)]
+    st.caption(
+        f"来源类型：{_SOURCE_ZH.get(str(source.source_type), source.source_type)} · "
+        f"{len(source.content)} 字 · "
+        + ("**演示数据（虚构）**" if source.is_demo_data else "真实资料")
+    )
+    title = st.text_input(
+        "标题", value=source.title, key=f"cf_src_title_{project_id}_{source.source_id}"
+    )
+    content = st.text_area(
+        "正文",
+        value=source.content,
+        height=240,
+        key=f"cf_src_body_{project_id}_{source.source_id}",
+        help="改完正文保存后，引用这条资料的句子会重新回到「待核实」——因为支持它的内容变了。",
+    )
+    left, right = st.columns([1, 1])
+    if left.button(
+        "保存修改",
+        type="primary",
+        key=f"cf_src_save_{project_id}_{source.source_id}",
+    ):
+        try:
+            updated = repo.update_source(
+                project_id, source.source_id, title=title, content=content
+            )
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"保存失败：{exc}")
+        else:
+            if updated is None:
+                st.error("这条资料已经不在了，刷新页面再试。")
+            else:
+                if content != source.content:
+                    st.success(
+                        "已保存。正文变了，引用它的「已验证」关联已清空——"
+                        "相关句子需要重新确认来源。"
+                    )
+                else:
+                    st.success("已保存。")
+                st.rerun()
+    confirm = right.checkbox(
+        "确认删除", key=f"cf_src_del_ok_{project_id}_{source.source_id}"
+    )
+    if right.button(
+        "删除这条资料",
+        key=f"cf_src_del_{project_id}_{source.source_id}",
+        disabled=not confirm,
+    ):
+        if repo.delete_source(project_id, source.source_id):
+            st.warning("已删除。引用它的句子会失去来源，需要在审核页重新确认。")
+            st.rerun()
+        else:
+            st.error("删除失败：这条资料可能已经被删了。")
+
+
 def _render_project(repo, project, settings: Settings) -> None:
     st.subheader(f"当前项目：{project.name}")
     st.caption(
@@ -454,6 +525,10 @@ def _render_project(repo, project, settings: Settings) -> None:
 
     with st.expander("＋ 添加一条资料", expanded=not sources):
         _source_form(repo, project.id)
+
+    if sources:
+        with st.expander("📄 查看 / 修改某条资料", expanded=False):
+            _source_detail(repo, project.id, sources)
 
     with st.expander("🖼 导入图片（AI 读图成资料）", expanded=False):
         _image_panel(settings, repo, project.id)

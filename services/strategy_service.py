@@ -49,9 +49,25 @@ def generate_strategy(
     repo,
     llm: LLMClient,
     force_new_version: bool = True,
+    source_ids: list[str] | None = None,
 ) -> StrategyRun:
+    """生成一版策略。
+
+    `source_ids` 为空表示用全部资料；给了就只喂这几条——模型看不到的资料，
+    它也不可能引用，这是"这次只用新拿到的那几条"的实现方式。
+    """
     project = repo.get_project(project_id)
     sources = repo.list_sources(project_id)
+    if source_ids:
+        wanted = [str(sid) for sid in source_ids]
+        allowed = set(wanted)
+        known = {item.source_id for item in sources}
+        missing = [sid for sid in wanted if sid not in known]
+        if missing:
+            raise ServiceError(
+                "这几条资料已经不在了：" + "、".join(missing) + "。刷新页面重新选择。"
+            )
+        sources = [item for item in sources if item.source_id in allowed]
     preflight(project, sources)
 
     latest = repo.latest_strategy(project_id)

@@ -220,6 +220,10 @@ class ContentDraft(_Base):
             shots = self.structured_sections.get("shots")
             if not isinstance(shots, list) or not shots:
                 raise ValueError("短视频脚本必须包含非空的 structured_sections['shots']")
+        if self.content_type is ContentType.video_copy:
+            segments = self.structured_sections.get("segments")
+            if not isinstance(segments, list) or not segments:
+                raise ValueError("视频文案必须包含非空的 structured_sections['segments']")
         return self
 
 

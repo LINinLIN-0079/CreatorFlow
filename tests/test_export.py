@@ -99,7 +99,7 @@ def test_待核实清单只含待核实项(repo, project, sources, tmp_path):
     repo.set_claim_status(claims[2].id, ReviewStatus.rejected)
 
     doc = export_service.build_markdown(project.id, repo=repo)
-    section = doc.markdown[doc.markdown.index("## 5 待核实清单"):]
+    section = doc.markdown[doc.markdown.index("## 6 待核实清单"):]
 
     assert "待核实的说法" in section
     assert "已确认的说法" not in section
@@ -265,7 +265,7 @@ def test_分镜与话题标签各自渲染(repo, project, sources):
 
     assert "### 2.3 分镜" in doc.markdown
     assert "古镇航拍" in doc.markdown
-    assert "### 3.3 话题标签" in doc.markdown
+    assert "### 4.3 话题标签" in doc.markdown
     assert "#淄博 #周边游" in doc.markdown
 
 
@@ -287,6 +287,6 @@ def test_有审核事件时导出不崩且记录状态变化(repo) -> None:
 
     doc = export_service.build_markdown(project.id, repo=repo)
     assert "待核实" in doc.markdown
-    section = doc.markdown[doc.markdown.index("## 6 审核记录") :]
+    section = doc.markdown[doc.markdown.index("## 7 审核记录") :]
     assert "待核实 → 已人工确认" in section
     assert "local_user" in section

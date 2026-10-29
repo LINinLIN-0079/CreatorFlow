@@ -20,6 +20,7 @@ from services.strategy_service import ServiceError, preflight
 MODULE_BY_TYPE: dict[ContentType, str] = {
     ContentType.short_video_script: "video_script",
     ContentType.social_post: "social_post",
+    ContentType.video_copy: "video_copy",
 }
 
 

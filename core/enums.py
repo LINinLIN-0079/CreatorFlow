@@ -25,6 +25,9 @@ class ProjectType(StrEnum):
 class ContentType(StrEnum):
     short_video_script = "short_video_script"
     social_post = "social_post"
+    # 短视频的配套口播文案：一段一段能直接念的稿子，跟分镜一一对应。
+    # 单列一类而不是塞进脚本里，是为了让它自己走一遍来源校验与人工审核。
+    video_copy = "video_copy"
 
 
 class ReviewStatus(StrEnum):

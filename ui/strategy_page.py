@@ -86,6 +86,33 @@ def render(settings: Settings) -> None:
     sources = repo.list_sources(project_id)
     st.caption(f"当前项目：**{project.name}** · 资料 {len(sources)} 条")
 
+    # 选资料：默认全选（多数情况就是全用），但允许这次只用其中几条——
+    # 比如新拿到的两三条资料要单独试一版，不想让旧资料把方向带偏。
+    by_id = {item.source_id: item for item in sources}
+    chosen: list[str] = []
+    if sources:
+        labels = {
+            item.source_id: f"{item.source_id} · {item.title}"
+            + ("（演示）" if item.is_demo_data else "")
+            for item in sources
+        }
+        chosen = st.multiselect(
+            "这次用哪些资料",
+            options=[item.source_id for item in sources],
+            default=[item.source_id for item in sources],
+            format_func=lambda sid: labels.get(sid, sid),
+            key=f"cf_strategy_sources_{project_id}",
+            help="只喂给模型的资料会被当成「本次的事实边界」；没选的资料它看不到，也就不会引用。",
+        )
+        if not chosen:
+            st.warning("至少要选一条资料。")
+        elif len(chosen) < len(sources):
+            st.caption(
+                f"本次只用 {len(chosen)}/{len(sources)} 条资料："
+                + "、".join(chosen)
+                + "。没选的资料模型看不到。"
+            )
+
     flash = st.session_state.pop("cf_strategy_flash", None)
     if flash:
         st.success(flash["text"])
@@ -99,8 +126,8 @@ def render(settings: Settings) -> None:
         clicked = st.button(
             "生成新版本策略" if latest else "生成传播策略",
             type="primary",
-            disabled=not sources,
-            help=None if sources else "至少需要一条资料才能生成",
+            disabled=not chosen,
+            help=None if chosen else "至少需要一条资料才能生成",
         )
     with right:
         if latest:
@@ -111,7 +138,9 @@ def render(settings: Settings) -> None:
     if clicked:
         with st.spinner("正在生成策略……（失败会自动重试，最多 5 次）"):
             try:
-                run = generate_strategy(project_id, repo=repo, llm=llm)
+                run = generate_strategy(
+                    project_id, repo=repo, llm=llm, source_ids=chosen
+                )
             except ServiceError as exc:
                 st.error(f"生成失败：{exc.message_zh}")
                 if exc.error_class:
@@ -121,7 +150,8 @@ def render(settings: Settings) -> None:
             "text": f"已生成策略 v{run.strategy.version}",
             "detail": (
                 f"模式 `{run.llm.mode}` · 提示词 `{run.llm.prompt_version}` · "
-                f"耗时 {run.llm.elapsed_ms} ms · 尝试 {len(run.llm.attempts)} 次"
+                f"耗时 {run.llm.elapsed_ms} ms · 尝试 {len(run.llm.attempts)} 次 · "
+                f"用资料 {len(chosen)}/{len(sources)} 条"
             ),
         }
         st.rerun()

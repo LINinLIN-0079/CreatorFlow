@@ -195,6 +195,34 @@ def content_out(
             claims=claims,
         )
 
+    if content_type is ContentType.video_copy:
+        picks = unique[:3] or []
+        segments: list[dict[str, object]] = []
+        lines: list[str] = []
+        for index, source in enumerate(picks, start=1):
+            sentence = _first_sentence(source.content, limit=90)
+            segments.append(
+                {
+                    "no": index,
+                    "speech": sentence,
+                    "duration_s": 8.0,
+                    "shot_no": index,
+                }
+            )
+            lines.append(f"第 {index} 段（对应镜号 {index}）：{sentence}")
+        if not segments:
+            segments.append(
+                {"no": 1, "speech": "先把资料补上，这段口播才有东西可念。", "duration_s": 6.0, "shot_no": 1}
+            )
+            lines.append("第 1 段（对应镜号 1）：先把资料补上，这段口播才有东西可念。")
+        body = "\n\n".join(lines) + "\n\n结尾旁白：具体安排请以官方发布为准。"
+        return ContentOut(
+            title=f"{project.name[:40]}｜{scenario}口播文案",
+            body=body[:8000],
+            structured_sections={"segments": segments},
+            claims=claims,
+        )
+
     paragraphs = [f"【{source.title}】{_first_sentence(source.content)}" for source in unique[:3]]
     if not paragraphs:
         paragraphs = ["【待补资料】这条文案目前只有提纲，需要先录入资料来源。"]
@@ -219,7 +247,7 @@ def synthesize(
 ) -> StrategyOut | ContentOut | QueryPlanOut | ResearchBriefOut:
     if module == "strategy":
         return strategy_out(project, sources)
-    if module in ("video_script", "social_post"):
+    if module in ("video_script", "social_post", "video_copy"):
         target = content_type or ContentType(module)
         return content_out(project, sources, target)
     if module == "research_plan":

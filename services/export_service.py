@@ -48,6 +48,7 @@ TYPE_ZH = {
 }
 CONTENT_ZH = {
     "short_video_script": "短视频脚本",
+    "video_copy": "视频口播文案",
     "social_post": "社交平台文案",
 }
 STATUS_ZH = {
@@ -234,6 +235,25 @@ def _content_section(index: int, draft: ContentDraft | None, claims: list[Claim]
                 f"| {data.get('no', '')} | {data.get('duration_s', '')}s | {_cell(str(data.get('visual', '')))} "
                 f"| {_cell(str(data.get('vo', '')))} | {_cell(str(data.get('on_screen', '')))} |\n"
             )
+    if draft.content_type.value == "video_copy" and sections.get("segments"):
+        parts.append(f"\n### {index}.3 分段口播\n")
+        rows = [f"| 段 | 对应镜号 | 时长(s) | 口播 |", "| --- | --- | --- | --- |"]
+        for segment in sections["segments"]:
+            data = segment if isinstance(segment, dict) else {}
+            rows.append(
+                "| "
+                + " | ".join(
+                    [
+                        _cell(str(data.get("no", ""))),
+                        _cell(str(data.get("shot_no", ""))),
+                        _cell(str(data.get("duration_s", ""))),
+                        _cell(str(data.get("speech", ""))),
+                    ]
+                )
+                + " |"
+            )
+        parts.append("\n".join(rows) + "\n")
+
     if draft.content_type.value == "social_post" and sections.get("hashtags"):
         tags = " ".join(f"#{tag.lstrip('#')}" for tag in sections["hashtags"])
         parts.append(f"\n### {index}.3 话题标签\n\n{tags}\n")
@@ -243,8 +263,8 @@ def _content_section(index: int, draft: ContentDraft | None, claims: list[Claim]
     return "".join(parts)
 
 
-def _sources_section(sources: tuple[SourceDocument, ...]) -> str:
-    parts = ["## 4 来源清单\n\n"]
+def _sources_section(sources: tuple[SourceDocument, ...], index: int = 4) -> str:
+    parts = [f"## {index} 来源清单\n\n"]
     if not sources:
         return "".join(parts) + "_没有录入任何资料——本文件的所有主张都无从核实。_\n"
     parts.append("| source_id | 标题 | 类型 | 演示数据 |\n| --- | --- | --- | --- |\n")
@@ -254,8 +274,10 @@ def _sources_section(sources: tuple[SourceDocument, ...]) -> str:
     return "".join(parts)
 
 
-def _pending_section(doc_claims: list[tuple[str, int, Claim]]) -> str:
-    parts = ["## 5 待核实清单\n\n"]
+def _pending_section(
+    doc_claims: list[tuple[str, int, Claim]], index: int = 5
+) -> str:
+    parts = [f"## {index} 待核实清单\n\n"]
     if not doc_claims:
         return "".join(parts) + "本版无待核实项。\n"
     parts.append(
@@ -280,9 +302,13 @@ def _code(value: object) -> str:
     return value.value if hasattr(value, "value") else str(value)
 
 
-def _events_section(events: list[ReviewEvent], content_names: dict[str, str] | None = None) -> str:
+def _events_section(
+    events: list[ReviewEvent],
+    content_names: dict[str, str] | None = None,
+    index: int = 6,
+) -> str:
     content_names = content_names or {}
-    parts = ["## 6 审核记录\n\n"]
+    parts = [f"## {index} 审核记录\n\n"]
     if not events:
         return "".join(parts) + "_无记录。_\n"
     parts.append("| 时间 | 动作 | 目标 | 状态变化 | 执行者 | 备注 |\n| --- | --- | --- | --- | --- | --- |\n")
@@ -318,12 +344,23 @@ def build_markdown(project_id: str, *, repo) -> ExportDoc:
     strategy = strategies[0] if strategies else None
 
     video = repo.latest_content(project_id, ContentType.short_video_script)
+    video_copy = repo.latest_content(project_id, ContentType.video_copy)
     post = repo.latest_content(project_id, ContentType.social_post)
     video_claims = repo.claims_for_content(video.id) if video else []
+    copy_claims = repo.claims_for_content(video_copy.id) if video_copy else []
     post_claims = repo.claims_for_content(post.id) if post else []
+    blocks = [
+        (draft, claims)
+        for draft, claims in (
+            (video, video_claims),
+            (video_copy, copy_claims),
+            (post, post_claims),
+        )
+        if draft is not None
+    ]
 
     pending: list[tuple[str, int, Claim]] = []
-    for draft, claims in ((video, video_claims), (post, post_claims)):
+    for draft, claims in blocks:
         if draft is None:
             continue
         for claim in claims:
@@ -331,7 +368,7 @@ def build_markdown(project_id: str, *, repo) -> ExportDoc:
                 pending.append((CONTENT_ZH[draft.content_type.value], draft.version, claim))
     pending.sort(key=lambda item: (item[0], item[1], item[2].seq))
 
-    total_claims = len(video_claims) + len(post_claims)
+    total_claims = len(video_claims) + len(copy_claims) + len(post_claims)
     has_demo = any(s.is_demo_data for s in sources)
 
     head = [f"# {project.name} 传播方案\n\n"]
@@ -347,33 +384,47 @@ def build_markdown(project_id: str, *, repo) -> ExportDoc:
         f"- 传播目标：{project.goals.strip() or '—'}\n"
         f"- 目标受众：{project.audiences.strip() or '—'}\n"
         f"- 当前版本：策略 v{strategy.version if strategy else '-'}"
-        f" / 短视频 v{video.version if video else '-'} / 文案 v{post.version if post else '-'}\n"
+        f" / 短视频 v{video.version if video else '-'}"
+        f" / 视频文案 v{video_copy.version if video_copy else '-'}"
+        f" / 文案 v{post.version if post else '-'}\n"
         f"- 事实状态：{total_claims - len(pending)}/{total_claims} 条已人工确认\n"
         f"- 导出时间：{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M')}\n"
         f"- 生成方式：CreatorFlow（AI 生成 + 人工审核留痕）\n\n"
     )
 
+    # 章节号固定按"内容类型槽位"分配，缺哪类就空着——这样不同项目的导出件
+    # 章节号一致，评委/队友横向比对时不会错位。
+    SLOTS = {
+        ContentType.short_video_script: 2,
+        ContentType.video_copy: 3,
+        ContentType.social_post: 4,
+    }
+    sections_html: list[str] = []
+    for draft, claims in blocks:
+        sections_html.append(
+            _content_section(SLOTS[draft.content_type], draft, claims, source_titles)
+        )
+        sections_html.append("\n")
+
     body = [
         _strategy_section(strategy),
         "\n",
-        _content_section(2, video, video_claims, source_titles),
+        *sections_html,
+        _sources_section(sources, 5),
         "\n",
-        _content_section(3, post, post_claims, source_titles),
-        "\n",
-        _sources_section(sources),
-        "\n",
-        _pending_section(pending),
+        _pending_section(pending, 6),
         "\n",
         _events_section(
             list(repo.list_events(project_id, limit=200)),
             {
                 d.id: CONTENT_ZH[d.content_type.value]
-                for d in (video, post)
+                for d in (video, video_copy, post)
                 if d is not None
             },
+            7,
         ),
         "\n",
-        "## 7 说明\n\n"
+        "## 8 说明\n\n"
         "- 本文件的策略与文案由大模型基于项目资料生成，`llm_mode` 见项目内运行记录。\n"
         "- 主张与来源的关联由程序校验（来源必须真实存在），但**来源存在 ≠ 事实已确认**。\n"
         "- 审核状态只能由人工在应用内点击确认，模型无法自行写入。\n"

@@ -7,7 +7,7 @@
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 -- ── 项目 ────────────────────────────────────────────────────────────────
 CREATE TABLE project (
@@ -84,7 +84,7 @@ CREATE TABLE content_draft (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
   version INTEGER NOT NULL CHECK (version >= 1),
-  content_type TEXT NOT NULL CHECK (content_type IN ('short_video_script', 'social_post')),
+  content_type TEXT NOT NULL CHECK (content_type IN ('short_video_script', 'social_post', 'video_copy')),
   title TEXT NOT NULL,
   body TEXT NOT NULL,
   structured_sections TEXT NOT NULL DEFAULT '{}',  -- shots[] / hashtags[]

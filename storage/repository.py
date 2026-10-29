@@ -168,6 +168,40 @@ class Repository:
             ).fetchall()
         return {row["source_id"] for row in rows}
 
+    def update_source(
+        self,
+        project_id: str,
+        source_id: str,
+        *,
+        title: str | None = None,
+        content: str | None = None,
+    ) -> SourceDocument | None:
+        """改标题/正文。
+
+        为什么改内容要丢掉旧的关联：`claim_source` 记的是"这句主张引用过这条资料"，
+        资料正文一改，原来的关联就可能不再成立（改之前能支持，改之后支持不了）。
+        所以这里把这条资料的关联降级——把 `link_status='validated'` 的关联删掉，
+        让相关主张在下一次校验时重新走一遍来源校验，而不是继续挂着旧的"已验证"。
+        """
+        current = self.get_source(project_id, source_id)
+        if current is None:
+            return None
+        new_title = current.title if title is None else title
+        new_content = current.content if content is None else content
+        content_changed = new_content != current.content
+        with database.write_tx(self.db_path) as conn:
+            conn.execute(
+                "UPDATE source_document SET title=?, content=? WHERE project_id=? AND source_id=?",
+                (new_title, new_content, project_id, source_id),
+            )
+            if content_changed:
+                conn.execute(
+                    """DELETE FROM claim_source
+                       WHERE project_id=? AND source_id=? AND link_status='validated'""",
+                    (project_id, source_id),
+                )
+        return self.get_source(project_id, source_id)
+
     def delete_source(self, project_id: str, source_id: str) -> bool:
         """删除资料会级联删掉引用它的 claim_source 关联（外键 ON DELETE CASCADE）。"""
         with database.write_tx(self.db_path) as conn:

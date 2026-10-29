@@ -707,3 +707,25 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 证据：`uv run pytest -q` → **235 passed**（新增 2 条：输入框数量恒定、页面声明中文）。
 教训（第 7 条）：**浏览器本身会改你的 DOM**。依赖前端框架的应用，一定要显式声明页面语言，
 并把"条件渲染"改成"常驻 + 禁用"，否则用户在浏览器里点一个翻译按钮，你的应用就"挂了"。
+
+### P5 补记十一 · 用户第三轮反馈：资料可编辑 / 策略选资料 / 视频文案（2026-10-29 17:4x）
+
+用户原话（m03182）：「项目与资料处，只能看到资料标题，无法点击进去，详细查看、修改 / 策略工作台只能看到资料数量，无法选择应该用什么资料 / 内容编辑与审核需要不止生成短视频脚本，还要有搭配的视频文案」。
+
+三条都成立，分别处理：
+
+| # | 问题 | 做法 | 关键取舍 |
+| --- | --- | --- | --- |
+| 1 | 资料只能看标题 | `Repository.update_source()` + ① 页「查看 / 修改某条资料」：选一条 → 看全文/来源类型/字数/是否演示 → 改标题、改正文 → 保存；删除要勾「确认删除」 | **改正文会清空这条资料的「已验证」关联**（`DELETE FROM claim_source WHERE link_status='validated'`）。理由：关联的含义是"这句主张引用过这条资料"，正文一改就可能不再成立，继续挂着旧的"已验证"就是假证据。只改标题不动关联 |
+| 2 | 策略只能用全部资料 | ② 页加 `st.multiselect("这次用哪些资料")`（默认全选），`generate_strategy(..., source_ids=[...])` 只把选中的喂给模型；传了不存在的 id 报中文错 | 模型看不到的资料它不可能引用——这是最省事也最诚实的"限定事实边界"，比事后过滤主张可靠 |
+| 3 | 只有脚本没有口播文案 | 新增第三类内容 `ContentType.video_copy`（「视频文案（口播稿）」）：独立版本、独立主张、独立审核；`structured_sections["segments"]` 必须非空（与脚本的 `shots` 同规格）；③ 页脚本视图多一个「顺手生成配套口播文案」 | 不塞进脚本里当附属字段：口播稿的每句话也要能逐条标来源、逐条确认，混在一篇里会让"哪句没核实"被体裁差异糊掉 |
+
+配套改动：
+- `core/enums.py::ContentType` 加 `video_copy`；`storage/schema.sql` 的 CHECK 放宽并把 `user_version` 抬到 **3**；`storage/database.py` 新增 `_migrate_v2_to_v3()`（重建 `content_draft` 表；**必须先关 `foreign_keys`**，否则 `claim.content_id ON DELETE CASCADE` 会在 DROP 表时把全部主张级联删掉——这是本轮最危险的一处）。
+- `core/prompts.py` 加 `video_copy` 的体裁提示、`PromptSpec("video_copy", "video_copy_v1", ...)` 与形态约束；`services/llm_client.py::_STAGE_BY_MODULE` 加映射（`prompt_run.stage` 的 CHECK 只有三值，归 `content`）；`services/mock_llm.py` 加离线分支。
+- `services/export_service.py` 章节号改成**固定槽位**：2 短视频脚本 / 3 视频口播文案 / 4 社交平台文案 / 5 来源清单 / 6 待核实清单 / 7 审核记录 / 8 说明。缺哪类就空着——不同项目的导出件章节号一致，横向比对不会错位（试过"按存在顺序动态编号"，会让只有脚本的项目把来源清单压到 5，反而更难对）。
+- 页面文案同步：③ 页副标题改「三类内容」、④ 页导出说明、README §8 限制、`ai-usage.md` 调用点 5 → **6 处**。
+
+证据：新增 `tests/test_feedback_fixes.py` 8 条 + `tests/test_sources_panels.py` 2 条（资料详情可展开、策略页有选资料控件且默认全选）；全量 **245 passed in 36.60s**，TOTAL **84.2%**。浏览器实测截图：`build/ui-test/33-source-detail.png`（资料详情）、`34-strategy-source-picker.png`（选资料）、`35-editor-video-copy.png`（三类内容）、`37-video-copy-view.png`（口播文案成品，含 4 条待核实主张）。
+
+教训（第 8 条）：**给用户"改数据"的能力，就要同时定义"改完之后旧结论怎么办"**。改资料正文如果不撤销旧关联，整个"可溯源"的主张会在一次编辑后变成假话。

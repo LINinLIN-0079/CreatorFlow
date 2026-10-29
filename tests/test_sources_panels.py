@@ -257,3 +257,34 @@ def test_点开始查能真正跑起来(project, monkeypatch):
     assert not app.exception, [e.value for e in app.exception]
     assert called.get("question") == "查一下章丘大葱"
     assert "章丘大葱以绣惠镇一带为主产区" in " ".join(m.value for m in app.markdown)
+
+# ── 本轮反馈新增的页面入口 ────────────────────────────────────────────
+def test_资料可以点开查看与修改(project):
+    repo, proj = project
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    _open(app, proj.id)
+    assert not app.exception, [e.value for e in app.exception]
+    labels = [e.label for e in app.expander]
+    assert any("查看 / 修改" in x for x in labels), labels
+
+    # 展开后应有"选一条资料"下拉 + 可编辑的标题/正文
+    assert any("选一条资料" in str(s.label) for s in app.selectbox), [
+        s.label for s in app.selectbox
+    ]
+    text_areas = [t.label for t in app.text_area]
+    assert "正文" in text_areas, text_areas
+
+
+def test_策略页可以选这次用哪些资料(project):
+    repo, proj = project
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    app.sidebar.radio[0].set_value("② 策略工作台")
+    app.run()
+    _open(app, proj.id)
+    assert not app.exception, [e.value for e in app.exception]
+    picks = [m.label for m in app.multiselect]
+    assert "这次用哪些资料" in picks, picks
+    # 默认全选：不去动它时，勾的就是全部资料
+    assert len(app.multiselect[0].value) == len(repo.list_sources(proj.id))

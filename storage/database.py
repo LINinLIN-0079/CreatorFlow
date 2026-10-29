@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 TABLE_NAMES = (
     "project",
     "source_document",
@@ -78,6 +78,10 @@ def init_db(db_path: Path | str) -> int:
             # 老库只差 source_document 的 CHECK（新增 image_analysis / web_search）。
             # 单独升级而不是重跑 schema.sql：`CREATE TABLE IF NOT EXISTS` 不会改已存在的表。
             _migrate_v1_to_v2(conn)
+            version = 2
+        if version == 2:
+            # 再往后只差 content_draft 的 CHECK（新增 video_copy）。
+            _migrate_v2_to_v3(conn)
             return int(conn.execute("PRAGMA user_version").fetchone()[0])
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -147,3 +151,38 @@ def table_names(conn: sqlite3.Connection) -> list[str]:
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
     ).fetchall()
     return [row["name"] for row in rows]
+
+
+def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+    """重建 content_draft 表以放宽 content_type 的 CHECK（新增视频文案）。
+
+    和 v1→v2 同一套路：SQLite 改不了 CHECK，只能建新表搬数据。
+    注意 `claim.content_id` 是 ON DELETE CASCADE 指向 content_draft——所以
+    foreign_keys 必须关掉再 DROP，否则一删表所有主张都被级联清掉。
+    搬完用 `PRAGMA foreign_key_check` 复核，有孤儿整体回滚。
+    """
+    columns = (
+        "id, project_id, version, content_type, title, body, structured_sections, "
+        "strategy_id, prompt_run_id, created_at"
+    )
+    temp = "content_draft_migrating"
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(f"DROP TABLE IF EXISTS {temp}")
+        conn.execute(_table_ddl("content_draft", temp))
+        conn.execute(
+            f"INSERT INTO {temp} ({columns}) SELECT {columns} FROM content_draft"
+        )
+        conn.execute("DROP TABLE content_draft")
+        conn.execute(f"ALTER TABLE {temp} RENAME TO content_draft")
+        conn.execute("PRAGMA user_version = 3")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+    orphans = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if orphans:  # pragma: no cover - 只有数据本身坏了才会走到
+        raise RuntimeError(f"迁移后存在悬空外键，已中止：{orphans[:3]}")

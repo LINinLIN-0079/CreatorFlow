@@ -153,6 +153,7 @@ _STAGE_BY_MODULE: dict[str, Stage] = {
     "strategy": Stage.strategy,
     "video_script": Stage.content,
     "social_post": Stage.content,
+    "video_copy": Stage.content,
     "claim_repair": Stage.claim_check,
     # 检索研究属于"用模型加工外部资料"，归到 content 阶段（prompt_run.stage 的 CHECK 只有三值）
     "research_plan": Stage.content,

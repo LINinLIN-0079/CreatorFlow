@@ -27,6 +27,7 @@ VERSION = "0.1.0"
 
 TYPE_LABEL = {
     ContentType.short_video_script: "短视频脚本",
+    ContentType.video_copy: "视频文案（口播稿）",
     ContentType.social_post: "社交文案",
 }
 
@@ -170,7 +171,7 @@ def _render_content(repo, content) -> None:
 def render(settings: Settings) -> None:
     page_header(
         "内容编辑与审核",
-        "两类内容：短视频脚本、社交文案。正文可改；每条事实性主张都要能指回一条资料",
+        "三类内容：短视频脚本、配套口播文案、社交文案。正文可改；每条事实性主张都要能指回一条资料",
         icon="③",
     )
     mode_banner(settings)
@@ -189,7 +190,36 @@ def render(settings: Settings) -> None:
         list(ContentType),
         format_func=lambda t: TYPE_LABEL[t],
         horizontal=True,
+        key=f"cf_content_type_{project_id}",
     )
+
+    # 看脚本时顺手把配套口播稿也生出来——三类内容各自独立版本、独立审核，
+    # 不合并成一篇，这样"哪句话没核实"不会被体裁差异糊在一起。
+    if content_type is ContentType.short_video_script:
+        copies = [
+            item
+            for item in repo.list_contents(project_id)
+            if item.content_type is ContentType.video_copy
+        ]
+        if copies:
+            st.caption(
+                f"已配套口播文案 v{copies[0].version}"
+                "（切到「视频文案（口播稿）」查看与逐条审核）"
+            )
+        elif st.button("顺手生成配套口播文案", key=f"cf_make_copy_{project_id}"):
+            with st.spinner("正在生成口播文案……"):
+                try:
+                    run = generate_content(
+                        project_id, ContentType.video_copy, repo=repo, llm=llm
+                    )
+                except ServiceError as exc:
+                    st.error(f"生成失败：{exc.message_zh}")
+                else:
+                    st.success(
+                        f"已生成口播文案 v{run.content.version}，"
+                        "切到「视频文案（口播稿）」逐条审核。"
+                    )
+
     contents = [c for c in repo.list_contents(project_id) if c.content_type == content_type]
 
     if not contents:
