@@ -217,14 +217,62 @@ def run_content_pipeline(
     )
 
 
-def check_content_detail(out: ContentOut, content_type: ContentType) -> None:
+def script_block_of(draft) -> str:
+    """把一版脚本的分镜压成"给模型看"的文本块（口播稿要逐镜对应，不能凭空写）。"""
+    shots = (draft.structured_sections or {}).get("shots") or []
+    lines: list[str] = []
+    for index, shot in enumerate(shots, start=1):
+        if not isinstance(shot, dict):
+            continue
+        no = shot.get("no", index)
+        parts = [
+            f"镜{no}",
+            f"[{shot.get('timecode', '') or '—'}]",
+            f"{shot.get('shot_size', '') or '—'}",
+            f"画面：{shot.get('visual', '')}",
+        ]
+        if shot.get("vo"):
+            parts.append(f"口播：{shot['vo']}")
+        if shot.get("audio"):
+            parts.append(f"音效：{shot['audio']}")
+        parts.append(f"时长：{shot.get('duration_s', '')}s")
+        lines.append(" | ".join(str(part) for part in parts))
+    return "\n".join(lines) if lines else "（这一版脚本没有分镜）"
+
+
+def check_content_detail(
+    out: ContentOut,
+    content_type: ContentType,
+    *,
+    expected_shots: int | None = None,
+) -> None:
     """交付门槛：内容够不够详尽。抛 ValueError 供 LLM 客户端当失败重问。
 
     单独暴露成公开函数，是因为它有两个调用点：服务层的生成入口（strict 流程）
     与 LLM 客户端的修复重试（模型给了合规但空洞的输出时，要带着原因再问一次）。
+
+    `expected_shots` 只在"按脚本生成口播稿"时传入：口播稿必须与分镜一一对应，
+    段数不等于镜数就是没按脚本写，直接判不合格。
     """
     try:
         _check_content_shape(out, content_type, strict=True)
+        if content_type is ContentType.video_copy and expected_shots:
+            segments = out.structured_sections.get("segments") or []
+            if len(segments) != expected_shots:
+                raise PipelineError(
+                    f"口播稿给了 {len(segments)} 段，但脚本有 {expected_shots} 个分镜："
+                    "必须一个分镜对应一段，请按分镜重写"
+                )
+            shot_nos = {
+                int(segment.get("shot_no", 0))
+                for segment in segments
+                if isinstance(segment, dict)
+            }
+            missing = [n for n in range(1, expected_shots + 1) if n not in shot_nos]
+            if missing:
+                raise PipelineError(
+                    "口播稿有分镜没写到：" + "、".join(f"镜{n}" for n in missing) + "，请补上"
+                )
     except PipelineError as exc:
         raise ValueError(str(exc)) from exc
 

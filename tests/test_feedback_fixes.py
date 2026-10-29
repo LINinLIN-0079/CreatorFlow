@@ -14,7 +14,7 @@ import pytest
 from core.enums import ContentType, ReviewStatus
 from core.schemas import ContentDraft
 from core.llm_io import ContentOut
-from core.workflow import PipelineError, content_draft_from_out
+from core.workflow import PipelineError, check_content_detail, content_draft_from_out
 from core.ids import new_id, utcnow
 from services import content_service, export_service, strategy_service
 from services.errors import ServiceError
@@ -148,18 +148,61 @@ def test_视频文案缺少分段会被拒():
 def test_mock模式能生成带分段的视频文案(repo, settings):
     project = _seed(repo)
     llm = LLMClient(settings)
+    script = content_service.generate_content(
+        project.id, ContentType.short_video_script, repo=repo, llm=llm
+    ).content
 
     run = content_service.generate_content(
-        project.id, ContentType.video_copy, repo=repo, llm=llm
+        project.id, ContentType.video_copy, repo=repo, llm=llm, script_id=script.id
     )
 
+    shots = script.structured_sections["shots"]
     segments = run.content.structured_sections["segments"]
-    assert segments and len(segments) >= 1
+    # 口播稿必须逐镜对应：段数 = 镜数，shot_no 用脚本镜号
+    assert len(segments) == len(shots)
+    assert [segment["shot_no"] for segment in segments] == [shot["no"] for shot in shots]
     assert all("speech" in segment for segment in segments)
     assert run.content.version == 1
     # 主张同样要过来源校验并默认待核实
     assert run.claims
     assert all(claim.review_status is ReviewStatus.needs_review for claim in run.claims)
+
+
+def test_没有脚本时不能生成口播文案(repo, settings):
+    project = _seed(repo)
+    llm = LLMClient(settings)
+
+    with pytest.raises(ServiceError, match="还没有短视频脚本"):
+        content_service.generate_content(
+            project.id, ContentType.video_copy, repo=repo, llm=llm
+        )
+
+
+def test_口播稿段数与脚本镜数不一致会被判不合格(repo, settings):
+    project = _seed(repo)
+    llm = LLMClient(settings)
+    script = content_service.generate_content(
+        project.id, ContentType.short_video_script, repo=repo, llm=llm
+    ).content
+
+    # 只写两段，而脚本有 8 个分镜：按"逐镜对应"的要求应当被拦下
+    thin = ContentOut(
+        title="测试口播稿",
+        body="第一段念完。" * 40,
+        structured_sections={
+            "segments": [
+                {"no": 1, "speech": "第一段台词，能直接念出来的一段话。", "duration_s": 5, "shot_no": 1},
+                {"no": 2, "speech": "第二段台词，同样是能直接念出来的话。", "duration_s": 5, "shot_no": 2},
+            ]
+        },
+    )
+    with pytest.raises(PipelineError, match="分镜"):
+        content_draft_from_out(
+            project.id, 1, ContentType.video_copy, thin, strict=True
+        )
+    # 严格档通过 check_content_detail 走的是同一套判断
+    with pytest.raises(ValueError, match="分镜"):
+        check_content_detail(thin, ContentType.video_copy, expected_shots=len(script.structured_sections["shots"]))
 
 
 def test_导出包含视频文案章节(repo, settings):

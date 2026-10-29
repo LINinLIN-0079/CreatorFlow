@@ -14,7 +14,7 @@ from core.schemas import Project
 from services import content_service
 from services.errors import ServiceError
 from services.llm_client import LlmAttempt, LlmError, LlmRunMeta
-from tests.factories import make_project, make_source
+from tests.factories import make_content, make_project, make_source
 
 
 class _AlwaysFailingLlm:
@@ -99,6 +99,37 @@ def test_生成失败后界面不会停在正在生成(monkeypatch, tmp_path) ->
     repo.create_project(project)
     repo.add_source(make_source(project.id, "S1"))
 
+    # 口播稿现在挂在脚本下面，所以先落一版脚本（按钮只在这一页出现）
+    script = make_content(
+        project.id,
+        ContentType.short_video_script,
+        structured_sections={
+            "shots": [
+                {
+                    "no": 1,
+                    "duration_s": 5.0,
+                    "timecode": "00:00-00:05",
+                    "shot_size": "特写",
+                    "visual": "手部特写拿起帆布包",
+                    "vo": "先别急着下单",
+                    "audio": "轻快钢琴 + 鼓点",
+                    "on_screen": "先看这四个数",
+                },
+                {
+                    "no": 2,
+                    "duration_s": 5.0,
+                    "timecode": "00:05-00:10",
+                    "shot_size": "全景",
+                    "visual": "全景展示包体与吊牌",
+                    "vo": "包带长六十厘米",
+                    "audio": "轻快钢琴 + 鼓点",
+                    "on_screen": "",
+                },
+            ]
+        },
+    )
+    repo.add_content(script)
+
     def _boom(*_args, **_kwargs):
         raise ServiceError("模型这次写得太单薄（口播文案正文只有 241 字），重写后仍不达标")
 
@@ -110,7 +141,7 @@ def test_生成失败后界面不会停在正在生成(monkeypatch, tmp_path) ->
     app.sidebar.radio[0].set_value("③ 内容编辑与审核").run()
 
     labels = [button.label for button in app.button]
-    app.button[labels.index("顺手生成配套口播文案")].click().run()
+    app.button[labels.index("按这一版分镜生成口播文案")].click().run()
 
     assert not app.exception
     assert any("生成失败" in item.value for item in app.error)

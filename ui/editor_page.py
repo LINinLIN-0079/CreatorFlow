@@ -10,7 +10,9 @@ from __future__ import annotations
 import streamlit as st
 
 from config.settings import Settings
+from core.llm_io import SHOT_SIZES
 from core.schemas import as_dict
+from core.workflow import _TC_RE
 from core.enums import ContentType, ReviewStatus
 from services.content_service import generate_content
 from services.errors import ServiceError
@@ -44,7 +46,7 @@ STATUS_ICON = {
 }
 
 
-def _generate(repo, llm, project_id: str, content_type: ContentType):
+def _generate(repo, llm, project_id: str, content_type: ContentType, *, script_id: str | None = None):
     """跑一次生成，把"进行中 / 成功 / 失败"三种状态都收在一个 st.status 里。
 
     踩过的坑：原来用 `with st.spinner(...)` 包住 try，失败分支里 `st.stop()`，
@@ -53,7 +55,9 @@ def _generate(repo, llm, project_id: str, content_type: ContentType):
     """
     with st.status("正在生成……", expanded=False) as status:
         try:
-            run = generate_content(project_id, content_type, repo=repo, llm=llm)
+            run = generate_content(
+                project_id, content_type, repo=repo, llm=llm, script_id=script_id
+            )
         except ServiceError as exc:
             status.update(label=f"生成失败：{exc.message_zh}", state="error")
             st.error(f"生成失败：{exc.message_zh}")
@@ -71,26 +75,115 @@ def _generate(repo, llm, project_id: str, content_type: ContentType):
     return run, None
 
 
-def _shots_table(content) -> None:
-    shots = content.structured_sections.get("shots") or []
-    if not shots:
-        return
-    st.markdown("**分镜**")
-    rows = []
-    for shot in shots:
+_SHOT_COLUMNS = ["镜号", "时间码", "景别", "画面", "口播", "音效/BGM", "屏幕文字", "时长(s)"]
+
+
+def _shots_to_rows(content) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for shot in (content.structured_sections or {}).get("shots") or []:
         data = as_dict(shot)
         rows.append(
             {
                 "镜号": data.get("no", ""),
-                "时间码": data.get("timecode", "") or "—",
-                "景别": data.get("shot_size", "") or "—",
+                "时间码": data.get("timecode", "") or "",
+                "景别": data.get("shot_size", "") or "",
                 "画面": data.get("visual", ""),
                 "口播": data.get("vo", ""),
-                "音效/BGM": data.get("audio", "") or "—",
-                "时长(s)": data.get("duration_s", ""),
+                "音效/BGM": data.get("audio", "") or "",
+                "屏幕文字": data.get("on_screen", "") or "",
+                "时长(s)": float(data.get("duration_s", 5) or 5),
             }
         )
-    st.dataframe(rows, width="stretch", hide_index=True)
+    return rows
+
+
+def _rows_to_shots(rows: list[dict[str, object]]) -> tuple[list[dict[str, object]], str]:
+    """把编辑后的表格转回 shots，并按预设的硬约束逐行校验。返回 (shots, 错误说明)。"""
+    shots: list[dict[str, object]] = []
+    for index, row in enumerate(rows, start=1):
+        timecode = str(row.get("时间码", "") or "").strip()
+        shot_size = str(row.get("景别", "") or "").strip()
+        visual = str(row.get("画面", "") or "").strip()
+        vo = str(row.get("口播", "") or "").strip()
+        audio = str(row.get("音效/BGM", "") or "").strip()
+        on_screen = str(row.get("屏幕文字", "") or "").strip()
+        try:
+            duration = float(row.get("时长(s)", 5) or 5)
+        except (TypeError, ValueError):
+            return [], f"第 {index} 行的时长不是数字"
+        if not _TC_RE.match(timecode):
+            return [], f"第 {index} 行的时间码「{timecode}」不合规，要写成 00:00-00:05"
+        if shot_size not in SHOT_SIZES:
+            return [], f"第 {index} 行的景别「{shot_size}」不合规，只能取 {'/'.join(SHOT_SIZES)}"
+        if not visual:
+            return [], f"第 {index} 行的画面是空的"
+        if not audio:
+            return [], f"第 {index} 行缺少音效 / BGM"
+        if len(vo) > 18:
+            return [], f"第 {index} 行的口播有 {len(vo)} 字，单句上限 18 字"
+        if not 0.5 <= duration <= 60:
+            return [], f"第 {index} 行的时长 {duration} 超出范围"
+        shots.append(
+            {
+                "no": index,
+                "timecode": timecode,
+                "shot_size": shot_size,
+                "visual": visual,
+                "vo": vo,
+                "audio": audio,
+                "on_screen": on_screen,
+                "duration_s": duration,
+            }
+        )
+    return shots, ""
+
+
+def _shots_table(repo, content) -> None:
+    """分镜可编辑：改完（含增删行）保存会生成新版本，旧版本仍可回看。"""
+    shots = (content.structured_sections or {}).get("shots") or []
+    if content.content_type is not ContentType.short_video_script or not shots:
+        return
+
+    st.markdown("**分镜（可直接改，改完保存为新版本）**")
+    edited = st.data_editor(
+        _shots_to_rows(content),
+        num_rows="dynamic",
+        width="stretch",
+        hide_index=True,
+        key=f"cf_shots_editor_{content.id}",
+        column_config={
+            "镜号": st.column_config.NumberColumn(disabled=True, width="small"),
+            "景别": st.column_config.SelectboxColumn(options=list(SHOT_SIZES), width="small"),
+            "时长(s)": st.column_config.NumberColumn(min_value=0.5, max_value=60.0, step=0.5, format="%.1f"),
+            "画面": st.column_config.TextColumn(width="large"),
+            "口播": st.column_config.TextColumn(width="medium"),
+        },
+    )
+    col_note, col_save = st.columns([3, 1])
+    note = col_note.text_input(
+        "这次改了什么（分镜）",
+        key=f"cf_shot_note_{content.id}",
+        placeholder="例如：把镜 3 换成室内、镜 7 补一句价格",
+    )
+    if col_save.button("保存分镜为新版本", key=f"cf_save_shots_{content.id}"):
+        rows = edited.to_dict("records") if hasattr(edited, "to_dict") else []
+        shots_new, error = _rows_to_shots(rows)
+        if error:
+            st.error(error)
+        else:
+            try:
+                result = edit_content(
+                    content.id,
+                    repo=repo,
+                    body=content.body,
+                    structured_sections={"shots": shots_new},
+                    note=note or "调整分镜",
+                )
+            except (ReviewError, HumanConfirmationRequired) as exc:
+                st.error(exc.message_zh)
+            else:
+                st.success(f"分镜已保存为 v{result.content.version}")
+                st.rerun()
 
 
 def _claim_row(repo, claim) -> None:
@@ -137,7 +230,7 @@ def _mark(repo, claim_id: str, status: ReviewStatus, note: str) -> None:
     st.rerun()
 
 
-def _render_content(repo, content) -> None:
+def _render_content(repo, llm, project_id: str, content) -> None:
     st.markdown(f"#### {content.title}")
     st.caption(
         f"v{content.version} · {TYPE_LABEL.get(content.content_type, content.content_type)} · "
@@ -167,7 +260,33 @@ def _render_content(repo, content) -> None:
             else:
                 st.success(f"已保存为 v{result.content.version}")
                 st.rerun()
-        _shots_table(content)
+        _shots_table(repo, content)
+
+        if content.content_type is ContentType.short_video_script:
+            # 口播稿是脚本的下游产物：按钮就贴在分镜下面，看到脚本就能顺手生成，
+            # 而且明确"按这一版分镜"——换一版脚本，口播稿的段数与镜号才对得上。
+            copies = [
+                item
+                for item in repo.list_contents(project_id)
+                if item.content_type is ContentType.video_copy
+            ]
+            st.divider()
+            st.markdown("**配套口播文案**")
+            if copies:
+                latest_copy = max(copies, key=lambda item: item.version)
+                st.caption(f"已生成口播文案 v{latest_copy.version}（切到「视频文案（口播稿）」逐条审核）")
+            label = "按这一版分镜重新生成口播文案" if copies else "按这一版分镜生成口播文案"
+            if st.button(label, key=f"cf_copy_from_{content.id}", type="primary"):
+                run, error = _generate(
+                    repo, llm, project_id, ContentType.video_copy, script_id=content.id
+                )
+                if run is not None:
+                    st.success(
+                        f"已生成口播文案 v{run.content.version}："
+                        f"{len(run.content.structured_sections.get('segments') or [])} 段，"
+                        "与这一版分镜逐镜对应。"
+                    )
+                    st.rerun()
 
     with right:
         claims = repo.claims_for_content(content.id)
@@ -222,26 +341,6 @@ def render(settings: Settings) -> None:
         key=f"cf_content_type_{project_id}",
     )
 
-    # 看脚本时顺手把配套口播稿也生出来——三类内容各自独立版本、独立审核，
-    # 不合并成一篇，这样"哪句话没核实"不会被体裁差异糊在一起。
-    if content_type is ContentType.short_video_script:
-        copies = [
-            item
-            for item in repo.list_contents(project_id)
-            if item.content_type is ContentType.video_copy
-        ]
-        if copies:
-            st.caption(
-                f"已配套口播文案 v{copies[0].version}"
-                "（切到「视频文案（口播稿）」查看与逐条审核）"
-            )
-        elif st.button("顺手生成配套口播文案", key=f"cf_make_copy_{project_id}"):
-            run, error = _generate(repo, llm, project_id, ContentType.video_copy)
-            if run is not None:
-                st.success(
-                    f"已生成口播文案 v{run.content.version}，"
-                    "切到「视频文案（口播稿）」逐条审核。"
-                )
 
     contents = [c for c in repo.list_contents(project_id) if c.content_type == content_type]
 
@@ -274,5 +373,5 @@ def render(settings: Settings) -> None:
     )
 
     st.divider()
-    _render_content(repo, content)
+    _render_content(repo, llm, project_id, content)
     footer(settings, VERSION)

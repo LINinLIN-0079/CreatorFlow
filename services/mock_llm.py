@@ -161,6 +161,7 @@ def content_out(
     project: Project,
     sources: list[SourceDocument] | tuple[SourceDocument, ...],
     content_type: ContentType,
+    extra: dict[str, str] | None = None,
 ) -> ContentOut:
     unique = _flags(sources)
     claims = _claims(unique)
@@ -176,7 +177,7 @@ def content_out(
         )
 
     if content_type is ContentType.video_copy:
-        segments, body = _video_copy(project, unique, scenario)
+        segments, body = _video_copy(project, unique, scenario, shot_count=extra.get("shot_count") if extra else None)
         return ContentOut(
             title=f"{project.name[:40]}｜{scenario}口播文案（{len(segments)} 段）",
             body=body[:8000],
@@ -339,18 +340,25 @@ def _video_copy(
     project: Project,
     unique: list[SourceDocument],
     scenario: str,
+    shot_count: str | None = None,
 ) -> tuple[list[dict[str, object]], str]:
     facts = _fact_pool(unique)
-    while len(facts) < len(_SHOT_PLAN):
+    # 按脚本的分镜数对齐（真实链路会把 shot_count 传进来；单独测试时退回默认骨架）
+    try:
+        count = int(shot_count or 0) or len(_SHOT_PLAN)
+    except (TypeError, ValueError):
+        count = len(_SHOT_PLAN)
+    while len(facts) < count:
         facts.append("")
 
     segments: list[dict[str, object]] = []
     lines: list[str] = []
-    for index, (_, _, duration, _, purpose) in enumerate(_SHOT_PLAN, start=1):
+    for index in range(1, count + 1):
+        _, _, duration, _, purpose = _SHOT_PLAN[(index - 1) % len(_SHOT_PLAN)]
         fact = facts[index - 1]
         if index == 1:
             speech = "先别急着下单，包带长度很多人都挑错了，三十秒说清四件事。"
-        elif index == len(_SHOT_PLAN):
+        elif index == count:
             speech = "想看实物细节、问具体规格，评论区留言，我们按官方口径回你，具体以官方发布为准。"
         elif fact:
             speech = f"这一条是重点：{fact[:70]}。"
@@ -386,7 +394,7 @@ def synthesize(
         return strategy_out(project, sources)
     if module in ("video_script", "social_post", "video_copy"):
         target = content_type or ContentType(module)
-        return content_out(project, sources, target)
+        return content_out(project, sources, target, extra)
     if module == "research_plan":
         return _research_plan_out(extra or {})
     if module == "research_summary":

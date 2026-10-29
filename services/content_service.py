@@ -13,7 +13,12 @@ from core.enums import ActorType, ContentType, EventAction, LlmErrorClass, Targe
 from core.ids import new_id, utcnow
 from core.llm_io import ContentOut
 from core.schemas import Claim, ClaimSource, ContentDraft, PromptRun, ReviewEvent, ValidationIssue
-from core.workflow import PipelineStats, check_content_detail, run_content_pipeline
+from core.workflow import (
+    PipelineStats,
+    check_content_detail,
+    run_content_pipeline,
+    script_block_of,
+)
 from services import prompt_runs
 from services.llm_client import LLMClient, LlmError, LlmResult
 from services.strategy_service import ServiceError, preflight
@@ -43,12 +48,31 @@ def generate_content(
     repo,
     llm: LLMClient,
     strategy_id: str | None = None,
+    script_id: str | None = None,
 ) -> ContentRun:
     project = repo.get_project(project_id)
     sources = repo.list_sources(project_id)
     preflight(project, sources)
 
     strategy = repo.get_strategy(strategy_id) if strategy_id else repo.latest_strategy(project_id)
+
+    # 口播稿是"脚本的下游产物"：没有脚本就没有可念的内容，
+    # 所以这里强制要求一版脚本，并把它的分镜原文喂给模型（不给分镜，段数/镜号/信息点全对不上）。
+    script = None
+    script_block = ""
+    expected_shots: int | None = None
+    if content_type is ContentType.video_copy:
+        script = repo.get_content(script_id) if script_id else repo.latest_content(
+            project_id, ContentType.short_video_script
+        )
+        if script is None:
+            raise ServiceError(
+                "还没有短视频脚本：先在「③ 内容编辑与审核 → 短视频脚本」生成一版脚本，"
+                "再按那一版的分镜生成口播文案。"
+            )
+        script_block = script_block_of(script)
+        expected_shots = len((script.structured_sections or {}).get("shots") or [])
+
     version = repo.next_content_version(project_id, content_type)
     # 关键：版本号只在成功落库后才前进，所以"同版本号"会重复出现。
     # 若 key 里只有版本号，第二次失败重试就会撞上 prompt_run 的
@@ -66,10 +90,17 @@ def generate_content(
             idempotency_key=idempotency_key,
             # "字段合规但内容空洞"要走修复重试：模型只写一句"这条视频讲清了…"时，
             # 让它带着"太短/分镜太少"的原因重写一次，而不是把空洞稿存进库。
-            check=lambda data: check_content_detail(data, content_type),
+            check=lambda data: check_content_detail(
+                data, content_type, expected_shots=expected_shots
+            ),
             strategy=strategy,
             content_type=content_type,
             platform=(strategy.channel_plan[0].platform if strategy and strategy.channel_plan else ""),
+            extra=(
+                {"script_block": script_block, "shot_count": str(expected_shots or 0)}
+                if content_type is ContentType.video_copy
+                else None
+            ),
         )
     except LlmError as exc:
         _persist_failure(repo, project_id, exc)

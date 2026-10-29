@@ -70,6 +70,7 @@ CONTENT_TYPE_HINTS: dict[ContentType, str] = {
         "- 每段 speech 30–70 字，只用短句、一口气能念完；必须说出具体事实"
         "（尺寸、材质、价格、流程、时间地点），而不是口号。\n"
         "- 不写画面描述、不写「这一段讲什么」的说明，就是能直接念的台词。\n"
+        "- 必须逐镜对应：段数 = 分镜数，第 n 段讲第 n 镜；每段只讲这一镜里出现的信息。\n"
         "- body 是完整口播稿，350–700 字：第 1 段是 3 秒钩子，中间逐段推进，"
         "最后一段是行动指引 + 「具体以官方发布为准」这类风险提示。"
     ),
@@ -301,7 +302,7 @@ _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("strategy", "strategy_v1", STRATEGY_SYSTEM, _STRATEGY_USER),
     PromptSpec("video_script", "video_script_v2", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
     PromptSpec("social_post", "social_post_v1", CONTENT_SYSTEM, _CONTENT_USER),
-    PromptSpec("video_copy", "video_copy_v2", CONTENT_SYSTEM, _CONTENT_USER),
+    PromptSpec("video_copy", "video_copy_v3", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("claim_repair", "claim_repair_v1", REPAIR_SYSTEM, _REPAIR_USER),
     PromptSpec("research_plan", "research_plan_v1", _RESEARCH_PLAN_SYSTEM, _RESEARCH_PLAN_USER),
     PromptSpec(
@@ -361,6 +362,7 @@ class PromptRegistry:
             "content_type_hint": CONTENT_TYPE_HINTS.get(content_type, "") if content_type else "",
             "strategy_block": strategy_block(strategy) if strategy else "（尚未生成策略，请只依据资料与项目信息）",
             "shape_hint": self._shape_hint(content_type),
+            "script_block": "（本次没有附带脚本分镜，按项目资料写口播稿）",
             "errors": errors or "（未提供）",
         }
         if extra:
@@ -369,6 +371,15 @@ class PromptRegistry:
             variables.update({k: str(v) for k, v in extra.items()})
         system = Template(spec.system).safe_substitute(variables)
         user = Template(spec.user).safe_substitute(variables)
+        if content_type is ContentType.video_copy:
+            # 口播稿要"对着脚本念"，所以把这一版分镜原文塞进 user 消息：
+            # 不给分镜，模型只能按资料自由发挥，段数、镜号、信息点全对不上。
+            user = (
+                user
+                + "\n\n【已生成的短视频脚本分镜（口播稿必须逐镜对应）】\n"
+                + variables["script_block"]
+                + "\n\n要求：段数 = 分镜数，shot_no 用上面的镜号，每段只讲这一镜里出现的东西。"
+            )
         rendered = f"{system}\n{user}"
         for term in FORBIDDEN_TERMS:
             if term in rendered:
@@ -403,8 +414,8 @@ class PromptRegistry:
         if content_type is ContentType.video_copy:
             return (
                 'structured_sections 必须是 {"segments": [{"no": 1, "speech": "…", '
-                '"duration_s": 6, "shot_no": 1}]}；segments ≥ 4 段且每段 speech 30–70 字，'
-                "shot_no 逐段与视频脚本的分镜号对应。"
+                '"duration_s": 6, "shot_no": 1}]}；每段 speech 30–70 字。'
+                "**段数必须等于分镜数，shot_no 逐个对应脚本镜号**，每段只讲那一镜的画面与口播里出现的信息。"
             )
         return ""
 
