@@ -84,6 +84,7 @@ docs/plan/          规划文档（架构 / 测试 / 排期 / 官方要求）
 ```powershell
 uv run pytest -q                      # 全部用例
 uv run pytest --cov=. --cov-report=term-missing
+uv run python scripts/demo_generate.py    # 三示例端到端自检（无需密钥）
 ```
 
 ## 7. 已知限制（诚实说明）

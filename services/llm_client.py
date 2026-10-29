@@ -1,0 +1,587 @@
+"""LLM 客户端（01 §8）：live / mock / replay 三模式，同一套对外的调用形状。
+
+三条判断都体现在代码里：
+1. **没有 key 也能跑**：`effective_mode` 在 live 缺 key 时降级为 mock，
+   而且降级原因要写进 `prompt_run`，不能假装"其实调通了"。
+2. **可重试的才重试**：只有 TIMEOUT / RATE_LIMIT / EMPTY_RESPONSE 走指数退避；
+   结构错误（INVALID_JSON / SCHEMA_MISMATCH）走"修复重试"，最多 2 次。
+3. **密钥不进日志、不进库、不进夹具**：请求体只落白名单字段，响应过 `redact()`。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from config.logging_conf import get_logger, redact
+from config.settings import Settings
+from core.enums import (
+    ContentType,
+    LlmErrorClass,
+    ProjectType,
+    RETRYABLE_ERRORS,
+    Stage,
+)
+from core.prompts import DEFAULT_REGISTRY, Message, PromptRegistry
+from core.schemas import Project, SourceDocument, StrategyDraft
+from services import mock_llm
+
+log = get_logger(__name__)
+
+MAX_TOTAL_ATTEMPTS = 5  # 与 schema.sql 的 attempt CHECK 1..5 对齐
+MAX_REPAIR_ATTEMPTS = 2
+BACKOFF_CAP_S = 8.0
+RESPONSE_TEXT_LIMIT = 2000
+
+
+@dataclass(frozen=True, slots=True)
+class LlmAttempt:
+    number: int
+    status: str  # ok / failed
+    error_class: LlmErrorClass | None
+    latency_ms: int
+    response_text: str = ""
+    http_status: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LlmResult:
+    module: str
+    stage: Stage
+    prompt_version: str
+    prompt_sha256: str
+    model_name: str
+    mode: str
+    request_hash: str
+    idempotency_key: str
+    text: str
+    data: BaseModel
+    attempts: tuple[LlmAttempt, ...]
+    elapsed_ms: int
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    @property
+    def last_attempt(self) -> LlmAttempt:
+        return self.attempts[-1]
+
+    @property
+    def meta(self) -> LlmRunMeta:
+        return LlmRunMeta(
+            module=self.module,
+            stage=self.stage,
+            prompt_version=self.prompt_version,
+            prompt_sha256=self.prompt_sha256,
+            model_name=self.model_name,
+            mode=self.mode,
+            request_hash=self.request_hash,
+            idempotency_key=self.idempotency_key,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LlmRunMeta:
+    """一次生成请求的"身份"：失败时也要能落到 prompt_run 里，所以单独带出来。"""
+
+    module: str
+    stage: Stage
+    prompt_version: str
+    prompt_sha256: str
+    model_name: str
+    mode: str
+    request_hash: str
+    idempotency_key: str
+
+
+class LlmError(RuntimeError):
+    """对 UI 友好：`message_zh` 直接可展示，`error_class` 用于落库与单测断言。"""
+
+    def __init__(
+        self,
+        error_class: LlmErrorClass,
+        message_zh: str,
+        *,
+        attempts: Sequence[LlmAttempt] = (),
+        http_status: int | None = None,
+        detail: str = "",
+        meta: LlmRunMeta | None = None,
+    ) -> None:
+        super().__init__(f"[{error_class}] {message_zh}")
+        self.error_class = error_class
+        self.message_zh = message_zh
+        self.attempts = tuple(attempts)
+        self.http_status = http_status
+        self.detail = detail
+        self.meta = meta
+        self.retryable = error_class in RETRYABLE_ERRORS
+
+
+@dataclass(slots=True)
+class _CallResult:
+    text: str
+    http_status: int | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    request_payload: dict[str, Any] = field(default_factory=dict)
+
+
+class _BackendError(Exception):
+    def __init__(
+        self,
+        error_class: LlmErrorClass,
+        message_zh: str,
+        *,
+        http_status: int | None = None,
+        detail: str = "",
+    ) -> None:
+        super().__init__(message_zh)
+        self.error_class = error_class
+        self.message_zh = message_zh
+        self.http_status = http_status
+        self.detail = detail
+
+
+_STAGE_BY_MODULE: dict[str, Stage] = {
+    "strategy": Stage.strategy,
+    "video_script": Stage.content,
+    "social_post": Stage.content,
+    "claim_repair": Stage.claim_check,
+}
+
+
+class LLMClient:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        registry: PromptRegistry | None = None,
+        transport: httpx.BaseTransport | None = None,
+        sleep: Callable[[float], None] | None = None,
+        rng: random.Random | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.registry = registry or DEFAULT_REGISTRY
+        self._transport = transport
+        self._sleep = sleep or time.sleep
+        self._rng = rng or random.Random(0)
+        self._clock = clock or time.perf_counter
+
+    # ── 对外入口 ─────────────────────────────────────────────
+    def generate_json(
+        self,
+        module: str,
+        *,
+        out_model: type[BaseModel],
+        project: Project,
+        sources: Sequence[SourceDocument],
+        idempotency_key: str,
+        strategy: StrategyDraft | None = None,
+        content_type: ContentType | None = None,
+        platform: str = "",
+    ) -> LlmResult:
+        mode = self.settings.effective_mode
+        messages = self.registry.render(
+            module,
+            project=project,
+            sources=list(sources),
+            strategy=strategy,
+            content_type=content_type,
+            platform=platform,
+        )
+        prompt_version = self.registry.version(module)
+        prompt_sha256 = self.registry.fingerprint(module)
+        request_hash = self._request_hash(mode, prompt_version, messages)
+
+        meta = LlmRunMeta(
+            module=module,
+            stage=_STAGE_BY_MODULE[module],
+            prompt_version=prompt_version,
+            prompt_sha256=prompt_sha256,
+            model_name=self.settings.model,
+            mode=mode,
+            request_hash=request_hash,
+            idempotency_key=idempotency_key,
+        )
+
+        started = self._clock()
+        attempts: list[LlmAttempt] = []
+        retries_left = max(1, self.settings.max_attempts) - 1
+        repairs_left = MAX_REPAIR_ATTEMPTS
+        working_messages = list(messages)
+        last_error: LlmError | None = None
+
+        for number in range(1, MAX_TOTAL_ATTEMPTS + 1):
+            attempt_started = self._clock()
+            try:
+                call = self._call(
+                    mode,
+                    module=module,
+                    project=project,
+                    sources=list(sources),
+                    content_type=content_type,
+                    strategy=strategy,
+                    messages=working_messages,
+                    request_hash=request_hash,
+                )
+            except _BackendError as exc:
+                latency = int((self._clock() - attempt_started) * 1000)
+                attempts.append(
+                    LlmAttempt(
+                        number=number,
+                        status="failed",
+                        error_class=exc.error_class,
+                        latency_ms=latency,
+                        http_status=exc.http_status,
+                    )
+                )
+                last_error = LlmError(
+                    exc.error_class,
+                    exc.message_zh,
+                    attempts=attempts,
+                    http_status=exc.http_status,
+                    detail=exc.detail,
+                    meta=meta,
+                )
+                if exc.error_class in RETRYABLE_ERRORS and retries_left > 0:
+                    retries_left -= 1
+                    self._sleep(self._backoff(number))
+                    log.warning(
+                        "llm retry module=%s attempt=%s error=%s detail=%s",
+                        module,
+                        number,
+                        exc.error_class,
+                        exc.detail,
+                    )
+                    continue
+                raise last_error from exc
+
+            text = call.text.strip()
+            if not text:
+                latency = int((self._clock() - attempt_started) * 1000)
+                attempts.append(
+                    LlmAttempt(
+                        number=number,
+                        status="failed",
+                        error_class=LlmErrorClass.EMPTY_RESPONSE,
+                        latency_ms=latency,
+                        http_status=call.http_status,
+                    )
+                )
+                last_error = LlmError(
+                    LlmErrorClass.EMPTY_RESPONSE,
+                    "模型返回空内容",
+                    attempts=attempts,
+                    http_status=call.http_status,
+                    meta=meta,
+                )
+                if retries_left > 0:
+                    retries_left -= 1
+                    self._sleep(self._backoff(number))
+                    continue
+                raise last_error
+
+            # 先判"是不是 JSON"，再判"是不是我们要的形状"：两种失败的处置完全不同
+            # （前者重问一次通常就好，后者要带着错误信息做修复重试）。
+            shape_error: Exception | None = None
+            error_class: LlmErrorClass | None = None
+            data: BaseModel | None = None
+            try:
+                payload = json.loads(text)
+            except json.JSONDecodeError as exc:
+                error_class = LlmErrorClass.INVALID_JSON
+                shape_error = exc
+            else:
+                try:
+                    data = out_model.model_validate(payload)
+                except ValidationError as exc:
+                    error_class = LlmErrorClass.SCHEMA_MISMATCH
+                    shape_error = exc
+
+            if error_class is not None or data is None:
+                assert shape_error is not None and error_class is not None
+                exc = shape_error
+                latency = int((self._clock() - attempt_started) * 1000)
+                attempts.append(
+                    LlmAttempt(
+                        number=number,
+                        status="failed",
+                        error_class=error_class,
+                        latency_ms=latency,
+                        response_text=self._safe_text(text),
+                        http_status=call.http_status,
+                    )
+                )
+                last_error = LlmError(
+                    error_class,
+                    "模型输出格式异常，正在尝试修复" if repairs_left else "模型输出格式异常，已重试修复仍失败",
+                    attempts=attempts,
+                    http_status=call.http_status,
+                    detail=str(exc)[:500],
+                    meta=meta,
+                )
+                if repairs_left > 0:
+                    repairs_left -= 1
+                    working_messages = self._repair_messages(messages, text, exc)
+                    log.warning("llm repair module=%s attempt=%s error=%s", module, number, error_class)
+                    continue
+                self._dump_debug(module, text, str(exc))
+                raise last_error from exc
+
+            latency = int((self._clock() - attempt_started) * 1000)
+            attempts.append(
+                LlmAttempt(
+                    number=number,
+                    status="ok",
+                    error_class=None,
+                    latency_ms=latency,
+                    response_text=self._safe_text(text),
+                    http_status=call.http_status,
+                )
+            )
+            return LlmResult(
+                module=module,
+                stage=_STAGE_BY_MODULE[module],
+                prompt_version=prompt_version,
+                prompt_sha256=prompt_sha256,
+                model_name=self.settings.model,
+                mode=mode,
+                request_hash=request_hash,
+                idempotency_key=idempotency_key,
+                text=text,
+                data=data,
+                attempts=tuple(attempts),
+                elapsed_ms=int((self._clock() - started) * 1000),
+                input_tokens=call.input_tokens,
+                output_tokens=call.output_tokens,
+            )
+
+        raise last_error or LlmError(LlmErrorClass.UNKNOWN, "未知错误", meta=meta)
+
+    # ── 三种模式 ─────────────────────────────────────────────
+    def _call(
+        self,
+        mode: str,
+        *,
+        module: str,
+        project: Project,
+        sources: list[SourceDocument],
+        content_type: ContentType | None,
+        strategy: StrategyDraft | None,
+        messages: list[Message],
+        request_hash: str,
+    ) -> _CallResult:
+        if mode == "live":
+            return self._call_live(messages, request_hash=request_hash)
+        if mode == "replay":
+            return self._call_replay(request_hash)
+        return self._call_mock(
+            module, project=project, sources=sources, content_type=content_type, strategy=strategy
+        )
+
+    def _call_mock(
+        self,
+        module: str,
+        *,
+        project: Project,
+        sources: list[SourceDocument],
+        content_type: ContentType | None,
+        strategy: StrategyDraft | None,
+    ) -> _CallResult:
+        fixture = self._fixture_path(module, project.project_type, content_type)
+        if fixture.is_file():
+            try:
+                payload = json.loads(fixture.read_text(encoding="utf-8"))
+                return _CallResult(text=str(payload["response"]["content"]))
+            except (json.JSONDecodeError, KeyError, TypeError) as exc:
+                raise _BackendError(
+                    LlmErrorClass.UNKNOWN,
+                    f"离线夹具 {fixture.name} 已损坏",
+                    detail=str(exc),
+                ) from exc
+        data = mock_llm.synthesize(
+            module, project=project, sources=sources, content_type=content_type, strategy=strategy
+        )
+        return _CallResult(text=data.model_dump_json())
+
+    def _call_replay(self, request_hash: str) -> _CallResult:
+        path = self.settings.cassette_dir / f"{request_hash}.json"
+        if not path.is_file():
+            raise _BackendError(
+                LlmErrorClass.CONFIG_MISSING,
+                "缺少离线录制数据（replay 未命中），请改用 mock 模式或重新录制",
+                detail=str(path),
+            )
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            return _CallResult(text=str(payload["response"]["content"]))
+        except (KeyError, TypeError) as exc:
+            raise _BackendError(
+                LlmErrorClass.CONFIG_MISSING, f"离线录制文件 {path.name} 结构不完整", detail=str(exc)
+            ) from exc
+
+    def _call_live(self, messages: list[Message], *, request_hash: str) -> _CallResult:
+        if not self.settings.api_key:
+            raise _BackendError(
+                LlmErrorClass.CONFIG_MISSING, "未配置模型密钥，已切换离线演示模式"
+            )
+        url = f"{self.settings.base_url.rstrip('/')}/chat/completions"
+        body: dict[str, Any] = {
+            "model": self.settings.model,
+            "messages": messages,
+            "temperature": self.settings.temperature,
+            "max_tokens": self.settings.max_tokens,
+        }
+        if self.settings.json_mode:
+            body["response_format"] = {"type": "json_object"}
+        headers = {"Authorization": f"Bearer {self.settings.api_key}"}
+        try:
+            with httpx.Client(
+                timeout=httpx.Timeout(self.settings.timeout_s, connect=5.0),
+                transport=self._transport,
+                headers=headers,
+            ) as client:
+                response = client.post(url, json=body)
+        except httpx.TimeoutException as exc:
+            raise _BackendError(
+                LlmErrorClass.TIMEOUT, "模型响应超时，可重试或缩短资料", detail=str(exc)
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise _BackendError(
+                LlmErrorClass.TIMEOUT, "网络不可用；离线演示模式下仍可继续", detail=str(exc)
+            ) from exc
+
+        self._raise_for_status(response.status_code, response.text)
+        try:
+            payload = response.json()
+        except json.JSONDecodeError as exc:
+            raise _BackendError(
+                LlmErrorClass.INVALID_JSON, "模型服务返回了非 JSON 响应", detail=response.text[:300]
+            ) from exc
+
+        choice = (payload.get("choices") or [{}])[0] if isinstance(payload.get("choices"), list) else {}
+        finish_reason = choice.get("finish_reason")
+        content = (choice.get("message") or {}).get("content") or ""
+        usage = payload.get("usage") or {}
+        if finish_reason == "content_filter":
+            raise _BackendError(
+                LlmErrorClass.UNKNOWN,
+                "模型拒绝生成该内容，请调整资料或限制条件",
+                detail="content_filter",
+            )
+        if not str(content).strip():
+            raise _BackendError(LlmErrorClass.EMPTY_RESPONSE, "模型返回空内容")
+
+        text = str(content)
+        if self.settings.cassette_mode == "record":
+            self._record_cassette(request_hash, messages, text, payload)
+        return _CallResult(
+            text=text,
+            http_status=response.status_code,
+            input_tokens=usage.get("prompt_tokens"),
+            output_tokens=usage.get("completion_tokens"),
+        )
+
+    @staticmethod
+    def _raise_for_status(status: int, body: str) -> None:
+        if status in (401, 403):
+            raise _BackendError(
+                LlmErrorClass.AUTH,
+                "密钥无效或无权限，请检查 CREATORFLOW_LLM_API_KEY",
+                http_status=status,
+                detail=body[:300],
+            )
+        if status == 429:
+            raise _BackendError(
+                LlmErrorClass.RATE_LIMIT, "调用过于频繁，正在重试", http_status=status
+            )
+        if status >= 500:
+            raise _BackendError(
+                LlmErrorClass.TIMEOUT,
+                f"模型服务暂时不可用（HTTP {status}），正在重试",
+                http_status=status,
+            )
+        if status in (400, 422):
+            raise _BackendError(
+                LlmErrorClass.UNKNOWN,
+                f"请求被模型服务拒绝（HTTP {status}），请报告此错误码",
+                http_status=status,
+                detail=body[:300],
+            )
+
+    # ── 辅助 ────────────────────────────────────────────────
+    def _request_hash(self, mode: str, prompt_version: str, messages: list[Message]) -> str:
+        raw = json.dumps(
+            {"mode": mode, "model": self.settings.model, "version": prompt_version, "messages": messages},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _fixture_path(
+        self, module: str, project_type: ProjectType, content_type: ContentType | None
+    ) -> Path:
+        suffix = content_type.value if content_type else "none"
+        return self.settings.cassette_dir / f"{module}__{project_type.value}__{suffix}.json"
+
+    def _backoff(self, attempt: int) -> float:
+        return min(self.settings.backoff_base_s * 2 ** (attempt - 1), BACKOFF_CAP_S) + self._rng.uniform(0, 0.3)
+
+    def _repair_messages(self, original: list[Message], bad_text: str, exc: Exception) -> list[Message]:
+        errors = str(exc)[:800]
+        repair = self.registry.render_repair(errors=errors)
+        return [
+            *original,
+            {"role": "assistant", "content": bad_text[:RESPONSE_TEXT_LIMIT]},
+            repair[-1],
+        ]
+
+    def _safe_text(self, text: str) -> str:
+        return redact(text[:RESPONSE_TEXT_LIMIT], self.settings.api_key or "")
+
+    def _dump_debug(self, module: str, text: str, detail: str) -> None:
+        try:
+            target = self.settings.log_dir / "debug"
+            target.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            path = target / f"{module}-{stamp}.txt"
+            path.write_text(
+                redact(f"# detail\n{detail}\n\n# raw\n{text}", self.settings.api_key or ""),
+                encoding="utf-8",
+            )
+        except OSError:
+            log.exception("无法写出调试现场 module=%s", module)
+
+    def _record_cassette(
+        self, request_hash: str, messages: list[Message], text: str, payload: dict[str, Any]
+    ) -> None:
+        target = self.settings.cassette_dir
+        target.mkdir(parents=True, exist_ok=True)
+        usage = payload.get("usage") or {}
+        record = {
+            "_meta": {
+                "request_hash": request_hash,
+                "model": self.settings.model,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            },
+            "request": {
+                "model": self.settings.model,
+                "temperature": self.settings.temperature,
+                "max_tokens": self.settings.max_tokens,
+                "messages": messages,
+            },
+            "response": {"content": redact(text, self.settings.api_key or ""), "usage": usage},
+        }
+        path = target / f"{request_hash}.json"
+        path.write_text(
+            json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        log.info("已录制夹具 %s", path.name)

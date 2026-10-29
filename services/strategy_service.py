@@ -1,0 +1,109 @@
+"""策略生成（01 §6）：项目 + 资料 → 一版可编辑的策略草稿。
+
+这里只做编排：取输入、调模型、落 prompt_run、写策略、写 generated 事件。
+真正的"事实校验"发生在内容阶段（策略里没有逐条主张，只有命題级假设）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from core.enums import ActorType, EventAction, LlmErrorClass, TargetType
+from core.ids import new_id, utcnow
+from core.llm_io import StrategyOut
+from core.schemas import PromptRun, ReviewEvent, StrategyDraft
+from core.workflow import strategy_draft_from_out
+from services import prompt_runs
+from services.llm_client import LLMClient, LlmError, LlmResult
+
+
+class ServiceError(RuntimeError):
+    """可直接展示给用户的业务错误（不是程序 bug）。"""
+
+    def __init__(
+        self, message_zh: str, *, error_class: LlmErrorClass | None = None, detail: str = ""
+    ) -> None:
+        super().__init__(message_zh)
+        self.message_zh = message_zh
+        self.error_class = error_class
+        self.detail = detail
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyRun:
+    strategy: StrategyDraft
+    llm: LlmResult
+    prompt_runs: tuple[PromptRun, ...]
+
+
+def preflight(project, sources) -> None:
+    """硬前置条件只有两条：项目存在、至少一条资料。
+
+    背景/目标为空时生成结果会空泛，但那属于质量建议：UI 用提示条说明，
+    不在服务层直接拒绝——否则用户第一次点"生成"就被挡住。
+    """
+    if project is None:
+        raise ServiceError("项目不存在，可能已被删除；请回首页重新选择项目")
+    if not sources:
+        raise ServiceError(
+            "这个项目还没有任何资料。请先在「① 项目与资料」里添加至少一条资料，"
+            "否则生成的内容会缺少事实依据"
+        )
+
+
+def generate_strategy(
+    project_id: str,
+    *,
+    repo,
+    llm: LLMClient,
+    force_new_version: bool = True,
+) -> StrategyRun:
+    project = repo.get_project(project_id)
+    sources = repo.list_sources(project_id)
+    preflight(project, sources)
+
+    latest = repo.latest_strategy(project_id)
+    version = repo.next_strategy_version(project_id) if force_new_version or latest is None else latest.version
+    idempotency_key = f"strategy:{project_id}:v{version}"
+
+    try:
+        result = llm.generate_json(
+            "strategy",
+            out_model=StrategyOut,
+            project=project,
+            sources=sources,
+            idempotency_key=idempotency_key,
+        )
+    except LlmError as exc:
+        _persist_failure(repo, project_id, exc)
+        raise ServiceError(exc.message_zh, error_class=exc.error_class, detail=exc.detail) from exc
+
+    runs = prompt_runs.persist(
+        repo,
+        prompt_runs.build_prompt_runs(project_id=project_id, meta=result.meta, attempts=result.attempts),
+    )
+    assert isinstance(result.data, StrategyOut)
+    draft = strategy_draft_from_out(project_id, version, result.data, prompt_run_id=runs[-1].id)
+    repo.add_strategy(draft)
+    repo.add_event(
+        ReviewEvent(
+            id=new_id("review"),
+            project_id=project_id,
+            target_type=TargetType.strategy,
+            target_id=draft.id,
+            target_version=version,
+            action=EventAction.generated,
+            actor_type=ActorType.ai,
+            note=f"{result.module} {result.prompt_version} · {len(result.attempts)} 次尝试",
+            created_at=utcnow(),
+        )
+    )
+    return StrategyRun(strategy=draft, llm=result, prompt_runs=runs)
+
+
+def _persist_failure(repo, project_id: str, exc: LlmError) -> None:
+    """失败也留痕：先把已经发生的尝试写进去，再抛给 UI。"""
+    if exc.meta is None or not exc.attempts:
+        return
+    runs = prompt_runs.build_prompt_runs(project_id=project_id, meta=exc.meta, attempts=exc.attempts)
+    prompt_runs.persist(repo, runs)

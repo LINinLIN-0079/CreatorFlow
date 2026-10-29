@@ -1,0 +1,90 @@
+"""模型可见的输出契约（01 §5.4 / §9）。
+
+这个文件是"模型能写什么"的边界，因此刻意**比领域模型窄**：
+- 没有 `review_status` / `reviewer_note` / `validated_source_ids`；
+- 没有 id、时间戳、版本号——这些由程序分配；
+- `extra="forbid"`，模型多写一个字段就整份作废（`SCHEMA_MISMATCH`），
+  而不是"能解析就放行"。宁可重试，也不要悄悄收下模型自封的审核结论。
+"""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from core.enums import ClaimKind
+
+
+class _Out(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class AudienceInsightOut(_Out):
+    text: str = Field(min_length=1, max_length=200)
+    is_assumption: bool
+
+
+class KeyMessageOut(_Out):
+    text: str = Field(min_length=1, max_length=200)
+    priority: int = Field(ge=1, le=5)
+
+
+class ContentPillarOut(_Out):
+    name: str = Field(min_length=1, max_length=40)
+    angle: str = Field(min_length=1, max_length=200)
+
+
+class ChannelPlanOut(_Out):
+    platform: str = Field(min_length=1, max_length=40)
+    cadence: str = Field(default="", max_length=80)
+    note: str = Field(default="", max_length=200)
+
+
+class ExecutionStepOut(_Out):
+    step: str = Field(min_length=1, max_length=120)
+    owner: str = Field(default="", max_length=40)
+    due_hint: str = Field(default="", max_length=40)
+
+
+class StrategyOut(_Out):
+    objective: str = Field(min_length=1, max_length=400)
+    audience_insights: list[AudienceInsightOut] = Field(default_factory=list, max_length=8)
+    key_messages: list[KeyMessageOut] = Field(default_factory=list, max_length=6)
+    content_pillars: list[ContentPillarOut] = Field(default_factory=list, max_length=6)
+    channel_plan: list[ChannelPlanOut] = Field(default_factory=list, max_length=8)
+    execution_checklist: list[ExecutionStepOut] = Field(default_factory=list, max_length=12)
+    missing_information: list[str] = Field(default_factory=list, max_length=10)
+
+
+class ClaimOut(_Out):
+    text: str = Field(min_length=1, max_length=300)
+    evidence_text: str = Field(default="", max_length=300)
+    candidate_source_ids: list[str] = Field(default_factory=list, max_length=6)
+    claim_kind: ClaimKind = ClaimKind.factual
+
+
+class ShotOut(_Out):
+    no: int = Field(ge=1, le=20)
+    duration_s: float = Field(gt=0, le=60)
+    visual: str = Field(min_length=1, max_length=200)
+    vo: str = Field(default="", max_length=200)
+    on_screen: str = Field(default="", max_length=80)
+
+
+class ContentOut(_Out):
+    title: str = Field(min_length=1, max_length=120)
+    body: str = Field(min_length=1, max_length=8000)
+    structured_sections: dict[str, object] = Field(default_factory=dict)
+    claims: list[ClaimOut] = Field(default_factory=list, max_length=20)
+
+
+__all__ = [
+    "AudienceInsightOut",
+    "ChannelPlanOut",
+    "ClaimOut",
+    "ContentOut",
+    "ContentPillarOut",
+    "ExecutionStepOut",
+    "KeyMessageOut",
+    "ShotOut",
+    "StrategyOut",
+]

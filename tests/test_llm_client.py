@@ -1,0 +1,289 @@
+"""提示词与 LLM 客户端（02 的 SVC/PR 组）。
+
+重点不是"能不能调通"，而是三条硬承诺：
+1. 渲染出来的提示词里**不该出现**审核状态字段（模型连"能不能自己标已核实"的暗示都收不到）；
+2. mock / replay / live 三模式共用同一套外层逻辑，无网络也能跑；
+3. 失败要分类、要留痕、要能重试——不重试的错不该重试，该重试的错不能一次就放弃。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+
+import httpx
+import pytest
+
+from core.enums import ContentType, LlmErrorClass, LlmMode, ProjectType
+from core.llm_io import ClaimOut, ContentOut, StrategyOut
+from core.prompts import DEFAULT_REGISTRY, FORBIDDEN_TERMS
+from services import mock_llm
+from services.llm_client import LLMClient, LlmError
+from tests.factories import make_project, make_source
+
+PROJECT = make_project(project_type=ProjectType.intangible_heritage)
+SOURCES = [make_source(PROJECT.id, source_id=f"S{n}") for n in (1, 2, 3)]
+
+
+def _render(module: str, **kwargs) -> str:
+    messages = DEFAULT_REGISTRY.render(module, project=PROJECT, sources=SOURCES, **kwargs)
+    return "\n".join(m["content"] for m in messages)
+
+
+# ── 提示词 ──────────────────────────────────────────────────────────────
+def test_pr01_rendered_prompts_never_mention_review_fields() -> None:
+    rendered = [
+        _render("strategy"),
+        _render("video_script", content_type=ContentType.short_video_script),
+        _render("social_post", content_type=ContentType.social_post),
+    ]
+    for text in rendered:
+        for term in FORBIDDEN_TERMS:
+            assert term not in text, f"提示词里出现了 {term}，模型可能据此自行标注审核状态"
+
+
+def test_pr02_prompt_carries_project_and_source_facts() -> None:
+    text = _render("strategy")
+    assert PROJECT.name in text
+    for source in SOURCES:
+        assert source.source_id in text
+
+
+def test_pr03_video_prompt_asks_for_shots_and_social_for_hashtags() -> None:
+    video = _render("video_script", content_type=ContentType.short_video_script)
+    social = _render("social_post", content_type=ContentType.social_post)
+    assert "分镜" in video
+    assert "话题" in social or "标签" in social
+
+
+def test_pr04_demo_sources_are_marked_in_prompt() -> None:
+    demo = [make_source(PROJECT.id, source_id="S1", is_demo_data=True)]
+    messages = DEFAULT_REGISTRY.render("strategy", project=PROJECT, sources=demo)
+    assert "演示" in "\n".join(m["content"] for m in messages)
+
+
+def test_pr05_versions_and_fingerprints_are_stable() -> None:
+    assert DEFAULT_REGISTRY.version("strategy") == "strategy_v1"
+    first = DEFAULT_REGISTRY.fingerprint("strategy")
+    assert len(first) == 64 and first == DEFAULT_REGISTRY.fingerprint("strategy")
+
+
+def test_pr06_repair_prompt_embeds_validation_error() -> None:
+    messages = DEFAULT_REGISTRY.render_repair(errors="claims.0.text: String should have at least 1 character")
+    assert "claims.0.text" in messages[-1]["content"]
+
+
+def test_pr07_unknown_module_is_rejected() -> None:
+    with pytest.raises((KeyError, ValueError)):
+        DEFAULT_REGISTRY.render("no_such_module", project=PROJECT, sources=[])
+
+
+def test_pr08_model_visible_schema_has_no_review_fields() -> None:
+    for model in (StrategyOut, ContentOut, ClaimOut):
+        names = set(model.model_fields)
+        assert not names & {"review_status", "reviewer_note", "validated_source_ids"}
+    payload = mock_llm.content_out(PROJECT, SOURCES, ContentType.social_post).model_dump()
+    payload["review_status"] = "human_confirmed"
+    with pytest.raises(Exception):
+        ContentOut.model_validate(payload)
+
+
+# ── 客户端 ──────────────────────────────────────────────────────────────
+def _chat(content: str, status: int = 200) -> httpx.Response:
+    return httpx.Response(
+        status,
+        json={"choices": [{"message": {"content": content}}], "usage": {"prompt_tokens": 10, "completion_tokens": 20}},
+    )
+
+
+def _client(settings, handler) -> LLMClient:
+    return LLMClient(
+        settings,
+        transport=httpx.MockTransport(handler),
+        sleep=lambda _s: None,
+        rng=__import__("random").Random(7),
+    )
+
+
+def _live(settings, **overrides):
+    return dataclasses.replace(settings, llm_mode=LlmMode.live, api_key="sk-test-12345678", **overrides)
+
+
+def _valid_strategy_json() -> str:
+    return mock_llm.strategy_out(PROJECT, SOURCES).model_dump_json()
+
+
+def test_lc01_mock_mode_needs_no_network(settings) -> None:
+    client = _client(settings, handler=lambda request: _chat("unused"))
+    result = client.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+    )
+    assert result.mode == "mock"
+    assert isinstance(result.data, StrategyOut)
+    assert [a.status for a in result.attempts] == ["ok"]
+    assert result.meta.idempotency_key == "k1"
+
+
+def test_lc02_mock_output_is_deterministic(settings) -> None:
+    client = _client(settings, handler=lambda request: _chat("unused"))
+    first = client.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+    )
+    second = client.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+    )
+    assert first.text == second.text
+    assert first.request_hash == second.request_hash
+
+
+def test_lc03_live_without_key_falls_back_to_mock(settings) -> None:
+    client = _client(settings, handler=lambda request: _chat("boom"))
+    result = client.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+    )
+    assert client.settings.effective_mode == "mock"
+    assert result.mode == "mock"
+
+
+def test_lc04_rate_limit_is_retried_then_succeeds(settings) -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        return _chat(_valid_strategy_json())
+
+    client = _client(_live(settings), handler)
+    result = client.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+    )
+    assert calls["n"] == 2
+    assert result.attempts[0].error_class is LlmErrorClass.RATE_LIMIT
+    assert result.attempts[-1].status == "ok"
+
+
+def test_lc05_server_error_exhausts_attempts_and_is_retryable(settings) -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(503, json={"error": {"message": "unavailable"}})
+
+    client = _client(_live(settings, max_attempts=3), handler)
+    with pytest.raises(LlmError) as excinfo:
+        client.generate_json(
+            "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+        )
+    assert excinfo.value.error_class is LlmErrorClass.TIMEOUT
+    assert excinfo.value.retryable is True
+    assert len(excinfo.value.attempts) == 3
+    assert calls["n"] == 3
+    assert excinfo.value.meta is not None
+
+
+def test_lc06_auth_error_is_not_retried(settings) -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(401, json={"error": {"message": "bad key"}})
+
+    client = _client(_live(settings), handler)
+    with pytest.raises(LlmError) as excinfo:
+        client.generate_json(
+            "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+        )
+    assert excinfo.value.error_class is LlmErrorClass.AUTH
+    assert excinfo.value.retryable is False
+    assert calls["n"] == 1
+    assert "密钥" in excinfo.value.message_zh or "API Key" in excinfo.value.message_zh
+
+
+def test_lc07_invalid_json_is_repaired(settings) -> None:
+    replies = iter(["这不是 JSON", _valid_strategy_json()])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _chat(next(replies))
+
+    client = _client(_live(settings), handler)
+    result = client.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+    )
+    assert [a.status for a in result.attempts] == ["failed", "ok"]
+    assert result.attempts[0].error_class is LlmErrorClass.INVALID_JSON
+
+
+def test_lc08_persistently_broken_json_fails_after_repairs(settings, tmp_path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _chat('{"objective": ""}')
+
+    client = _client(_live(settings, log_dir=tmp_path / "logs"), handler)
+    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
+    with pytest.raises(LlmError) as excinfo:
+        client.generate_json(
+            "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+        )
+    assert excinfo.value.error_class is LlmErrorClass.SCHEMA_MISMATCH
+    assert len(excinfo.value.attempts) == 3, "1 次失败 + 2 次修复重试"
+    assert list((tmp_path / "logs" / "debug").glob("*")), "失败的原始响应必须留档便于复盘"
+
+
+def test_lc09_empty_response_is_retried_by_retryable_mapping(settings) -> None:
+    replies = iter(["   ", _valid_strategy_json()])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _chat(next(replies))
+
+    client = _client(_live(settings), handler)
+    result = client.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+    )
+    assert result.attempts[0].error_class is LlmErrorClass.EMPTY_RESPONSE
+    assert result.attempts[-1].status == "ok"
+
+
+def test_lc10_replay_miss_reports_missing_cassette(settings) -> None:
+    client = _client(dataclasses.replace(settings, llm_mode=LlmMode.replay), handler=lambda r: _chat("x"))
+    with pytest.raises(LlmError) as excinfo:
+        client.generate_json(
+            "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+        )
+    assert excinfo.value.error_class is LlmErrorClass.CONFIG_MISSING
+    assert "录制" in excinfo.value.message_zh
+    assert excinfo.value.retryable is False
+
+
+def test_lc11_live_record_writes_cassette(settings, tmp_path) -> None:
+    cassette_dir = tmp_path / "cassettes"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _chat(_valid_strategy_json())
+
+    client = _client(
+        _live(settings, cassette_dir=cassette_dir, cassette_mode="record", log_dir=tmp_path / "logs"),
+        handler,
+    )
+    result = client.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+    )
+    files = list(cassette_dir.glob("*.json"))
+    assert len(files) == 1
+    payload = json.loads(files[0].read_text(encoding="utf-8"))
+    saved = json.dumps(payload, ensure_ascii=False)
+    assert "sk-test" not in saved, "录制文件不得包含真实密钥"
+    assert result.request_hash == files[0].stem
+
+
+def test_lc12_content_module_routes_to_right_stage(settings) -> None:
+    client = _client(settings, handler=lambda request: _chat("x"))
+    video = client.generate_json(
+        "video_script",
+        out_model=ContentOut,
+        project=PROJECT,
+        sources=SOURCES,
+        idempotency_key="c1",
+        content_type=ContentType.short_video_script,
+    )
+    assert video.stage.value == "content"
+    assert ContentType.short_video_script.value in video.idempotency_key or video.idempotency_key == "c1"

@@ -118,3 +118,90 @@
 
 **G1 通过（2026-10-29）**。下一阶段 P2：`services/llm_client.py` 三模式
 （live/mock/replay）+ 提示词模块 + 生成流水线。
+
+---
+
+## P2 · 生成链路（2026-10-29）
+
+### 目标
+
+让"项目 + 资料"真的能产出策略与两类内容，并且**在没有密钥、没有网络的情况下也能演示**。
+
+### 命令
+
+| 目的 | 命令 |
+|---|---|
+| 全量测试 | `uv run pytest -q` |
+| 覆盖率 | `uv run pytest -q --cov=. --cov-report=term-missing` |
+| 端到端冒烟（三示例） | `uv run python scripts/demo_generate.py` |
+| 单示例 | `uv run python scripts/demo_generate.py --key local_tourism` |
+
+### 交付物
+
+| 文件 | 行数 | 作用 |
+|---|---|---|
+| `core/prompts.py` | 311 | 四个提示词模块（`strategy_v1` / `video_script_v1` / `social_post_v1` / `claim_repair_v1`）+ 渲染断言 |
+| `core/llm_io.py` | 96 | 模型可见的输出 schema，**不含**任何审核状态字段 |
+| `core/validation.py` | 243 | 来源校验、去重、状态裁决（纯函数） |
+| `core/workflow.py` | 163 | 模型输出 → 内容草稿 + 主张 + 链接 + 问题 |
+| `services/mock_llm.py` | 155 | 按规则从输入推导的离线作答（不是写死的假数据） |
+| `services/llm_client.py` | 575 | live / mock / replay 三模式、重试、修复重试、录制 |
+| `services/prompt_runs.py` | 47 | 把每次尝试落成 `prompt_run` 行（成功与失败都落） |
+| `services/strategy_service.py` | 106 | 策略生成编排 + `generated` 事件 |
+| `services/content_service.py` | 114 | 内容生成编排 + 原子落库 + `generated` 事件 |
+| `scripts/demo_generate.py` | 93 | 三示例端到端冒烟，产出 `build/g2_summary.json` |
+| `tests/test_llm_client.py` | 300 | 提示词 8 条 + 客户端 12 条（PR/LC 组） |
+| `tests/test_pipeline.py` | 160 | 校验与流水线 10 条（WF 组） |
+| `tests/test_services.py` | 175 | 服务编排与失败留痕 9 条（SVC 组） |
+
+### 四个坑
+
+1. **`model_validate_json` 不抛 `JSONDecodeError`**：pydantic v2 把"不是 JSON"也包成
+   `ValidationError`，于是所有解析失败都被判成 `SCHEMA_MISMATCH`，走了"带 schema 反馈的
+   修复重试"而不是"重问一次"。改成 `json.loads` → `model_validate` 两步判定，
+   `INVALID_JSON` 与 `SCHEMA_MISMATCH` 才各归各位（LC-07 / LC-08 断言）。
+2. **提示词渲染返回的是 dict 不是对象**：`render()` 给的是
+   `[{"role": "system", "content": ...}]`，测试里按 `.content` 取会 `AttributeError`。
+   这提醒了一件更重要的事：**"提示词里不许出现 `review_status`"这条断言必须对渲染后的
+   文本做**，所以模板正文里连"不要输出审核状态"这类禁止句都不能写——否则断言失败，
+   而模型的越界行为只能靠 `extra="forbid"` 兜底判 `SCHEMA_MISMATCH`。
+3. **前置条件写太死会挡住正常流程**：最初把"背景与目标必填"设成硬前置，结果
+   "只录了资料、还没写目标"的项目连内容生成都点不动。硬前置只留两条：项目存在、
+   至少一条资料；质量建议交给 UI 的提示条。
+4. **失败也要留痕，但错误对象得带元数据**：`prompt_run.request_hash` 是必填列，
+   而 `LlmError` 原本只有错误分类，失败那一刻拿不到请求身份。补了 `LlmRunMeta`
+   （module/stage/prompt 版本与指纹/model/mode/request_hash/idempotency_key），
+   `LlmResult` 与 `LlmError` 都带 `meta`——失败的行才能完整落库（SVC-07 断言）。
+
+### 真实证据
+
+```
+$ uv run pytest -q
+104 passed in 8.16s
+
+$ uv run pytest -q --cov=. --cov-report=term-missing
+TOTAL   1641   156   262   45   88.0%
+
+$ uv run python scripts/demo_generate.py
+数据库：D:\DSH\work output\CreatorFlow\build\g2_demo.db
+模式：mock（离线演示模式：不联网，返回固定样例内容）
+- cultural_product     策略v1  文案v1(3 主张/3 待核实)  脚本v1(3 主张/3 待核实)  issues=[]
+- intangible_heritage  策略v1  文案v1(3 主张/3 待核实)  脚本v1(3 主张/3 待核实)  issues=[]
+- local_tourism        策略v1  文案v1(3 主张/3 待核实)  脚本v1(3 主张/3 待核实)  issues=[]
+```
+
+### G2 判定
+
+| 判据 | 实测 | 结论 |
+|---|---|---|
+| 无密钥可生成（mock 模式） | 三示例全部生成，`mode=mock`，`mode_reason` 含"离线演示" | ✅ |
+| 三类项目各出 1 策略 + 2 内容 | `g2_summary.json` 三份，每份 1 策略 + 文案 + 脚本 | ✅ |
+| 生成即带事实标注 | 每篇 3 条主张，全部 `needs_review`，无一被自动标为已核实 | ✅ |
+| 无效来源可追溯 | 注入 `S9` 时落 `source_id_not_found` + `claim_without_source`，原文保留（WF-02 / SVC-08） | ✅ |
+| 失败可分类可留痕 | 401 → `AUTH` 不重试且落 `status=failed` 行；503 → 3 次重试后 `TIMEOUT`（LC-05/06、SVC-07） | ✅ |
+| 提示词不含审核字段 | 四个模块渲染结果均不含禁词（PR-01） | ✅ |
+| 版本自增且不可覆盖 | 策略 1→2、内容同类 1→2，UNIQUE 约束挡住重复版本 | ✅ |
+
+**G2 通过（2026-10-29）**。下一阶段 P3：审核状态机（`review_service.mark_claim` 单一入口）、
+人工编辑、版本与 `review_event` 留痕，以及 UI 的编辑与审核页。
+

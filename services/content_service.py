@@ -1,0 +1,115 @@
+"""内容生成（01 §6）：项目 + 资料（+ 策略）→ 一版带事实标注的内容草稿。
+
+区别于点"生成一篇文案"的地方：这里生成完立刻做来源校验与状态裁决，
+所以落库的草稿天生带得住"哪句有来源、哪句待核实"。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from core.enums import ActorType, ContentType, EventAction, LlmErrorClass, TargetType
+from core.ids import new_id, utcnow
+from core.llm_io import ContentOut
+from core.schemas import Claim, ClaimSource, ContentDraft, PromptRun, ReviewEvent, ValidationIssue
+from core.workflow import PipelineStats, run_content_pipeline
+from services import prompt_runs
+from services.llm_client import LLMClient, LlmError, LlmResult
+from services.strategy_service import ServiceError, preflight
+
+MODULE_BY_TYPE: dict[ContentType, str] = {
+    ContentType.short_video_script: "video_script",
+    ContentType.social_post: "social_post",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ContentRun:
+    content: ContentDraft
+    claims: tuple[Claim, ...]
+    links: tuple[ClaimSource, ...]
+    issues: tuple[ValidationIssue, ...]
+    stats: PipelineStats
+    llm: LlmResult
+    prompt_runs: tuple[PromptRun, ...]
+
+
+def generate_content(
+    project_id: str,
+    content_type: ContentType,
+    *,
+    repo,
+    llm: LLMClient,
+    strategy_id: str | None = None,
+) -> ContentRun:
+    project = repo.get_project(project_id)
+    sources = repo.list_sources(project_id)
+    preflight(project, sources)
+
+    strategy = repo.get_strategy(strategy_id) if strategy_id else repo.latest_strategy(project_id)
+    version = repo.next_content_version(project_id, content_type)
+    idempotency_key = f"content:{project_id}:{content_type.value}:v{version}"
+
+    try:
+        result = llm.generate_json(
+            MODULE_BY_TYPE[content_type],
+            out_model=ContentOut,
+            project=project,
+            sources=sources,
+            idempotency_key=idempotency_key,
+            strategy=strategy,
+            content_type=content_type,
+            platform=(strategy.channel_plan[0].platform if strategy and strategy.channel_plan else ""),
+        )
+    except LlmError as exc:
+        _persist_failure(repo, project_id, exc)
+        raise ServiceError(exc.message_zh, error_class=exc.error_class, detail=exc.detail) from exc
+
+    runs = prompt_runs.persist(
+        repo,
+        prompt_runs.build_prompt_runs(project_id=project_id, meta=result.meta, attempts=result.attempts),
+    )
+    assert isinstance(result.data, ContentOut)
+    pipeline = run_content_pipeline(
+        project,
+        sources,
+        result.data,
+        content_type=content_type,
+        version=version,
+        strategy_id=strategy.id if strategy else None,
+        prompt_run_id=runs[-1].id,
+    )
+    repo.add_content_bundle(pipeline.content, pipeline.claims, pipeline.links, pipeline.issues)
+    repo.add_event(
+        ReviewEvent(
+            id=new_id("review"),
+            project_id=project_id,
+            target_type=TargetType.content,
+            target_id=pipeline.content.id,
+            target_version=version,
+            action=EventAction.generated,
+            actor_type=ActorType.ai,
+            note=(
+                f"{result.module} {result.prompt_version} · {len(result.attempts)} 次尝试 · "
+                f"待核实 {pipeline.stats.pending} 条"
+            ),
+            created_at=utcnow(),
+        )
+    )
+    return ContentRun(
+        content=pipeline.content,
+        claims=pipeline.claims,
+        links=pipeline.links,
+        issues=pipeline.issues,
+        stats=pipeline.stats,
+        llm=result,
+        prompt_runs=runs,
+    )
+
+
+def _persist_failure(repo, project_id: str, exc: LlmError) -> None:
+    if exc.meta is None or not exc.attempts:
+        return
+    prompt_runs.persist(
+        repo, prompt_runs.build_prompt_runs(project_id=project_id, meta=exc.meta, attempts=exc.attempts)
+    )
