@@ -56,11 +56,7 @@ def _sidebar(settings: Settings) -> str:
         st.caption(f"模型：`{settings.model}`")
         st.caption(f"版本：v{APP_VERSION}")
         if settings.effective_mode == "mock":
-            st.info(
-                "离线演示模式：不联网，用固定样例走完整流程。"
-                "配好 `.env` 里的密钥即可切换真实模型。",
-                icon="🧪",
-            )
+            st.caption("🧪 离线演示模式：配好 `.env` 里的密钥即可切换真实模型。")
     return choice
 
 

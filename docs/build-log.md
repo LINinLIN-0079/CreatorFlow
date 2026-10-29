@@ -337,3 +337,62 @@ $ uv run pytest -q tests/test_ui_flow.py
 6 行主张全部带已关联来源——这正是"不隐藏待核实项"的可验证据。
 
 **G4 通过（2026-10-29）**。P5：材料、彩排、11-27 冻结、11-28~30 提交。
+## P4 补记 · 浏览器级实测（Windows MCP + CDP，2026-10-29）
+
+P4 的功能测试全绿之后，我按用户要求用 Windows MCP 在真实桌面上点了一遍。
+结论先说：**Windows MCP 的截图能力可用，但合成输入（点击 / 键盘）没有到达目标窗口**，
+所以最终用 CDP（浏览器调试协议）驱动真实 Edge 完成点击，MCP 负责屏幕截图存档。
+
+### MCP 输入为什么没生效（实测证据，不是猜测）
+
+| 步骤 | 现象 |
+|---|---|
+| `Snapshot` / `Screenshot` | 正常，能拍到 Edge、DHCP、DSH 三个窗口 |
+| `ControlStatus` | 从 `user`（用户占用）转到 `ai`（我可以操作）成功 |
+| `Click` 点「明白」按钮 | 前后截图 **sha256 完全一致**，弹窗没关 |
+| `Shortcut ctrl+r` | 同样零像素变化 |
+| `GetForegroundWindow`（pwsh 复核） | 目标窗口**确实是前台窗口**，`App` 反复报 `No windows found` |
+
+前台窗口确认无误、输入却完全无效果，说明 MCP 的输入通道和目标窗口不在同一个会话/桌面上。
+这不是项目的问题，也不是我没找到按钮——所以换 CDP 驱动，仍然算"真实浏览器里的点击"。
+
+### 这一轮点出来的 3 个真问题
+
+1. **① 页显示有项目，② 页却说"请先新建项目"**（口径打架）。
+   根因：① 页的下拉框默认显示第一个项目，但没写进 `session_state`；
+   `require_project()` 拿到 `None` 就提示去建项目。修法：`selected_project_id()` 在没选中时
+   默认选中列表第一个项目并写回 session_state（项目被删仍会失效）。
+2. **离线演示提示在同一屏出现两次**：页面顶部横幅的标题是「🧪 离线演示模式」，
+   说明句又以「离线演示模式：」开头，渲染成 `**🧪 离线演示模式** — 离线演示模式：不联网…`；
+   侧栏还有第二个 `st.info`。修法：说明句改成「不联网，用固定样例走完整流程（配置密钥后可切换真实模型）」，
+   侧栏那条降级为一行 `st.caption`。
+3. **导出在某一种情况下直接崩**：`AttributeError: 'str' object has no attribute 'value'`
+   （页面 ④ 点「生成 Markdown 导出」必现）。根因：`ReviewEvent.before_status/after_status`
+   在领域模型里是 `str`，而 `_events_section()` 一律按枚举取 `.value`。
+   只要有任何一次人工审核（`marked_reviewed`），导出就崩——**单元测试没抓到**，
+   因为导出用例里没人先点过一次"确认"。修法：加 `_code()`（有 `.value` 取它，否则 `str()`），
+   补一条回归用例 `test_有审核事件时导出不崩且记录状态变化`。
+
+顺带把 Streamlit 的 `Deploy` 按钮藏掉了（`.streamlit/config.toml` → `[client] toolbarMode = "minimal"`），
+评审现场不应出现开发入口。
+
+### 可复跑的脚本
+
+```powershell
+# 需要浏览器以调试端口启动；脚本会自己拉起一个独立窗口（不影响你正在用的浏览器）
+uv run python scripts/ui_browser_check.py --keep
+```
+
+14 项断言：四页可达、② 页认得出当前项目、生成策略、③ 页可确认主张、④ 页导出成功并出现下载按钮、
+全程无前端异常。截图落在 `build/ui-test/`。
+
+### 判定
+
+| 判据 | 实测 | 结论 |
+|---|---|---|
+| 真实浏览器能跑通全流程 | Edge 里 ①→②→③→④ 点完，导出文件生成 | ✅ |
+| 前端无异常 | `[data-testid="stException"]` 全程为空 | ✅ |
+| 修复后回归 | `pytest -q` → **149 passed** | ✅ |
+| 演示环境干净 | 无 Deploy 按钮、无重复横幅 | ✅ |
+
+**G4 复验通过（2026-10-29）**。

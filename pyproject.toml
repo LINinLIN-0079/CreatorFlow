@@ -12,6 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "websocket-client>=1.9",
     "pytest>=8,<9",
     "pytest-cov>=5,<7",
 ]

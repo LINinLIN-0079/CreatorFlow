@@ -135,5 +135,7 @@ uvicorn==0.54.0
     # via streamlit
 watchdog==6.0.0 ; sys_platform != 'darwin'
     # via streamlit
+websocket-client==1.9.2
+    # via creatorflow
 websockets==17.3
     # via streamlit

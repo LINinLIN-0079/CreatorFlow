@@ -44,12 +44,20 @@ def get_llm(settings: Settings):
 
 
 def selected_project_id(repo: Repository) -> str | None:
-    """记住用户在上一个页面选中的项目；项目被删掉时自动失效。"""
+    """记住用户选中的项目；没选过时默认第一个项目，项目被删掉时自动失效。
+
+    ① 页的下拉框本来就默认显示第一个项目，如果这里返回 None，② 页会提示
+    「请先在①页新建项目」——同一次会话里两页说法打架，这是真实的体验 bug。
+    """
     project_id = st.session_state.get(PROJECT_KEY)
-    if project_id and repo.get_project(project_id) is None:
-        st.session_state.pop(PROJECT_KEY, None)
+    if project_id and repo.get_project(project_id) is not None:
+        return project_id
+    st.session_state.pop(PROJECT_KEY, None)
+    projects = repo.list_projects()
+    if not projects:
         return None
-    return project_id
+    st.session_state[PROJECT_KEY] = projects[0].id
+    return projects[0].id
 
 
 def set_selected_project(project_id: str) -> None:

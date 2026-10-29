@@ -158,7 +158,7 @@ class Settings:
         if self.llm_mode == "live" and not self.llm_configured:
             return f"未配置 {_key('LLM_API_KEY')}，已自动切换为离线演示模式"
         if self.effective_mode == "mock":
-            return "离线演示模式：不联网，返回固定样例内容"
+            return "不联网，用固定样例走完整流程（配置密钥后可切换真实模型）"
         if self.effective_mode == "replay":
             return f"录制回放模式：夹具目录 {self.cassette_dir}"
         return ""

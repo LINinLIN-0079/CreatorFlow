@@ -260,3 +260,25 @@ def test_分镜与话题标签各自渲染(repo, project, sources):
     assert "### 3.3 话题标签" in doc.markdown
     assert "#淄博 #周边游" in doc.markdown
 
+
+
+def test_有审核事件时导出不崩且记录状态变化(repo) -> None:
+    """真 bug 回归：mark_claim 产生的 review_event 里 before_status 是 str，
+    导出渲染曾经对它取 .value -> AttributeError: 'str' object has no attribute 'value'。
+    """
+    from services import review_service
+
+    project = make_project(name="审核后导出")
+    repo.create_project(project)
+    _draft, claims = _add_content(repo, project, specs=[{"text": "帆布包为 12 安棉帆布[S1]"}])
+    claim = claims[0]
+
+    review_service.mark_claim(
+        claim.id, "human_confirmed", repo=repo, note="已电话确认"
+    )
+
+    doc = export_service.build_markdown(project.id, repo=repo)
+    assert "待核实" in doc.markdown
+    section = doc.markdown[doc.markdown.index("## 6 审核记录") :]
+    assert "待核实 → 已人工确认" in section
+    assert "local_user" in section

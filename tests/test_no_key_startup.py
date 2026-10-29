@@ -18,7 +18,7 @@ def test_没有密钥也能加载配置(clean_env: pytest.MonkeyPatch) -> None:
 
     assert settings.effective_mode == "mock"
     assert settings.llm_configured is False
-    assert "离线演示" in settings.mode_reason
+    assert "不联网" in settings.mode_reason
 
 
 def test_声明live但无密钥自动降级并给出原因(clean_env: pytest.MonkeyPatch) -> None:

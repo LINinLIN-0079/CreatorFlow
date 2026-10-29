@@ -261,6 +261,15 @@ def _pending_section(doc_claims: list[tuple[str, int, Claim]]) -> str:
     return "".join(parts)
 
 
+def _code(value: object) -> str:
+    """枚举取 .value，普通字符串原样返回。
+
+    `ReviewEvent.before_status/after_status` 在领域模型里是 `str`（不是枚举），
+    而其它字段是 StrEnum——渲染层如果一律 `x.value`，一遇到审核事件就崩。
+    """
+    return value.value if hasattr(value, "value") else str(value)
+
+
 def _events_section(events: list[ReviewEvent], content_names: dict[str, str] | None = None) -> str:
     content_names = content_names or {}
     parts = ["## 6 审核记录\n\n"]
@@ -270,17 +279,17 @@ def _events_section(events: list[ReviewEvent], content_names: dict[str, str] | N
     for event in events:
         change = ""
         if event.before_status or event.after_status:
-            before = STATUS_ZH.get(event.before_status.value, "—") if event.before_status else "—"
-            after = STATUS_ZH.get(event.after_status.value, "—") if event.after_status else "—"
+            before = STATUS_ZH.get(_code(event.before_status), "—") if event.before_status else "—"
+            after = STATUS_ZH.get(_code(event.after_status), "—") if event.after_status else "—"
             change = f"{before} → {after}"
-        target = event.target_type.value
+        target = _code(event.target_type)
         if target == "content":
             target = content_names.get(event.target_id, "content")
-        actor = ACTOR_ZH.get(event.actor_type.value, event.actor_type.value)
+        actor = ACTOR_ZH.get(_code(event.actor_type), _code(event.actor_type))
         if event.actor_type is ActorType.human:
             actor = f"{actor}（{_cell(event.actor_label)}）"
         parts.append(
-            f"| {_fmt_time(event.created_at)} | {ACTION_ZH.get(event.action.value, event.action.value)} "
+            f"| {_fmt_time(event.created_at)} | {ACTION_ZH.get(_code(event.action), _code(event.action))} "
             f"| {target} v{event.target_version or '-'} "
             f"| {change or '—'} | {actor} | {_cell(event.note) or '—'} |\n"
         )

@@ -1,0 +1,7 @@
+[client]
+# 评审演示时不要出现 "Deploy" 按钮等开发入口
+toolbarMode = "minimal"
+
+[server]
+# 关掉使用统计上报，本地也不外连
+enableStaticServing = false
