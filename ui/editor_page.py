@@ -1,8 +1,8 @@
 """页面 ③ 内容编辑与审核（本项目的核心页）。
 
-左侧正文可编辑，右侧逐条列出「事实性主张」及其来源与状态。
-只有人能把一条主张标成「已人工确认」——模型做不到。
-P0 为界面骨架；P3（11-13~11-17）接入校验与审核。
+左边改正文，右边逐条过事实性主张。
+关键规矩：**只有人能把一条主张标成「已人工确认」**——模型做不到，
+因为这个字段根本不在模型能看到的 JSON schema 里；就算它硬塞，Pydantic 也会拒。
 """
 
 from __future__ import annotations
@@ -10,44 +10,229 @@ from __future__ import annotations
 import streamlit as st
 
 from config.settings import Settings
-from ui.common import footer, key_value_table, mode_banner, not_ready, page_header
+from core.enums import ContentType, ReviewStatus
+from services.content_service import generate_content
+from services.errors import ServiceError
+from services.review_service import (
+    HumanConfirmationRequired,
+    ReviewError,
+    edit_content,
+    mark_claim,
+)
+from ui.common import footer, page_header, mode_banner
+from ui.runtime import get_llm, get_repo, require_project
 
 VERSION = "0.1.0"
+
+TYPE_LABEL = {
+    ContentType.short_video_script: "短视频脚本",
+    ContentType.social_post: "社交文案",
+}
+
+STATUS_LABEL = {
+    ReviewStatus.needs_review: "待核实",
+    ReviewStatus.human_confirmed: "已人工确认",
+    ReviewStatus.rejected: "已驳回",
+}
+
+STATUS_ICON = {
+    ReviewStatus.needs_review: "🟡",
+    ReviewStatus.human_confirmed: "🟢",
+    ReviewStatus.rejected: "🔴",
+}
+
+
+def _shots_table(content) -> None:
+    shots = content.structured_sections.get("shots") or []
+    if not shots:
+        return
+    st.markdown("**分镜**")
+    st.dataframe(
+        [
+            {
+                "镜头": shot.get("no", ""),
+                "时长(s)": shot.get("duration_s", ""),
+                "画面": shot.get("visual", ""),
+                "旁白": shot.get("vo", ""),
+                "字幕": shot.get("on_screen", ""),
+            }
+            for shot in shots
+            if isinstance(shot, dict)
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+
+
+def _claim_row(repo, claim) -> None:
+    status = claim.review_status
+    with st.container(border=True):
+        head, actions = st.columns([3, 2])
+        with head:
+            st.markdown(f"{STATUS_ICON[status]} **{claim.seq}. {claim.text}**")
+            bits = [f"`{STATUS_LABEL[status]}`"]
+            if claim.claim_kind != "factual":
+                bits.append(f"类型 `{claim.claim_kind}`")
+            if claim.validated_source_ids:
+                bits.append("来源 " + "、".join(f"`{s}`" for s in claim.validated_source_ids))
+            else:
+                bits.append("**无有效来源**")
+            st.caption(" · ".join(bits))
+            if claim.candidate_source_ids and not claim.validated_source_ids:
+                st.caption("候选来源（未通过校验）：" + "、".join(claim.candidate_source_ids))
+            if claim.evidence_text:
+                st.caption(f"依据：{claim.evidence_text}")
+            if claim.reviewer_note:
+                st.caption(f"审核备注：{claim.reviewer_note}")
+
+        with actions:
+            note = st.text_input(
+                "审核备注", key=f"note_{claim.id}", placeholder="为什么这样判断", label_visibility="collapsed"
+            )
+            col_ok, col_no = st.columns(2)
+            if col_ok.button("✅ 确认无误", key=f"ok_{claim.id}"):
+                _mark(repo, claim.id, ReviewStatus.human_confirmed, note)
+            if col_no.button("🚫 驳回", key=f"no_{claim.id}"):
+                _mark(repo, claim.id, ReviewStatus.rejected, note)
+
+
+def _mark(repo, claim_id: str, status: ReviewStatus, note: str) -> None:
+    try:
+        mark_claim(claim_id, status, repo=repo, note=note)
+    except HumanConfirmationRequired as exc:  # 理论上 UI 里不会发生；写清楚兜底
+        st.error(exc.message_zh)
+        return
+    except ReviewError as exc:
+        st.warning(exc.message_zh)
+        return
+    st.rerun()
+
+
+def _render_content(repo, content) -> None:
+    st.markdown(f"#### {content.title}")
+    st.caption(
+        f"v{content.version} · {TYPE_LABEL.get(content.content_type, content.content_type)} · "
+        f"{content.created_at:%Y-%m-%d %H:%M}"
+    )
+
+    issues = repo.list_issues(content.id)
+    if issues:
+        st.warning(
+            "校验发现的问题（正文未被自动改写，请你决定怎么改）："
+        )
+        for issue in issues:
+            target = issue.claim_id or "全文"
+            st.markdown(f"- `{issue.code}` · {target}：{issue.detail or '—'}")
+
+    left, right = st.columns([3, 2])
+    with left:
+        with st.form(f"edit_{content.id}"):
+            body = st.text_area("正文（改完点保存，会产生新版本）", value=content.body, height=320)
+            note = st.text_input("这次改了什么", placeholder="例如：删掉没有来源的那句")
+            saved = st.form_submit_button("保存为新版本")
+        if saved:
+            try:
+                result = edit_content(content.id, repo=repo, body=body, note=note)
+            except (ReviewError, HumanConfirmationRequired) as exc:
+                st.error(exc.message_zh)
+            else:
+                st.success(f"已保存为 v{result.content.version}")
+                st.rerun()
+        _shots_table(content)
+
+    with right:
+        claims = repo.claims_for_content(content.id)
+        counts = {"待核实": 0, "已人工确认": 0, "已驳回": 0}
+        for claim in claims:
+            counts[STATUS_LABEL[claim.review_status]] += 1
+        st.markdown(
+            f"#### 事实性主张（{len(claims)}）\n"
+            f"🟡 待核实 {counts['待核实']} · 🟢 已确认 {counts['已人工确认']} · "
+            f"🔴 已驳回 {counts['已驳回']}"
+        )
+        if counts["待核实"] == 0 and claims:
+            st.success("本篇所有主张都已人工过一遍。导出时可标注为已全部审核。")
+        for claim in claims:
+            _claim_row(repo, claim)
+
+    with st.expander("操作时间线（谁、什么时候、把什么改成了什么）"):
+        events = [e for e in repo.list_events(content.project_id, limit=50)]
+        if not events:
+            st.caption("还没有操作记录。")
+        for event in events:
+            st.markdown(
+                f"- `{event.created_at:%m-%d %H:%M}` **{event.action}** · "
+                f"{event.target_type} `{event.target_id[-8:]}` · 操作者 {event.actor_type}"
+                + (f" · {event.before_status}→{event.after_status}" if event.after_status else "")
+                + (f" · 备注：{event.note}" if event.note else "")
+            )
 
 
 def render(settings: Settings) -> None:
     page_header(
         "内容编辑与审核",
-        "两类内容：短视频脚本、社交文案。正文可改；每一条事实性主张都要能指回一条资料",
+        "两类内容：短视频脚本、社交文案。正文可改；每条事实性主张都要能指回一条资料",
         icon="③",
     )
     mode_banner(settings)
+    repo = get_repo(settings)
+    llm = get_llm(settings)
 
-    st.divider()
-    not_ready(
-        "P3（11-13 ~ 11-17，来源校验、状态裁决与人工确认）",
-        [
-            "内容切换：短视频脚本 / 社交文案，各自独立版本号",
-            "正文编辑器 + 结构化分镜（镜头号、时长、画面、旁白、字幕）",
-            "主张表：主张文本 / 关联来源 / 状态 / 备注，逐条可点「确认无误」或「驳回」",
-            "来源无效时标红显示并说明原因，正文里的引用标记同步标红但**不改写你的原文**",
-            "版本列表与操作时间线（谁在什么时候改了什么）",
-        ],
+    project_id, project = require_project(repo)
+    if not project:
+        st.info("请先在「① 项目与资料」里新建项目或载入一个演示示例。")
+        footer(settings, VERSION)
+        return
+
+    st.caption(f"当前项目：**{project.name}**")
+    content_type = st.radio(
+        "内容类型",
+        list(ContentType),
+        format_func=lambda t: TYPE_LABEL[t],
+        horizontal=True,
+    )
+    contents = [c for c in repo.list_contents(project_id) if c.content_type == content_type]
+
+    if not contents:
+        st.info(
+            f"这个项目还没有{TYPE_LABEL[content_type]}。生成一版开始审核——"
+            "生成的内容里每条事实性主张都会默认是「待核实」。"
+        )
+        if st.button("生成内容", type="primary"):
+            with st.spinner("正在生成……"):
+                try:
+                    run = generate_content(project_id, content_type, repo=repo, llm=llm)
+                except ServiceError as exc:
+                    st.error(f"生成失败：{exc.message_zh}")
+                    if exc.error_class:
+                        st.caption(f"错误类型：`{exc.error_class}`")
+                    st.stop()
+            st.success(f"已生成 v{run.content.version}，{len(run.claims)} 条主张待核实")
+            st.rerun()
+        footer(settings, VERSION)
+        return
+
+    versions = {c.version: c for c in contents}
+    latest = max(versions)
+    chosen = st.selectbox(
+        "版本", sorted(versions, reverse=True), index=0, format_func=lambda v: f"v{v} · {versions[v].title}"
+    )
+    content = versions[chosen]
+
+    col_gen, col_note = st.columns([1, 3])
+    if col_gen.button("再生成一版", help="新版本会重新走一遍生成与校验"):
+        with st.spinner("正在生成……"):
+            try:
+                run = generate_content(project_id, content_type, repo=repo, llm=llm)
+            except ServiceError as exc:
+                st.error(f"生成失败：{exc.message_zh}")
+                st.stop()
+        st.success(f"已生成 v{run.content.version}")
+        st.rerun()
+    col_note.caption(
+        "提醒：模型给的 JSON 里没有「审核状态」这个字段，所以它无法把自己写的标成已确认。"
     )
 
     st.divider()
-    st.subheader("三种状态，含义必须分清")
-    key_value_table(
-        [
-            ("待核实", "系统默认值。来源已关联但它仍是待核实——**关联来源 ≠ 事实已被确认**"),
-            ("已人工确认", "只能由人点击产生，且会记下时间与备注；模型无权写入"),
-            ("已驳回", "人判断这条不成立或不适合传播，导出时不会作为可用内容出现"),
-        ],
-        ("状态", "含义"),
-    )
-    st.caption(
-        "模型给我们的 JSON 里根本没有「状态」这个字段——它想标也标不了。"
-        "这是「不编造事实」这条红线的技术兜底。"
-    )
-
+    _render_content(repo, content)
     footer(settings, VERSION)

@@ -14,19 +14,11 @@ from core.llm_io import StrategyOut
 from core.schemas import PromptRun, ReviewEvent, StrategyDraft
 from core.workflow import strategy_draft_from_out
 from services import prompt_runs
+from services.errors import ServiceError
 from services.llm_client import LLMClient, LlmError, LlmResult
 
 
-class ServiceError(RuntimeError):
-    """可直接展示给用户的业务错误（不是程序 bug）。"""
-
-    def __init__(
-        self, message_zh: str, *, error_class: LlmErrorClass | None = None, detail: str = ""
-    ) -> None:
-        super().__init__(message_zh)
-        self.message_zh = message_zh
-        self.error_class = error_class
-        self.detail = detail
+# ServiceError 由 services.errors 提供，这里再导出一次，既有 import 路径继续可用。
 
 
 @dataclass(frozen=True, slots=True)

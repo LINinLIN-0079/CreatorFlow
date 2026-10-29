@@ -205,3 +205,77 @@ $ uv run python scripts/demo_generate.py
 **G2 通过（2026-10-29）**。下一阶段 P3：审核状态机（`review_service.mark_claim` 单一入口）、
 人工编辑、版本与 `review_event` 留痕，以及 UI 的编辑与审核页。
 
+## P3 · 审核状态机、人工编辑与页面接线（2026-10-29）
+
+预算 0.5 人天（06 §5 的 11-09~11-13 压缩版）。这一阶段的目标只有一个：
+让「只有人能确认事实」这句话从口号变成**按钮点得动、数据库拦得住、事件查得到**。
+
+### 交付物
+
+| 文件 | 行数 | 作用 |
+|---|---|---|
+| `services/review_service.py` | 353 | 审核唯一入口：`mark_claim` / `edit_content` / `review_summary` |
+| `services/errors.py` | 29 | `ServiceError` 上移，避免三个服务互相 import |
+| `services/llm_factory.py` | 19 | UI 只能经此拿客户端（守住 ui 不 import `services.llm_client`） |
+| `ui/runtime.py` | 77 | 缓存 Repository / LLMClient、当前项目、示例载入 |
+| `ui/project_page.py` | 207 | 建项目、加资料、载入三示例 |
+| `ui/strategy_page.py` | 132 | 生成/查看策略，分区渲染七块内容 |
+| `ui/editor_page.py` | 238 | 生成内容、改正文产生新版本、逐条确认/驳回、时间线 |
+| `ui/export_page.py` | 96 | 审核进度总览 + 操作时间线（导出留到 P4） |
+| `tests/test_review.py` | 249 | REV-01~17：状态入口、幂等、非法流转、编辑、留痕 |
+| `tests/test_ui_flow.py` | 101 | AppTest 真点按钮：审核、策略生成 |
+
+### 关键实现
+
+- **硬拦在前**：`_require_human()` 是 `mark_claim` 与 `edit_content` 的第一行，
+  `ActorType.ai` / `system` / 任意乱字符串一律抛 `HumanConfirmationRequired`，
+  连数据库都不会被碰（REV-01/02 断言状态未变）。
+- **幂等但留痕**：同一状态重复点击不写第二条事件；只改备注时单独记一条
+  `before_status == after_status` 的事件（REV-05/06）。
+- **不许退回待核实**：`human_confirmed → needs_review` 直接抛 `ReviewError`，
+  否定只能走"驳回"；驳回后可以改判回确认（REV-07/08）。
+- **编辑产生新版本**：旧版本原样保留，主张随版本复制、**审核状态与备注一并继承**——
+  人做过的判断不该因为改了一句旁白被静默重置（REV-10/11）。
+- **事件表就是留痕**：`edited` 记 before/after 正文（截断 8000 字符），
+  `marked_reviewed` 记 before/after 状态 + 备注 + actor（REV-04/12）。
+
+### 命令与结果
+
+```bash
+$ uv run pytest -q
+129 passed in 11.61s
+
+$ uv run pytest -q --cov=. --cov-report=term-missing
+TOTAL   2100   309   392    67   82.0%
+services/review_service.py   110   2   26   1   97.8%
+
+$ uv run pytest -q tests/test_ui_flow.py
+3 passed
+```
+
+### 四个坑
+
+1. **AppTest 的元素会过期**：页面切换后仍持有上一棵树的 `radio`，再 `.set_value()` 会触发
+   `KeyError: 'st.session_state has no key "$$ID-...-None"'`——报错位置在 Streamlit 内部的
+   `get_widget_states`，跟业务代码毫无关系。改成每轮 `app.sidebar.radio[0]` 重新取。
+2. **`use_container_width` 已进入废弃倒计时**（1.66 起提示 2025-12-31 移除），
+   统一改为 `width="stretch"`，免得 P4 再返工一遍所有表格。
+3. **`load_example` 与 `load_into_repo` 是两个函数**：前者只读 JSON 返回 `ExampleSpec`，
+   后者才写库。我按"一个函数搞定"写了测试，`TypeError: takes 1 positional argument`。
+4. **断言要盯用户真看到的那一版**：审核页默认停在短视频脚本，测试却去断言社交文案，
+   于是"功能明明好了"却报失败。测试失败先分辨是代码错还是断言选错了对象。
+
+### G3 判定
+
+| 判据 | 实测 | 结论 |
+|---|---|---|
+| 审核状态只能人来改 | 非 human 四种入参全部被拒，状态未变（REV-01/02） | ✅ |
+| 来源关联不等于事实确认 | 有 `validated` 链接的主张仍是 `needs_review`，不自动提升（REV-03 前置） | ✅ |
+| 状态流转受控 | 确认↔驳回可改判、不许退回待核实、未知状态报错（REV-07/08/09） | ✅ |
+| 人工编辑产生新版本 | 旧版本保留、新版本 v+1、主张与状态继承（REV-10/11） | ✅ |
+| 每次动作用户可回溯 | `review_event` 含 actor/before/after/备注（REV-04/06/12） | ✅ |
+| 页面上真能点 | AppTest 点「确认无误」→ 库里变 `human_confirmed` + 事件 actor=human | ✅ |
+| 审核进度可汇总 | `review_summary` 输出待核实/已确认/已驳回/总数（REV-16/17） | ✅ |
+
+**G3 通过（2026-10-29）**。下一阶段 P4：Markdown 导出（必须附「仍需核实」清单）、
+`eval_run.py` 指标、免安装目录包与 G4/G5。

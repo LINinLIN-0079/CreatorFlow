@@ -1,7 +1,7 @@
 """页面 ② 策略工作台。
 
-展示并编辑传播策略：目标、受众洞察、核心信息、内容支柱、渠道计划、执行清单、缺失信息。
-P0 为界面骨架；P2（11-03~11-12）接入生成与落库。
+输入是项目的资料，输出是「可执行」的传播策略：目标、受众洞察（明确标为假设）、
+核心信息、内容支柱、渠道计划、执行清单、还缺什么信息。
 """
 
 from __future__ import annotations
@@ -9,37 +9,124 @@ from __future__ import annotations
 import streamlit as st
 
 from config.settings import Settings
-from ui.common import footer, mode_banner, not_ready, page_header
+from services.errors import ServiceError
+from services.strategy_service import generate_strategy
+from ui.common import footer, page_header, mode_banner
+from ui.runtime import get_llm, get_repo, require_project
 
 VERSION = "0.1.0"
+
+
+def _render_strategy(strategy) -> None:
+    st.markdown(f"#### 传播目标\n{strategy.objective or '—'}")
+
+    st.markdown("#### 受众洞察")
+    for item in strategy.audience_insights:
+        text = item.get("text", "") if isinstance(item, dict) else str(item)
+        is_assumption = item.get("is_assumption", True) if isinstance(item, dict) else True
+        tag = "**〔假设，待验证〕** " if is_assumption else ""
+        st.markdown(f"- {tag}{text}")
+
+    st.markdown("#### 核心信息")
+    for item in strategy.key_messages:
+        text = item.get("text", "") if isinstance(item, dict) else str(item)
+        priority = item.get("priority", "") if isinstance(item, dict) else ""
+        st.markdown(f"- {text}" + (f"  `优先级 {priority}`" if priority else ""))
+
+    cols = st.columns(2)
+    with cols[0]:
+        st.markdown("#### 内容支柱")
+        for item in strategy.content_pillars:
+            name = item.get("name", "") if isinstance(item, dict) else str(item)
+            angle = item.get("angle", "") if isinstance(item, dict) else ""
+            st.markdown(f"- **{name}**：{angle}")
+    with cols[1]:
+        st.markdown("#### 渠道计划")
+        for item in strategy.channel_plan:
+            if not isinstance(item, dict):
+                st.markdown(f"- {item}")
+                continue
+            st.markdown(
+                f"- **{item.get('platform', '')}** · {item.get('cadence', '')}"
+                f"  \n{item.get('note', '')}"
+            )
+
+    st.markdown("#### 执行清单")
+    for i, item in enumerate(strategy.execution_checklist, start=1):
+        if isinstance(item, dict):
+            st.markdown(
+                f"{i}. {item.get('step', '')} — 责任：{item.get('owner', '')}；"
+                f"时间：{item.get('due_hint', '')}"
+            )
+        else:
+            st.markdown(f"{i}. {item}")
+
+    if strategy.missing_information:
+        st.warning("**还缺这些信息**（模型主动说明，不是它编的）：")
+        for item in strategy.missing_information:
+            st.markdown(f"- {item}")
 
 
 def render(settings: Settings) -> None:
     page_header(
         "策略工作台",
-        "模型基于你的资料给出传播策略；「受众洞察」里凡是推断都标明为假设，可改可删",
+        "从资料到可执行方案：目标 → 洞察（标为假设）→ 核心信息 → 支柱 → 渠道 → 清单",
         icon="②",
     )
     mode_banner(settings)
+    repo = get_repo(settings)
+    llm = get_llm(settings)
+
+    project_id, project = require_project(repo)
+    if not project:
+        st.info("请先在「① 项目与资料」里新建项目或载入一个演示示例。")
+        footer(settings, VERSION)
+        return
+
+    sources = repo.list_sources(project_id)
+    st.caption(f"当前项目：**{project.name}** · 资料 {len(sources)} 条")
+
+    latest = repo.latest_strategy(project_id)
+    left, right = st.columns([1, 3])
+    with left:
+        clicked = st.button(
+            "生成新版本策略" if latest else "生成传播策略",
+            type="primary",
+            disabled=not sources,
+            help=None if sources else "至少需要一条资料才能生成",
+        )
+    with right:
+        if latest:
+            st.caption(f"当前最新：v{latest.version} · 生成于 {latest.created_at:%m-%d %H:%M}")
+        else:
+            st.caption("还没有策略。点左边生成第一版。")
+
+    if clicked:
+        with st.spinner("正在生成策略……（失败会自动重试，最多 5 次）"):
+            try:
+                run = generate_strategy(project_id, repo=repo, llm=llm)
+            except ServiceError as exc:
+                st.error(f"生成失败：{exc.message_zh}")
+                if exc.error_class:
+                    st.caption(f"错误类型：`{exc.error_class}`")
+                st.stop()
+        st.success(f"已生成策略 v{run.strategy.version}")
+        st.caption(
+            f"模式 `{run.llm.mode}` · 提示词 `{run.llm.prompt_version}` · "
+            f"耗时 {run.llm.elapsed_ms} ms · 尝试 {len(run.llm.attempts)} 次"
+        )
+        latest = run.strategy
 
     st.divider()
-    not_ready(
-        "P2（11-03 ~ 11-12，生成流水线与策略落库）",
-        [
-            "生成按钮：按当前项目 + 资料生成一版策略，记录模型名、提示词版本、耗时与成败",
-            "七个板块：传播目标 / 受众洞察（含「假设」标记）/ 核心信息 / 内容支柱 / 渠道计划 / 执行清单 / 缺失信息",
-            "每个板块可编辑，保存为新版本；旧版本只读保留",
-            "重新生成不会覆盖历史版本，只在版本列表里新增一条",
-        ],
-    )
-
-    st.divider()
-    st.subheader("为什么策略要单独一页")
-    st.markdown(
-        "- **先想清楚再写**：先定目标与受众，再写文案，避免直接让模型「来十条抖音文案」。\n"
-        "- **假设要显形**：受众洞察里「年轻人喜欢国潮」如果没有资料支撑，就必须标成假设，"
-        "而不是混在结论里。\n"
-        "- **可追溯**：每条核心信息最终都会落到内容里的具体主张上，主张再回到来源。"
-    )
+    if latest is None:
+        st.info("生成后会在这里看到目标、洞察、核心信息、内容支柱、渠道计划与执行清单。")
+    else:
+        _render_strategy(latest)
+        with st.expander("版本历史"):
+            for draft in repo.list_strategies(project_id):
+                st.markdown(
+                    f"- v{draft.version} · {draft.created_at:%Y-%m-%d %H:%M} · "
+                    f"{(draft.objective or '')[:40]}"
+                )
 
     footer(settings, VERSION)

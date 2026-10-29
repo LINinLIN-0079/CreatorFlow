@@ -43,7 +43,6 @@ def test_首页显示离线演示提示(monkeypatch, tmp_path) -> None:
 
 def test_四个页面都能渲染(monkeypatch, tmp_path) -> None:
     app = _fresh_app(monkeypatch, tmp_path)
-    radio = app.sidebar.radio[0]
 
     for label, expected in [
         ("② 策略工作台", "策略工作台"),
@@ -51,7 +50,9 @@ def test_四个页面都能渲染(monkeypatch, tmp_path) -> None:
         ("④ 导出与历史", "导出与历史"),
         ("① 项目与资料", "项目与资料"),
     ]:
-        radio.set_value(label).run()
+        # 每轮重新取控件：AppTest 的元素绑定在上一棵树上的 widget id，
+        # 页面切换后旧对象可能指向已不存在的 id（stale element）。
+        app.sidebar.radio[0].set_value(label).run()
         assert not app.exception, f"{label} 渲染异常：{[e.value for e in app.exception]}"
         assert expected in app.title[0].value
 
