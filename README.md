@@ -84,6 +84,8 @@ examples/           三个示例项目（标注为演示数据）
 tests/              pytest
 scripts/            建库、指标、打包辅助
 docs/plan/          规划文档（架构 / 测试 / 排期 / 官方要求）
+docs/deliverables/  提交材料（AI 应用说明 / 演示脚本 / 答辩卡 / 提交清单 / 案例 / 测试报告）
+docs/build-log.md   开发过程与踩坑记录（含每次门禁的实测输出）
 ```
 
 ---
