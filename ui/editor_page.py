@@ -46,7 +46,17 @@ STATUS_ICON = {
 }
 
 
-def _generate(repo, llm, project_id: str, content_type: ContentType, *, script_id: str | None = None):
+def _generate(
+    repo,
+    llm,
+    project_id: str,
+    content_type: ContentType,
+    *,
+    script_id: str | None = None,
+    source_ids: list[str] | None = None,
+    strategy_id: str | None = None,
+    user_note: str = "",
+):
     """跑一次生成，把"进行中 / 成功 / 失败"三种状态都收在一个 st.status 里。
 
     踩过的坑：原来用 `with st.spinner(...)` 包住 try，失败分支里 `st.stop()`，
@@ -56,7 +66,14 @@ def _generate(repo, llm, project_id: str, content_type: ContentType, *, script_i
     with st.status("正在生成……", expanded=False) as status:
         try:
             run = generate_content(
-                project_id, content_type, repo=repo, llm=llm, script_id=script_id
+                project_id,
+                content_type,
+                repo=repo,
+                llm=llm,
+                script_id=script_id,
+                source_ids=source_ids,
+                strategy_id=strategy_id,
+                user_note=user_note,
             )
         except ServiceError as exc:
             status.update(label=f"生成失败：{exc.message_zh}", state="error")
@@ -333,6 +350,49 @@ def render(settings: Settings) -> None:
         return
 
     st.caption(f"当前项目：**{project.name}**")
+
+    sources_all = repo.list_sources(project_id)
+    strategies = repo.list_strategies(project_id)
+    with st.expander("⚙️ 生成设置（参考哪些资料、哪一版策略、你自己的想法）", expanded=False):
+        st.caption(
+            "不选资料等于全部；模型只会看到你勾选的资料，也只会引用它们。"
+            "「我的想法」会原样进提示词，优先级高于策略，但不能违反资料里的事实。"
+        )
+        picked_sources: list[str] = []
+        if sources_all:
+            picked_sources = st.multiselect(
+                "这次参考哪些资料",
+                options=[item.source_id for item in sources_all],
+                default=[item.source_id for item in sources_all],
+                format_func=lambda sid: next(
+                    (f"{sid} · {item.title[:24]}" for item in sources_all if item.source_id == sid), sid
+                ),
+                key=f"cf_gen_sources_{project_id}",
+            )
+        else:
+            st.warning("这个项目还没有资料，生成出来的内容会全部标为待核实。")
+
+        strategy_choice: str | None = None
+        if strategies:
+            options = [item.version for item in strategies]
+            picked = st.selectbox(
+                "参考哪一版策略",
+                options,
+                index=0,
+                format_func=lambda v: f"v{v}（最新）" if v == options[0] else f"v{v}",
+                key=f"cf_gen_strategy_{project_id}",
+            )
+            strategy_choice = next(item.id for item in strategies if item.version == picked)
+        else:
+            st.caption("还没有策略：先到「② 策略工作台」生成一版，生成内容时会自动参考最新策略。")
+
+        user_note = st.text_area(
+            "我的想法 / 要求（可留空）",
+            key=f"cf_gen_note_{project_id}",
+            height=90,
+            placeholder="例如：开头要提到价格；不要用「宝子们」这种称呼；结尾引导到店体验。",
+        )
+
     content_type = st.radio(
         "内容类型",
         list(ContentType),
@@ -350,7 +410,15 @@ def render(settings: Settings) -> None:
             "生成的内容里每条事实性主张都会默认是「待核实」。"
         )
         if st.button("生成内容", type="primary"):
-            run, error = _generate(repo, llm, project_id, content_type)
+            run, error = _generate(
+                repo,
+                llm,
+                project_id,
+                content_type,
+                source_ids=picked_sources or None,
+                strategy_id=strategy_choice,
+                user_note=user_note,
+            )
             if run is not None:
                 st.rerun()
         footer(settings, VERSION)
@@ -365,7 +433,15 @@ def render(settings: Settings) -> None:
 
     col_gen, col_note = st.columns([1, 3])
     if col_gen.button("再生成一版", help="新版本会重新走一遍生成与校验"):
-        run, error = _generate(repo, llm, project_id, content_type)
+        run, error = _generate(
+            repo,
+            llm,
+            project_id,
+            content_type,
+            source_ids=picked_sources or None,
+            strategy_id=strategy_choice,
+            user_note=user_note,
+        )
         if run is not None:
             st.rerun()
     col_note.caption(

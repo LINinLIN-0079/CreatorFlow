@@ -11,6 +11,7 @@ import streamlit as st
 from config.settings import Settings
 from core.schemas import as_dict
 from services.errors import ServiceError
+from services.export_service import export_strategy
 from services.strategy_service import generate_strategy
 from ui.common import footer, page_header, mode_banner
 from ui.runtime import get_llm, get_repo, require_project
@@ -184,6 +185,30 @@ def render(settings: Settings) -> None:
             "另外两个页面的「生成内容」默认引用最新一版策略。"
         )
     _render_strategy(shown)
+
+    # 策略也要能单独带走：教练/队友看的是这一版策略，不该逼他们导整份方案。
+    export_col, note_col = st.columns([1, 3])
+    if export_col.button(
+        "导出这一版策略（Markdown）",
+        key=f"cf_export_strategy_{shown.id}",
+        help="只导策略本体；正文与待核实清单在「④ 导出与历史」里导完整方案。",
+    ):
+        try:
+            result = export_strategy(
+                project_id, repo=repo, export_dir=settings.export_dir, strategy_id=shown.id
+            )
+        except ServiceError as exc:
+            st.error(exc.message_zh)
+        else:
+            st.success(f"已导出：{result.filename}")
+            st.download_button(
+                "下载这份策略 Markdown",
+                data=result.doc.markdown,
+                file_name=result.filename,
+                mime="text/markdown",
+                key=f"cf_dl_strategy_{result.record.id}",
+            )
+    note_col.caption("导出会记进「④ 导出与历史」的历史表里，同时写一条导出事件。")
 
     with st.expander("版本历史（含目标首句，用于比对）"):
         for draft in versions:

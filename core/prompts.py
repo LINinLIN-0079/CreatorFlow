@@ -188,6 +188,9 @@ $strategy_block
 资料来源（共 $source_count 条，source_id 必须原样引用）：
 $sources_block
 
+本次作者自己的要求（优先级高于上面的策略，但不得违反资料与事实约束）：
+$user_note
+
 请按 JSON 输出内容草稿，字段：title, body, structured_sections, claims。
 $shape_hint
 """
@@ -300,9 +303,9 @@ def strategy_block(strategy: StrategyDraft) -> str:
 
 _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("strategy", "strategy_v1", STRATEGY_SYSTEM, _STRATEGY_USER),
-    PromptSpec("video_script", "video_script_v2", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
-    PromptSpec("social_post", "social_post_v1", CONTENT_SYSTEM, _CONTENT_USER),
-    PromptSpec("video_copy", "video_copy_v3", CONTENT_SYSTEM, _CONTENT_USER),
+    PromptSpec("video_script", "video_script_v3", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
+    PromptSpec("social_post", "social_post_v2", CONTENT_SYSTEM, _CONTENT_USER),
+    PromptSpec("video_copy", "video_copy_v4", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("claim_repair", "claim_repair_v1", REPAIR_SYSTEM, _REPAIR_USER),
     PromptSpec("research_plan", "research_plan_v1", _RESEARCH_PLAN_SYSTEM, _RESEARCH_PLAN_USER),
     PromptSpec(
@@ -342,6 +345,7 @@ class PromptRegistry:
         content_type: ContentType | None = None,
         platform: str = "",
         errors: str = "",
+        user_note: str = "",
         extra: dict[str, str] | None = None,
     ) -> list[Message]:
         spec = self.spec(module)
@@ -364,6 +368,7 @@ class PromptRegistry:
             "shape_hint": self._shape_hint(content_type),
             "script_block": "（本次没有附带脚本分镜，按项目资料写口播稿）",
             "errors": errors or "（未提供）",
+            "user_note": (user_note.strip() or "（本次没有额外要求）"),
         }
         if extra:
             # 检索研究类模板吃的是 question / web_block 这类额外变量，

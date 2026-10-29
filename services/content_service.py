@@ -49,10 +49,28 @@ def generate_content(
     llm: LLMClient,
     strategy_id: str | None = None,
     script_id: str | None = None,
+    source_ids: list[str] | None = None,
+    user_note: str = "",
 ) -> ContentRun:
     project = repo.get_project(project_id)
-    sources = repo.list_sources(project_id)
-    preflight(project, sources)
+    all_sources = repo.list_sources(project_id)
+    preflight(project, all_sources)
+
+    # 让人能挑"这一篇参考哪几条资料"：没选的资料模型根本看不到。
+    # 这比"先全给、事后过滤主张"可靠——模型不会引用它没看到的东西。
+    sources = all_sources
+    if source_ids is not None:
+        wanted = [sid for sid in source_ids if sid]
+        known = {item.source_id for item in all_sources}
+        missing = [sid for sid in wanted if sid not in known]
+        if missing:
+            raise ServiceError(
+                "这几条资料已经不在了：" + "、".join(missing) + "。刷新页面重新选择。"
+            )
+        if not wanted:
+            raise ServiceError("至少要选一条资料，否则内容没有可依据的事实。")
+        selected = set(wanted)
+        sources = [item for item in all_sources if item.source_id in selected]
 
     strategy = repo.get_strategy(strategy_id) if strategy_id else repo.latest_strategy(project_id)
 
@@ -96,6 +114,7 @@ def generate_content(
             strategy=strategy,
             content_type=content_type,
             platform=(strategy.channel_plan[0].platform if strategy and strategy.channel_plan else ""),
+            user_note=user_note,
             extra=(
                 {"script_block": script_block, "shot_count": str(expected_shots or 0)}
                 if content_type is ContentType.video_copy
@@ -133,7 +152,8 @@ def generate_content(
             actor_type=ActorType.ai,
             note=(
                 f"{result.module} {result.prompt_version} · {len(result.attempts)} 次尝试 · "
-                f"待核实 {pipeline.stats.pending} 条"
+                f"资料 {len(sources)} 条 · 待核实 {pipeline.stats.pending} 条"
+                + (" · 含作者自述要求" if user_note.strip() else "")
             ),
             created_at=utcnow(),
         )

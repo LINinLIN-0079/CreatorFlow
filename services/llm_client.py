@@ -191,6 +191,7 @@ class LLMClient:
         strategy: StrategyDraft | None = None,
         content_type: ContentType | None = None,
         platform: str = "",
+        user_note: str = "",
         extra: dict[str, str] | None = None,
         check: Callable[[object], None] | None = None,
     ) -> LlmResult:
@@ -202,6 +203,7 @@ class LLMClient:
             strategy=strategy,
             content_type=content_type,
             platform=platform,
+            user_note=user_note,
             extra=extra,
         )
         prompt_version = self.registry.version(module)

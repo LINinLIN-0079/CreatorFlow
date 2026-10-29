@@ -515,3 +515,149 @@ def export_markdown(
     )
     repo.add_event(event)
     return ExportResult(doc=doc, record=record, event=event, path=path)
+
+@dataclass(frozen=True, slots=True)
+class StrategyExportDoc:
+    """只有策略的导出（策略工作台用）：不写正文、不写审核，只把这一版策略落成可发的文档。"""
+
+    project: Project
+    strategy: StrategyDraft
+    markdown: str
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyExportResult:
+    doc: StrategyExportDoc
+    record: ExportRecord
+    event: ReviewEvent
+    path: Path
+
+    @property
+    def filename(self) -> str:
+        return self.path.name
+
+
+def build_strategy_markdown(
+    project_id: str, *, repo, strategy_id: str | None = None
+) -> StrategyExportDoc:
+    project = repo.get_project(project_id)
+    if project is None:
+        raise ServiceError(f"项目不存在：{project_id}")
+    strategy = (
+        repo.get_strategy(strategy_id) if strategy_id else repo.latest_strategy(project_id)
+    )
+    if strategy is None:
+        raise ServiceError("还没有传播策略：先在「② 策略工作台」生成一版，再导出。")
+
+    lines: list[str] = [f"# {project.name} · 传播策略 v{strategy.version}", ""]
+    lines += [
+        f"- 项目类型：{TYPE_ZH.get(project.project_type.value, project.project_type.value)}",
+        f"- 生成时间：{_fmt_time(strategy.created_at)}",
+        f"- 来源：AI 生成（资料 {len(repo.list_sources(project_id))} 条）",
+        "",
+        "> 本文件是策略稿，不是事实核查结论。策略中的受众判断凡标注「假设」的均未经调研验证；"
+        "对外使用前请按资料核实。",
+        "",
+    ]
+
+    lines += ["## 1 传播目标", "", strategy.objective or "（空）", ""]
+
+    lines += ["## 2 受众洞察（标注为假设）", ""]
+    for item in strategy.audience_insights:
+        data = _as_dict(item)
+        flag = "〔假设，待验证〕" if str(data.get("is_assumption")).lower() in ("true", "1") else ""
+        lines.append(f"- {flag} {data.get('text', '')}")
+    lines.append("")
+
+    lines += ["## 3 核心信息", ""]
+    for item in strategy.key_messages:
+        data = _as_dict(item)
+        lines.append(f"- {data.get('text', '')}（优先级 {data.get('priority', '')}）")
+    lines.append("")
+
+    lines += ["## 4 内容支柱", ""]
+    for item in strategy.content_pillars:
+        data = _as_dict(item)
+        lines.append(f"- **{data.get('name', '')}**：{data.get('angle', '')}")
+    lines.append("")
+
+    lines += ["## 5 渠道计划", ""]
+    for item in strategy.channel_plan:
+        data = _as_dict(item)
+        lines.append(
+            f"- **{data.get('platform', '')}** · 频次 {data.get('cadence', '')}：{data.get('note', '')}"
+        )
+    lines.append("")
+
+    lines += ["## 6 执行清单", ""]
+    for index, item in enumerate(strategy.execution_checklist, start=1):
+        data = _as_dict(item)
+        lines.append(
+            f"{index}. {data.get('step', '')} — 责任：{data.get('owner', '')}；时间：{data.get('due_hint', '')}"
+        )
+    lines.append("")
+
+    lines += ["## 7 还缺什么信息", ""]
+    if strategy.missing_information:
+        lines += [f"- {item}" for item in strategy.missing_information]
+    else:
+        lines.append("- 本版没有标记缺口，但不代表信息已完备。")
+    lines.append("")
+    lines += ["## 8 说明", "", "本文由 CreatorFlow 依据项目资料生成，未经人工逐条核实；决策前请回到资料原文核对。", ""]
+
+    return StrategyExportDoc(project=project, strategy=strategy, markdown="\n".join(lines))
+
+
+def export_strategy(
+    project_id: str,
+    *,
+    repo,
+    export_dir: Path,
+    strategy_id: str | None = None,
+    actor_label: str = DEFAULT_ACTOR_LABEL,
+    now: datetime | None = None,
+) -> StrategyExportResult:
+    doc = build_strategy_markdown(project_id, repo=repo, strategy_id=strategy_id)
+    folder = Path(export_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    name = safe_filename(
+        project_id,
+        strategy=doc.strategy.version,
+        video=None,
+        post=None,
+        ts=(now or datetime.now()).strftime("%Y%m%d-%H%M%S"),
+    )
+    path = folder / name
+    counter = 1
+    while path.exists():
+        stem = Path(name).stem
+        path = folder / f"{stem}_{counter}.md"
+        counter += 1
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(doc.markdown)
+
+    stamp = utcnow()
+    record = ExportRecord(
+        id=new_id("export"),
+        project_id=project_id,
+        export_format=ExportFormat.markdown,
+        file_path=str(path),
+        file_sha256=hashlib.sha256(doc.markdown.encode("utf-8")).hexdigest(),
+        strategy_version=doc.strategy.version,
+        created_at=stamp,
+    )
+    repo.add_export(record)
+    event = ReviewEvent(
+        id=new_id("review"),
+        project_id=project_id,
+        target_type=TargetType.strategy,
+        target_id=doc.strategy.id,
+        target_version=doc.strategy.version,
+        action=EventAction.exported,
+        actor_type=ActorType.human,
+        actor_label=actor_label,
+        note=f"策略导出：{path.name}",
+        created_at=stamp,
+    )
+    repo.add_event(event)
+    return StrategyExportResult(doc=doc, record=record, event=event, path=path)
