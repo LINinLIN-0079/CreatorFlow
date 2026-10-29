@@ -65,8 +65,9 @@
 | 命令 | 结果 |
 |---|---|
 | `uv run python scripts/init_db.py --db build/p1_check.db` | `schema_version=1 表数量=10`，表名齐全 |
-| `uv run pytest -q` | **57 passed**（P0 的 19 条 + SCH 26 条 + STOR 12 条） |
-| `uv run pytest -q --cov=. --cov-report=term-missing` | TOTAL **86.8%**（schemas 99.2% / database 100% / repository 75.2%） |
+| `uv run python scripts/seed_examples.py --db build/seed_test.db` | 3 个示例项目 + 9 条演示资料入库；重跑跳过 3 个（幂等） |
+| `uv run pytest -q` | **65 passed**（P0 的 19 条 + SCH 26 + STOR 12 + EX 8） |
+| `uv run pytest -q --cov=. --cov-report=term-missing` | TOTAL **87.3%**（schemas 99.2 / database 100 / repository 76.3 / example_service 89.6） |
 
 ### 交付物
 
@@ -82,6 +83,12 @@
 | `tests/factories.py` | 198 | 造数工厂，默认值全部合法，便于用例聚焦单一约束 |
 | `tests/test_schemas.py` | 297 | SCH-01…SCH-26（含"枚举取值必须出现在 schema.sql 里"的交叉核对） |
 | `tests/test_storage.py` | 214 | STOR-01…STOR-12（CHECK/FK/UNIQUE/级联/迁移幂等） |
+| `examples/intangible_heritage.json` | 32 | 示例 A 非遗：项目输入 + 3 条演示资料（S1 工序 / S2 体验 / S3 小样本访谈） |
+| `examples/local_tourism.json` | 32 | 示例 B 文旅：票价/开放时间/交通各一条，逐条可被主张引用 |
+| `examples/cultural_product.json` | 32 | 示例 C 文创：规格/纹样来历/价格售后，含"非联名"的否定性事实 |
+| `services/example_service.py` | 168 | `load_example()` 严格校验（缺字段/拼错/重复 source_id/key 与文件名不一致都报中文错）；`pipeline_input()` 给三场景同一入参；`load_into_repo()` |
+| `scripts/seed_examples.py` | 74 | 灌库工具，同名项目幂等跳过 |
+| `tests/test_examples.py` | 137 | EX-01…EX-08（结构等价、演示标记、报错可行动、坏文件 5 种注入） |
 
 ### 三个坑
 
@@ -94,6 +101,9 @@
 3. **读模型字段不能落库**：`Claim.candidate_source_ids / validated_source_ids` 由
    `claim_source` 推导，库里没有这两列——写测试时若直接 `INSERT` 这两个字段会撞到
    `no such column`。`_claim_from_row()` 负责回填，这也是"一个事实只有一处存储"的体现。
+4. **别让示例文件自己声明"我是演示数据"**：`is_demo_data` 由装载器强制置 `True`，
+   JSON 里出现该字段直接算不合规（EX-02 断言）。否则只要有人手滑写成 0，
+   演示资料就变成了"看起来像真调研"的东西——这正是需求书 §13 明令禁止的。
 
 ### G1 判定
 
@@ -103,6 +113,8 @@
 | 库层能自己拦住脏数据 | CHECK/FK/UNIQUE 三类各有用例触发 `IntegrityError` | ✅ |
 | 领域模型与 SQL 约束一致 | 枚举交叉核对 + 逐条 CHECK 对应用例 57 passed | ✅ |
 | 一张内容草稿一次原子写入 | `add_content_bundle` 单事务，STOR-08 验证 3 条主张 + 链接 + 问题同时可见 | ✅ |
+| 三示例走同一工作流入参 | `pipeline_input()` 三份键集相同，Project 字段集一致（EX-03）；且都能真落库读回（EX-06） | ✅ |
+| 示例资料一律标演示 | 9 条资料 `is_demo_data=1`，文件自带 `disclaimer`，JSON 里不得自述真实性（EX-02） | ✅ |
 
 **G1 通过（2026-10-29）**。下一阶段 P2：`services/llm_client.py` 三模式
 （live/mock/replay）+ 提示词模块 + 生成流水线。
