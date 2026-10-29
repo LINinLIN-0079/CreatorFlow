@@ -879,3 +879,31 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 - 全量 `pytest -q` → **278 passed**（上一轮 267）。
 
 教训（第 12 条）：**"严格"要放对位置**。对事实与审核状态必须一寸不让；对模型把 `claim` 写成 `text` 这种纯叫法问题，宽容比严格更能保住"可交互验证"——用户要的是能跑通且可核查的结果，不是一场关于字段名的考试。
+
+### P5 补记十九 · 收尾：清空占位数据 + 补齐三个缺失入口（2026-10-29 19:3x）
+
+用户（m04125）：「进入收尾环节，删除所有的测试占位项目。注意：仍然缺少新建项目、选择导出内容、调整导出位置以及缺少导出后可点击进入导出文件位置的弹窗」。
+
+**一、清空占位数据（可复跑）**
+新增 `scripts/reset_data.py`：按依赖顺序显式删除 `validation_issue → review_event → export_record → claim_source → claim → content_draft → strategy_draft → prompt_run → source_document → project`（不依赖 `PRAGMA foreign_keys` 是否打开），默认连 `exports/*.md` 一起清，`--keep-exports` 可保留。保留的是表结构、`schema_version=3` 与 `examples/` 里三份演示 JSON——示例是"可载入的素材"，不是占位数据。
+
+清理前实测：3 个项目 / 28 条内容 / 282 条主张 / 7 条导出记录 / 7 个导出文件；清理后：10 张表、0 项目、`user_version=3`、`integrity_check ok`、`exports/` 为空。
+
+**二、三个缺失入口**
+
+| 反馈 | 改动 |
+| --- | --- |
+| 缺少「新建项目」 | ① 页把「＋ 新建项目」expander 挪到**页面最上方**（原来在示例与资料之后，要滚到底才看见）；没有项目时默认展开 |
+| 缺少「选择导出内容」 | `services/export_service.py` 引入部件概念：`PARTS = (strategy, video, copy, post, sources, pending, events)` + `PARTS_ZH` + `DEFAULT_PARTS`；`build_markdown(project_id, *, repo, parts=None)`、`export_markdown(..., parts=None)`；章节号仍是固定槽位（2 脚本 / 3 口播 / 4 社交 / 5 来源 / 6 待核实 / 7 审核 / 8 说明），**少勾哪类就空着**，不同项目横向比对不错位 |
+| 缺少「调整导出位置」 | ④ 页新增「导出到哪个文件夹」输入框（默认 `settings.export_dir`，可填绝对路径，不存在会自动建） |
+| 缺少「导出后进入文件位置」 | 导出成功后弹 `st.dialog("导出完成")`：文件名、待核实条数、勾选清单、完整路径（`st.code` 可复制）、**「📂 打开所在文件夹」**（`explorer /select,` 定位到文件）、下载、"关闭" |
+
+另外在「历史与审核记录」里给了一条「📂 打开最近一次导出的文件夹」。
+
+**三、证据**
+- 新增 `tests/test_export_parts.py` 4 条：默认全含、只勾策略时不含来源/审核、勾脚本+待核实但不勾来源、落盘也只写勾选部分（且 `pending_claim_count` 随勾选变化）。
+- 全量 `pytest -q` → **282 passed**。
+- 真机截图：`build/ui-test/49-new-project-top.png`（新建项目在顶部）、`50-export-settings.png`（7 个部件已选 + 导出目录输入框）、`51-export-done-dialog.png`（导出完成弹窗，含"打开所在文件夹"）。
+- 导出实测：`exports/prj_e99a6a8ec21b4fc3_20261029-192451_s1-v1-p1.md`（21471 字节）。
+
+教训（第 13 条）：**功能"存在"和"找得到"是两件事**。新建项目一直在页面上，只是排在示例与资料之后——用户滚不到就等于没有。收尾阶段要按"用户的视线顺序"重排，而不是按代码的书写顺序。

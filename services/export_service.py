@@ -46,6 +46,37 @@ TYPE_ZH = {
     "cultural_product": "文创",
     "other": "其他",
 }
+# 导出部件：让用户在 ④ 页勾选"这次要哪些"，而不是只能整包导出。
+# 章节号仍按固定槽位（2 脚本 / 3 口播 / 4 社交 / 5 来源 / 6 待核实 / 7 审核 / 8 说明），
+# 少勾一类就空着，不同项目的导出件章节号一致，便于横向比对。
+PART_STRATEGY = "strategy"
+PART_VIDEO = "video"
+PART_COPY = "copy"
+PART_POST = "post"
+PART_SOURCES = "sources"
+PART_PENDING = "pending"
+PART_EVENTS = "events"
+
+PARTS: tuple[str, ...] = (
+    PART_STRATEGY,
+    PART_VIDEO,
+    PART_COPY,
+    PART_POST,
+    PART_SOURCES,
+    PART_PENDING,
+    PART_EVENTS,
+)
+PARTS_ZH = {
+    PART_STRATEGY: "传播策略",
+    PART_VIDEO: "短视频脚本",
+    PART_COPY: "配套口播文案",
+    PART_POST: "社交文案",
+    PART_SOURCES: "来源清单",
+    PART_PENDING: "待核实清单",
+    PART_EVENTS: "审核记录",
+}
+DEFAULT_PARTS: frozenset[str] = frozenset(PARTS)
+
 CONTENT_ZH = {
     "short_video_script": "短视频脚本",
     "video_copy": "视频口播文案",
@@ -78,6 +109,7 @@ class ExportDoc:
     pending: tuple[tuple[str, int, Claim], ...]
     total_claim_count: int
     has_demo_source: bool
+    parts: tuple[str, ...] = ()
 
     @property
     def pending_count(self) -> int:
@@ -340,8 +372,14 @@ def _events_section(
     return "".join(parts)
 
 
-def build_markdown(project_id: str, *, repo) -> ExportDoc:
-    """组装导出文档（不落盘）。UI 预览与真正导出共用这一个函数。"""
+def build_markdown(
+    project_id: str, *, repo, parts: frozenset[str] | None = None
+) -> ExportDoc:
+    """组装导出文档（不落盘）。UI 预览与真正导出共用这一个函数。
+
+    `parts` 决定导出哪些部件（默认全含）；章节号是固定槽位，少一类就空着。
+    """
+    chosen = frozenset(parts) if parts is not None else DEFAULT_PARTS
     project = repo.get_project(project_id)
     if project is None:
         raise ServiceError(f"项目不存在：{project_id}")
@@ -357,6 +395,11 @@ def build_markdown(project_id: str, *, repo) -> ExportDoc:
     video_claims = repo.claims_for_content(video.id) if video else []
     copy_claims = repo.claims_for_content(video_copy.id) if video_copy else []
     post_claims = repo.claims_for_content(post.id) if post else []
+    wanted = {
+        ContentType.short_video_script: PART_VIDEO,
+        ContentType.video_copy: PART_COPY,
+        ContentType.social_post: PART_POST,
+    }
     blocks = [
         (draft, claims)
         for draft, claims in (
@@ -364,7 +407,7 @@ def build_markdown(project_id: str, *, repo) -> ExportDoc:
             (video_copy, copy_claims),
             (post, post_claims),
         )
-        if draft is not None
+        if draft is not None and wanted[draft.content_type] in chosen
     ]
 
     pending: list[tuple[str, int, Claim]] = []
@@ -414,30 +457,34 @@ def build_markdown(project_id: str, *, repo) -> ExportDoc:
         )
         sections_html.append("\n")
 
-    body = [
-        _strategy_section(strategy),
-        "\n",
-        *sections_html,
-        _sources_section(sources, 5),
-        "\n",
-        _pending_section(pending, 6),
-        "\n",
-        _events_section(
-            list(repo.list_events(project_id, limit=200)),
-            {
-                d.id: CONTENT_ZH[d.content_type.value]
-                for d in (video, video_copy, post)
-                if d is not None
-            },
-            7,
-        ),
-        "\n",
+    body: list[str] = []
+    if PART_STRATEGY in chosen:
+        body.extend([_strategy_section(strategy), "\n"])
+    body.extend(sections_html)
+    if PART_SOURCES in chosen:
+        body.extend([_sources_section(sources, 5), "\n"])
+    if PART_PENDING in chosen:
+        body.extend([_pending_section(pending, 6), "\n"])
+    if PART_EVENTS in chosen:
+        body.extend([
+            _events_section(
+                list(repo.list_events(project_id, limit=200)),
+                {
+                    d.id: CONTENT_ZH[d.content_type.value]
+                    for d in (video, video_copy, post)
+                    if d is not None
+                },
+                7,
+            ),
+            "\n",
+        ])
+    body.extend([
         "## 8 说明\n\n"
         "- 本文件的策略与文案由大模型基于项目资料生成，`llm_mode` 见项目内运行记录。\n"
         "- 主张与来源的关联由程序校验（来源必须真实存在），但**来源存在 ≠ 事实已确认**。\n"
         "- 审核状态只能由人工在应用内点击确认，模型无法自行写入。\n"
         "- 未确认的主张在本文中以 🟡 标注并汇总在「待核实清单」，请勿将其改写为既定事实。\n",
-    ]
+    ])
 
     return ExportDoc(
         project=project,
@@ -449,6 +496,7 @@ def build_markdown(project_id: str, *, repo) -> ExportDoc:
         pending=tuple(pending),
         total_claim_count=total_claims,
         has_demo_source=has_demo,
+        parts=tuple(p for p in PARTS if p in chosen),
     )
 
 
@@ -457,6 +505,7 @@ def export_markdown(
     *,
     repo,
     export_dir: Path,
+    parts: frozenset[str] | None = None,
     actor_label: str = DEFAULT_ACTOR_LABEL,
     now: datetime | None = None,
 ) -> ExportResult:
@@ -464,7 +513,7 @@ def export_markdown(
 
     `now` 只为测试注入固定时间用；真实调用不传。
     """
-    doc = build_markdown(project_id, repo=repo)
+    doc = build_markdown(project_id, repo=repo, parts=parts)
     folder = Path(export_dir)
     folder.mkdir(parents=True, exist_ok=True)
 

@@ -558,6 +558,14 @@ def render(settings: Settings) -> None:
     projects = repo.list_projects()
     st.divider()
 
+    # 「新建项目」放在最前面：它是这一页的第一个动作，不该埋在示例和资料之后。
+    with st.expander("＋ 新建项目", expanded=not projects):
+        st.caption(
+            "只有名称必填；背景、目标、受众、平台、语感越具体，生成的内容越少空话。"
+            "建完会切到新项目，接着录资料就行。"
+        )
+        _project_form(settings, repo)
+
     if projects:
         labels = {p.id: f"{p.name}（{TYPE_LABEL.get(p.project_type, p.project_type)}）" for p in projects}
         current = selected_project_id(repo) or projects[0].id
@@ -570,10 +578,10 @@ def render(settings: Settings) -> None:
             st.rerun()
         _render_project(repo, repo.get_project(choice), settings)
     else:
-        st.info("还没有项目。可以从下面三个演示示例开始，也可以新建一个空白项目。")
+        st.info("还没有项目。用上面的「＋ 新建项目」开一个，或从演示示例载入一个看看流程。")
 
     st.divider()
-    with st.expander("从演示示例开始（三场景，同一个引擎）", expanded=not projects):
+    with st.expander("从演示示例开始（三场景，同一个引擎）", expanded=False):
         st.caption(
             "示例资料全部是标注过的虚构内容，只为演示流程；"
             "换成你自己的资料，走的是一模一样的路径。"
@@ -584,8 +592,5 @@ def render(settings: Settings) -> None:
             if cols[1].button("载入", key=f"load_{spec.key}"):
                 load_example(spec, repo)
                 st.rerun()
-
-    with st.expander("新建空白项目", expanded=not projects):
-        _project_form(settings, repo)
 
     footer(settings, VERSION)

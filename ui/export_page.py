@@ -3,9 +3,17 @@
 导出这件事的设计取向：**不美化、不隐藏**。文件开头就报待核实条数，
 正文里每条主张带状态与来源，末尾附清单与审核记录。审核没做完也能导出（交初稿），
 但风险必须跟着文件一起走。
+
+本轮新增三件事（用户反馈）：
+1. 能选**导出哪些部分**（策略 / 脚本 / 口播 / 社交 / 来源 / 待核实 / 审核记录）；
+2. 能改**导出到哪个文件夹**（默认 `exports/`，可填绝对路径）；
+3. 导出成功后弹一个**「导出完成」窗口**，里面能一键打开文件所在文件夹。
 """
 
 from __future__ import annotations
+
+import subprocess
+from pathlib import Path
 
 import streamlit as st
 
@@ -18,7 +26,54 @@ from ui.runtime import get_repo, require_project
 
 VERSION = "0.1.0"
 
-TYPE_ZH = {"short_video_script": "短视频脚本", "social_post": "社交文案"}
+SESSION_EXPORT_DONE = "cf_export_done"
+
+TYPE_ZH = {
+    "short_video_script": "短视频脚本",
+    "video_copy": "视频文案（口播稿）",
+    "social_post": "社交文案",
+}
+
+
+def _open_in_explorer(path: Path) -> None:
+    """在资源管理器里定位到文件（Windows）。失败时退化为打开父目录。"""
+    try:
+        if path.exists():
+            subprocess.Popen(["explorer", "/select,", str(path)])
+        else:
+            subprocess.Popen(["explorer", str(path.parent if path.parent.exists() else Path.cwd())])
+    except OSError:  # pragma: no cover - 只影响"打开文件夹"这一个便利按钮
+        pass
+
+
+@st.dialog("导出完成")
+def _export_done_dialog(info: dict[str, object]) -> None:
+    path = Path(str(info["path"]))
+    st.success(f"已生成：{info['filename']}")
+    st.caption(
+        f"待核实 {info['pending']} 条 · 共 {info['total']} 条主张 · "
+        f"包含 {info['parts']}"
+    )
+    st.markdown("**文件位置**")
+    st.code(str(path), language="text")
+
+    left, right = st.columns(2)
+    if left.button("📂 打开所在文件夹", key="cf_dlg_open_folder"):
+        _open_in_explorer(path)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        data = b""
+    if data:
+        right.download_button(
+            "⬇️ 下载这份 Markdown",
+            data=data,
+            file_name=path.name,
+            mime="text/markdown",
+            key="cf_dlg_download",
+        )
+    if st.button("关闭", key="cf_dlg_close"):
+        st.rerun()
 
 
 def _summary_table(repo, project_id: str) -> int:
@@ -56,41 +111,68 @@ def _export_tab(repo, project_id: str, settings: Settings) -> None:
         st.success("全部主张均已人工处理，导出文件里不会出现待核实项。")
 
     st.divider()
+    st.markdown("#### 导出设置")
+    parts = st.multiselect(
+        "导出哪些部分",
+        options=list(export_service.PARTS),
+        default=list(export_service.PARTS),
+        format_func=lambda part: export_service.PARTS_ZH.get(part, part),
+        key="cf_export_parts",
+        help="章节号是固定的（2 脚本 / 3 口播 / 4 社交 / 5 来源 / 6 待核实 / 7 审核 / 8 说明），"
+        "少勾一类就空着，方便不同项目横向比对。",
+    )
+    export_dir_text = st.text_input(
+        "导出到哪个文件夹",
+        value=str(settings.export_dir),
+        key="cf_export_dir",
+        help="可以填绝对路径（例如 D:\\交付\\CreatorFlow）。文件夹不存在会自动创建。",
+    )
+
     left, right = st.columns([1, 3])
     with left:
-        clicked = st.button("生成 Markdown 导出", type="primary")
+        clicked = st.button("生成 Markdown 导出", type="primary", disabled=not parts)
     with right:
         st.caption(
-            "导出内容 = 策略 + 已生成的内容（脚本 / 口播文案 / 社交文案）+ 来源清单 + 待核实清单 + 审核记录。"
+            "不复选任何部分时按钮不可用——空文件没有意义。"
             "文件名形如 `prj_xxx_20261029-1233_s1-v1-p1.md`。"
         )
 
     if clicked:
         try:
             result = export_service.export_markdown(
-                project_id, repo=repo, export_dir=settings.export_dir
+                project_id,
+                repo=repo,
+                export_dir=Path(export_dir_text.strip() or str(settings.export_dir)),
+                parts=frozenset(parts),
             )
         except ServiceError as exc:
             st.error(f"导出失败：{exc.message_zh}")
+        except OSError as exc:
+            st.error(f"导出失败：写文件出错（{exc}）。检查这个路径是否可写。")
         else:
-            st.success(f"已导出：{result.filename}（待核实 {result.doc.pending_count} 条）")
-            data = result.path.read_bytes()
-            st.download_button(
-                "下载这份 Markdown",
-                data=data,
-                file_name=result.filename,
-                mime="text/markdown",
-                key=f"download-{result.record.id}",
-            )
+            st.session_state[SESSION_EXPORT_DONE] = {
+                "path": str(result.path),
+                "filename": result.filename,
+                "pending": result.doc.pending_count,
+                "total": result.doc.total_claim_count,
+                "parts": "、".join(
+                    export_service.PARTS_ZH.get(p, p) for p in result.doc.parts
+                )
+                or "（空）",
+            }
+            st.rerun()
 
-    with st.expander("导出内容预览（导出前就能看）", expanded=False):
+    with st.expander("导出内容预览（导出前就能看，跟着上面的勾选变）", expanded=False):
         try:
-            doc = export_service.build_markdown(project_id, repo=repo)
+            doc = export_service.build_markdown(
+                project_id, repo=repo, parts=frozenset(parts)
+            )
         except ServiceError as exc:
             st.error(f"预览失败：{exc.message_zh}")
         else:
             st.caption(
-                f"约 {len(doc.markdown)} 字符 · 待核实 {doc.pending_count} 条 / 共 {doc.total_claim_count} 条主张"
+                f"约 {len(doc.markdown)} 字符 · 待核实 {doc.pending_count} 条 / "
+                f"共 {doc.total_claim_count} 条主张"
             )
             st.code(doc.markdown, language="markdown")
 
@@ -115,6 +197,8 @@ def _history_tab(repo, project_id: str) -> None:
             width="stretch",
             hide_index=True,
         )
+        if st.button("📂 打开最近一次导出的文件夹", key="cf_open_last_export"):
+            _open_in_explorer(Path(records[0].file_path))
 
     st.divider()
     st.markdown("### 操作时间线")
@@ -158,3 +242,7 @@ def render(settings: Settings) -> None:
         _history_tab(repo, project_id)
 
     footer(settings, VERSION)
+
+    done = st.session_state.pop(SESSION_EXPORT_DONE, None)
+    if isinstance(done, dict):
+        _export_done_dialog(done)
