@@ -821,3 +821,29 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 设计取舍：策略导出**只导策略本体**，不含正文与待核实清单（那是 ④ 页的完整方案导出）；文件名沿用 `{prj}_{时间}_s6-v0-p0.md` 规则，前缀 `s6` 就能看出是"第 6 版策略单独导出"。
 
 证据：`tests/test_generation_inputs.py` 9 条（勾选资料才进提示词、不选就不出现、想法原样进提示词、空想法给占位、指定旧版策略不喂最新版、不存在的资料报错、空选择被拒、策略导出 8 节齐全且写事件与记录、无策略时明确拒绝）；真机：生成设置三件套渲染正常（`build/ui-test/46-editor-generation-settings.png`），策略导出落 `exports/prj_99072112ed214417_20261029-184918_s6-v0-p0.md`（5598 字节）并出现下载按钮（`build/ui-test/47-strategy-export.png`）。全量 **264 passed**。
+
+### P5 补记十七 · 「连试 10 次全部失败」：其实是输出被 max_tokens 截断（2026-10-29 19:0x）
+
+用户（m04029）：「我试了10次，没有一次成功的 / 都是这个原因」，截图报：
+
+```
+生成失败：模型这次写得太单薄（Unterminated string starting at: line 122 column 18 (char 40)，重写后仍不达标）
+错误类型：INVALID_JSON
+```
+
+两个独立的错叠在一起：
+
+| # | 根因 | 为什么难看出来 |
+| --- | --- | --- |
+| 1 | `LLM_MAX_TOKENS` 默认 **2000**，而 12 镜分镜脚本 + 逐镜口播要 4000+ token | 服务端不会报错，只会把 JSON 切在半句（`finish_reason == "length"`），重问同一句必然再截断——所以 10 次全失败，不是模型偶然抽风 |
+| 2 | `thin = isinstance(exc, ValueError) and not isinstance(exc, ValidationError)`，而 `json.JSONDecodeError` **是 ValueError 的子类** | 于是"JSON 解析失败"被归到"内容太单薄"的分支，用户看到一句内容评价，完全猜不到是长度上限 |
+
+修法：
+
+1. **认 `finish_reason`**：`_call_live` 把 `finish_reason == "length"` 记成 `_CallResult.truncated`；`generate_json` 在解析 JSON **之前**先判它，命中就 `max_tokens × 2`（4000 → 8000）重问，**不占用修复预算、不把残句喂回模型**；两次仍截断才报错，文案给可操作动作（"把 `CREATORFLOW_LLM_MAX_TOKENS` 调大后重试"）。
+2. **按来源分类异常**：`thin` 显式排除 `json.JSONDecodeError`，JSON 语法错误走「模型输出格式异常」，只有业务 `check` 抛的 `ValueError` 才说"写得太单薄"。
+3. **默认值抬高**：`LLM_MAX_TOKENS` 2000 → **4000**（`.env.example` 同步），12 镜脚本一次就够。
+
+证据：`tests/test_truncation.py` 3 条——截断后自动放宽上限并成功（断言第一次用 `settings.max_tokens`、第二次是它的两倍）、始终截断时报的是 `max_tokens` 而不是"太单薄"、普通 JSON 错误不会被说成内容问题。全量 **267 passed**。真机（mock）重生成 → v11、12 镜、无异常。
+
+教训（第 12 条）：**错误分类要按"异常从哪来"分，不能按"它是不是某个基类"分**。`ValueError` 太宽，一个子类就把两条完全不同的处置路径合并了；再叠上一个不报错的服务端截断，就成了"每次都失败、原因还是错的"。

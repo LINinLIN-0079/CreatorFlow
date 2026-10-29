@@ -38,6 +38,9 @@ log = get_logger(__name__)
 
 MAX_TOTAL_ATTEMPTS = 5  # 与 schema.sql 的 attempt CHECK 1..5 对齐
 MAX_REPAIR_ATTEMPTS = 2
+# 截断时最多自动放宽两次上限：2000 → 4000 → 8000
+MAX_TRUNCATION_ESCALATIONS = 2
+MAX_TOKENS_CEILING = 8000
 BACKOFF_CAP_S = 8.0
 RESPONSE_TEXT_LIMIT = 2000
 
@@ -131,6 +134,9 @@ class _CallResult:
     input_tokens: int | None = None
     output_tokens: int | None = None
     request_payload: dict[str, Any] = field(default_factory=dict)
+    # 服务端明确说"被 max_tokens 截断"时置真：这类失败重问同一句没用，
+    # 得先把上限调大（12 镜分镜脚本很容易超过 2000 token）。
+    truncated: bool = False
 
 
 class _BackendError(Exception):
@@ -225,6 +231,10 @@ class LLMClient:
         attempts: list[LlmAttempt] = []
         retries_left = max(1, self.settings.max_attempts) - 1
         repairs_left = MAX_REPAIR_ATTEMPTS
+        # 输出被 max_tokens 截断时可以自动放宽上限重问（不解 JSON、不占用修复预算）：
+        # 12 镜分镜脚本 + 逐镜口播很容易超过 2000 token，截断则 JSON 必然是不完整的。
+        escalate_left = MAX_TRUNCATION_ESCALATIONS
+        call_max_tokens: int | None = None
         working_messages = list(messages)
         last_error: LlmError | None = None
 
@@ -241,6 +251,7 @@ class LLMClient:
                     messages=working_messages,
                     request_hash=request_hash,
                     extra=extra,
+                    max_tokens=call_max_tokens,
                 )
             except _BackendError as exc:
                 latency = int((self._clock() - attempt_started) * 1000)
@@ -304,6 +315,41 @@ class LLMClient:
             shape_error: Exception | None = None
             error_class: LlmErrorClass | None = None
             data: BaseModel | None = None
+
+            if call.truncated and escalate_left > 0:
+                # finish_reason == "length"：服务端明确说被截断了。
+                # 这时候重问同一句、或把残句当"修复"喂回去都是浪费一次机会，
+                # 正确做法是把上限翻倍再来一次。
+                escalate_left -= 1
+                used = call_max_tokens or self.settings.max_tokens
+                call_max_tokens = min(used * 2, MAX_TOKENS_CEILING)
+                latency = int((self._clock() - attempt_started) * 1000)
+                attempts.append(
+                    LlmAttempt(
+                        number=number,
+                        status="failed",
+                        error_class=LlmErrorClass.INVALID_JSON,
+                        latency_ms=latency,
+                        response_text=self._safe_text(text),
+                        http_status=call.http_status,
+                    )
+                )
+                log.warning(
+                    "llm truncated module=%s attempt=%s max_tokens %s -> %s",
+                    module,
+                    number,
+                    used,
+                    call_max_tokens,
+                )
+                last_error = LlmError(
+                    LlmErrorClass.INVALID_JSON,
+                    f"输出被长度上限截断（max_tokens={used}），已自动放宽到 {call_max_tokens} 重试",
+                    attempts=attempts,
+                    http_status=call.http_status,
+                    meta=meta,
+                )
+                continue
+
             try:
                 payload = json.loads(text)
             except json.JSONDecodeError as exc:
@@ -329,7 +375,9 @@ class LLMClient:
             if error_class is not None or data is None:
                 assert shape_error is not None and error_class is not None
                 exc = shape_error
-                thin = isinstance(exc, ValueError) and not isinstance(exc, ValidationError)
+                thin = isinstance(exc, ValueError) and not isinstance(
+                    exc, (ValidationError, json.JSONDecodeError)
+                )
                 latency = int((self._clock() - attempt_started) * 1000)
                 attempts.append(
                     LlmAttempt(
@@ -348,7 +396,12 @@ class LLMClient:
                         if thin and repairs_left
                         else ("模型这次写得太单薄（%s），重写后仍不达标" % str(exc)[:60])
                         if thin
-                        else ("模型输出格式异常，正在尝试修复" if repairs_left else "模型输出格式异常，已重试修复仍失败")
+                        else (
+                            "输出被长度上限截断（max_tokens=%s）：把 CREATORFLOW_LLM_MAX_TOKENS 调大后重试"
+                            % (call_max_tokens or self.settings.max_tokens)
+                            if call.truncated
+                            else ("模型输出格式异常，正在尝试修复" if repairs_left else "模型输出格式异常，已重试修复仍失败")
+                        )
                     ),
                     attempts=attempts,
                     http_status=call.http_status,
@@ -406,9 +459,12 @@ class LLMClient:
         messages: list[Message],
         request_hash: str,
         extra: dict[str, str] | None = None,
+        max_tokens: int | None = None,
     ) -> _CallResult:
         if mode == "live":
-            return self._call_live(messages, request_hash=request_hash)
+            return self._call_live(
+                messages, request_hash=request_hash, max_tokens=max_tokens
+            )
         if mode == "replay":
             return self._call_replay(request_hash)
         return self._call_mock(
@@ -467,7 +523,9 @@ class LLMClient:
                 LlmErrorClass.CONFIG_MISSING, f"离线录制文件 {path.name} 结构不完整", detail=str(exc)
             ) from exc
 
-    def _call_live(self, messages: list[Message], *, request_hash: str) -> _CallResult:
+    def _call_live(
+        self, messages: list[Message], *, request_hash: str, max_tokens: int | None = None
+    ) -> _CallResult:
         if not self.settings.api_key:
             raise _BackendError(
                 LlmErrorClass.CONFIG_MISSING, "未配置模型密钥，已切换离线演示模式"
@@ -477,7 +535,7 @@ class LLMClient:
             "model": self.settings.model,
             "messages": messages,
             "temperature": self.settings.temperature,
-            "max_tokens": self.settings.max_tokens,
+            "max_tokens": max_tokens or self.settings.max_tokens,
         }
         if self.settings.json_mode:
             body["response_format"] = {"type": "json_object"}
@@ -527,6 +585,7 @@ class LLMClient:
             http_status=response.status_code,
             input_tokens=usage.get("prompt_tokens"),
             output_tokens=usage.get("completion_tokens"),
+            truncated=(finish_reason == "length"),
         )
 
     @staticmethod
