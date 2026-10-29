@@ -600,3 +600,26 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 - 浏览器侧：以 `CREATORFLOW_SEARCH_PROVIDER=deepseek` 起服务，① 页展开检索后显示 `检索服务：deepseek · 端点 https://api.deepseek.com/v1/search` + 「检索关键词」输入框 + 「检索」按钮（`build/ui-test/29-search-panel-open.png`）。
 - 端点与请求形状已用真实地址验过：`POST https://api.deepseek.com/v1/search` 带假 key → **HTTP 401**，`search_web` 抛「检索服务拒绝了这个密钥（HTTP 401）。」⇒ 404 才需要手填端点，401 就是 key 的问题。
 - 教训：**CDP 驱动 Streamlit 有两个死区**——`[role="option"]` 点击不生效（下拉需要真实鼠标事件）、`Input.insertText` 后续焦点丢失会把中文追加进上一个输入框（表现为非 ASCII HTTP 头）。自动化脚本要么绕开下拉，要么每次输入前先 `focus()` 并清空。
+
+### P5 补记六 · 检索端点按官方文档改正（2026-10-29 16:3x）
+
+用户真机复验：`检索端点不存在（HTTP 404）：https://api.deepseek.com/v1/search` —— 说明我上一版按 OpenAI 兼容形状**推断**的路径是错的（这条在 `.env.example`、AI 说明与答辩卡里都标注过是推断值，这次正好被证实）。
+
+查官方文档（`api-docs.deepseek.com/api/search/`）确认：
+
+- 路径：`POST /v1/tools/search`
+- 请求体：`query`（≤128 字）、`count`（1–50，默认 10）、`ori_question`、`localization`、`need_content`
+- 响应：`results[]`，每条 `rerank_score / title / url / snippet / summary / content / site_name / site_icon / date / authority`；`summary` 是给模型读的长摘要（600–800 字），`snippet` 只适合给 UI 看
+
+改动：
+
+| 文件 | 改动 |
+| --- | --- |
+| `config/settings.py` | `SEARCH_DEFAULT_ENDPOINTS["deepseek"]` → `https://api.deepseek.com/v1/tools/search` |
+| `services/search_service.py` | deepseek 走独立分支：body `{"query", "count", "need_content": False}`；`_parse_hits` 的摘要优先级改为 `summary → snippet → content → description → text`（入库正文要用长摘要，否则存进去只有一句话） |
+| `.env.example` | 默认地址注释同步 |
+| `docs/deliverables/ai-usage.md` | 缺口表：检索「上一次打在旧路径返回 404，改正后尚未复验」；默认地址行改为「取自官方文档」 |
+| `tests/test_search_service.py` | 形状断言改为 `{"query":…, "count":5, "need_content":False}`；新增 1 条官方响应形状用例（`summary` 入库） |
+
+- 证据：`uv run pytest -q` → **211 passed in 21.86s**。
+- 探测经验：`api.deepseek.com` **先鉴权再路由**，所以用假 key 探测不同路径全返回 401，无法据此区分路径是否存在——只能靠文档或真实 key 试。这条已写进教训，避免下次再用"401 说明路径对"的错误推理。

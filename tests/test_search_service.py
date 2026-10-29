@@ -18,7 +18,7 @@ def _settings(**over):
         "api_key": "sk-test-1234567890",
         "llm_mode": "live",
         "search_provider": "deepseek",
-        "search_endpoint": "https://api.example.com/v1/search",
+        "search_endpoint": "https://api.example.com/v1/tools/search",
         "search_api_key": "",
         "search_max_results": 5,
     }
@@ -56,7 +56,7 @@ def test_deepseek_形状用_bearer_并解析_results():
 
     out = search_web(_settings(), "琉璃 体验课", transport=_transport(handler))
     assert seen["auth"] == "Bearer sk-test-1234567890"
-    assert seen["body"] == {"query": "琉璃 体验课", "max_results": 5}
+    assert seen["body"] == {"query": "琉璃 体验课", "count": 5, "need_content": False}
     assert [h.title for h in out.hits] == ["淄博琉璃体验课", "无摘要条目"]
     assert out.hits[1].url == "https://a.example/2"
     assert "价格 68 元" in out.hits[0].as_source_text()
@@ -180,3 +180,36 @@ def test_密钥混入非ASCII时提示重新填(monkeypatch) -> None:
     with pytest.raises(SearchError) as err:
         search_web(settings, "淄博 琉璃")
     assert "非 ASCII" in err.value.message_zh
+
+
+def test_官方_search_返回形状的_summary_会被当作摘要():
+    """官方 docs：/v1/tools/search 返回 results[]，每条有 snippet 与 summary。
+
+    summary 是给模型读的长摘要（600~800 字），snippet 只给 UI 看；
+    入库正文要用 summary，否则存进去只有一句话。
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "rerank_score": 2.1,
+                        "title": "淄博琉璃体验课攻略",
+                        "url": "https://b.example/1",
+                        "snippet": "一句话摘要",
+                        "summary": "长摘要：博山琉璃体验课通常 90 分钟，价格 60–120 元。",
+                        "content": "",
+                        "site_name": "b.example",
+                        "authority": 3,
+                    }
+                ]
+            },
+        )
+
+    out = search_web(_settings(), "淄博 琉璃 体验课", transport=_transport(handler))
+    assert len(out.hits) == 1
+    assert out.hits[0].title == "淄博琉璃体验课攻略"
+    assert "90 分钟" in out.hits[0].as_source_text()
+    assert "https://b.example/1" in out.hits[0].as_source_text()

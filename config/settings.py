@@ -28,7 +28,8 @@ SEARCH_PROVIDERS = ("none", "deepseek", "tavily", "custom")
 # 这样"选个服务 → 应用"就能用，不必先知道端点。
 # 注意：deepseek 这一条是按 OpenAI 兼容形状推断的（官方检索路径若不同，用户手填覆盖）。
 SEARCH_DEFAULT_ENDPOINTS = {
-    "deepseek": "https://api.deepseek.com/v1/search",
+    # 官方文档：POST /v1/tools/search（body 用 query + count，返回 results[]）
+    "deepseek": "https://api.deepseek.com/v1/tools/search",
     "tavily": "https://api.tavily.com/search",
 }
 _TRUE = {"1", "true", "yes", "on"}

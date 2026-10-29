@@ -95,7 +95,8 @@ def _parse_hits(payload: Any, limit: int) -> tuple[SearchHit, ...]:
             title = item.get("title") or item.get("name") or item.get("heading") or ""
             url = item.get("url") or item.get("link") or item.get("href") or ""
             snippet = (
-                item.get("snippet")
+                item.get("summary")
+                or item.get("snippet")
                 or item.get("content")
                 or item.get("description")
                 or item.get("text")
@@ -149,6 +150,14 @@ def search_web(
     if settings.search_provider == "tavily":
         body: dict[str, Any] = {"api_key": key, "query": text, "max_results": limit}
         headers = {"Content-Type": "application/json"}
+    elif settings.search_provider == "deepseek":
+        # 官方形状（POST /v1/tools/search）：query + count（不是 max_results），
+        # 返回 results[]，每条带 snippet / summary / content。need_content=false 省流量。
+        body = {"query": text, "count": limit, "need_content": False}
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+        }
     else:
         body = {"query": text, "max_results": limit}
         headers = {
