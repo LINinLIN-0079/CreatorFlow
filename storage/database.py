@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 TABLE_NAMES = (
     "project",
     "source_document",
@@ -82,6 +82,11 @@ def init_db(db_path: Path | str) -> int:
         if version == 2:
             # 再往后只差 content_draft 的 CHECK（新增 video_copy）。
             _migrate_v2_to_v3(conn)
+            version = 3
+        if version == 3:
+            # v4 只给 export_record 加一列：口播文案也有自己的版本号，
+            # 否则"导出时选了口播 v2"这件事就记不住。
+            _migrate_v3_to_v4(conn)
             return int(conn.execute("PRAGMA user_version").fetchone()[0])
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -186,3 +191,28 @@ def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
     orphans = conn.execute("PRAGMA foreign_key_check").fetchall()
     if orphans:  # pragma: no cover - 只有数据本身坏了才会走到
         raise RuntimeError(f"迁移后存在悬空外键，已中止：{orphans[:3]}")
+
+
+def _migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
+    """给 export_record 加 `copy_version`（口播文案版本）。
+
+    用 ALTER TABLE 而不是重建：这一列只增不改，老记录留 NULL 表示"当时没有口播稿"，
+    重建反而要搬 10 列并冒级联删除的风险（v2→v3 那次就吃过 claim 被级联的教训）。
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(export_record)")}
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if "copy_version" not in columns:
+            conn.execute("ALTER TABLE export_record ADD COLUMN copy_version INTEGER")
+        conn.execute("PRAGMA user_version = 4")
+        broken = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if broken:
+            raise RuntimeError(f"迁移后发现外键损坏：{broken[:3]}")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")

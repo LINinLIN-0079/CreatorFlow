@@ -8,6 +8,9 @@
 1. 能选**导出哪些部分**（策略 / 脚本 / 口播 / 社交 / 来源 / 待核实 / 审核记录）；
 2. 能改**导出到哪个文件夹**（默认 `exports/`，可填绝对路径）；
 3. 导出成功后弹一个**「导出完成」窗口**，里面能一键打开文件所在文件夹。
+
+本轮再补一件：**每一块都能按版本导出**（策略 / 脚本 / 口播 / 文案各自选 v1、v2…，
+默认「最新」）。文案改坏了要拿回上一版去发，这是真实需求，所以版本必须可选。
 """
 
 from __future__ import annotations
@@ -100,6 +103,34 @@ def _summary_table(repo, project_id: str) -> int:
     return sum(r.pending for r in rows)
 
 
+def _version_options(repo, project_id: str) -> tuple[list[int], dict[str, list[int]]]:
+    """各部件现有哪些版本（降序）。没有生成过的部件返回空列表。"""
+    strategies = [s.version for s in repo.list_strategies(project_id)]
+    by_type: dict[str, list[int]] = {}
+    for draft in repo.list_contents(project_id):
+        by_type.setdefault(draft.content_type.value, []).append(draft.version)
+    for versions in by_type.values():
+        versions.sort(reverse=True)
+    return strategies, by_type
+
+
+def _version_picker(label: str, part: str, parts: list[str], versions: list[int], key: str):
+    """选一块的版本；该块没勾选就不显示。返回 int 或 None（None = 最新）。"""
+    if part not in parts:
+        return None
+    if not versions:
+        st.caption(f"{label}：还没生成过")
+        return None
+    return st.selectbox(
+        label,
+        options=[None, *versions],
+        index=0,
+        format_func=lambda v: "最新" if v is None else f"v{v}",
+        key=f"cf_export_ver_{key}",
+        help="选「最新」就跟着最新一版走；选具体版本用于回滚导出（比如上周发过的 v2）。",
+    )
+
+
 def _export_tab(repo, project_id: str, settings: Settings) -> None:
     pending_total = _summary_table(repo, project_id)
     if pending_total:
@@ -121,6 +152,44 @@ def _export_tab(repo, project_id: str, settings: Settings) -> None:
         help="章节号是固定的（2 脚本 / 3 口播 / 4 社交 / 5 来源 / 6 待核实 / 7 审核 / 8 说明），"
         "少勾一类就空着，方便不同项目横向比对。",
     )
+    st.markdown("##### 每一块用哪一版")
+    strategy_versions, content_versions = _version_options(repo, project_id)
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        strategy_version = _version_picker(
+            "传播策略", export_service.PART_STRATEGY, parts, strategy_versions, "strategy"
+        )
+    with col2:
+        video_version = _version_picker(
+            "短视频脚本",
+            export_service.PART_VIDEO,
+            parts,
+            content_versions.get("short_video_script", []),
+            "video",
+        )
+    with col3:
+        copy_version = _version_picker(
+            "视频文案（口播稿）",
+            export_service.PART_COPY,
+            parts,
+            content_versions.get("video_copy", []),
+            "copy",
+        )
+    with col4:
+        post_version = _version_picker(
+            "社交文案",
+            export_service.PART_POST,
+            parts,
+            content_versions.get("social_post", []),
+            "post",
+        )
+
+    if not any(
+        v is not None
+        for v in (strategy_version, video_version, copy_version, post_version)
+    ) and not parts:
+        st.caption("先勾选至少一部分，才会有版本可选。")
+
     export_dir_text = st.text_input(
         "导出到哪个文件夹",
         value=str(settings.export_dir),
@@ -144,6 +213,10 @@ def _export_tab(repo, project_id: str, settings: Settings) -> None:
                 repo=repo,
                 export_dir=Path(export_dir_text.strip() or str(settings.export_dir)),
                 parts=frozenset(parts),
+                strategy_version=strategy_version,
+                video_version=video_version,
+                copy_version=copy_version,
+                post_version=post_version,
             )
         except ServiceError as exc:
             st.error(f"导出失败：{exc.message_zh}")
@@ -155,6 +228,12 @@ def _export_tab(repo, project_id: str, settings: Settings) -> None:
                 "filename": result.filename,
                 "pending": result.doc.pending_count,
                 "total": result.doc.total_claim_count,
+                "versions": (
+                    f"策略 v{result.doc.strategy_version or '-'} · "
+                    f"脚本 v{result.doc.video_version or '-'} · "
+                    f"口播 v{result.doc.copy_version or '-'} · "
+                    f"文案 v{result.doc.post_version or '-'}"
+                ),
                 "parts": "、".join(
                     export_service.PARTS_ZH.get(p, p) for p in result.doc.parts
                 )
@@ -165,7 +244,13 @@ def _export_tab(repo, project_id: str, settings: Settings) -> None:
     with st.expander("导出内容预览（导出前就能看，跟着上面的勾选变）", expanded=False):
         try:
             doc = export_service.build_markdown(
-                project_id, repo=repo, parts=frozenset(parts)
+                project_id,
+                repo=repo,
+                parts=frozenset(parts),
+                strategy_version=strategy_version,
+                video_version=video_version,
+                copy_version=copy_version,
+                post_version=post_version,
             )
         except ServiceError as exc:
             st.error(f"预览失败：{exc.message_zh}")
@@ -187,7 +272,10 @@ def _history_tab(repo, project_id: str) -> None:
                 {
                     "导出时间": f"{r.created_at:%Y-%m-%d %H:%M}",
                     "文件": r.file_path.rsplit("\\", 1)[-1].rsplit("/", 1)[-1],
-                    "版本": f"s{r.strategy_version or '-'}/v{r.video_version or '-'}/p{r.post_version or '-'}",
+                    "版本": (
+                        f"s{r.strategy_version or '-'}/v{r.video_version or '-'}"
+                        f"/c{r.copy_version or '-'}/p{r.post_version or '-'}"
+                    ),
                     "待核实": r.pending_claim_count,
                     "总主张": r.total_claim_count,
                     "sha256": r.file_sha256[:12],

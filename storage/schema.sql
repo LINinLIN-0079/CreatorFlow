@@ -7,7 +7,7 @@
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 
 -- ── 项目 ────────────────────────────────────────────────────────────────
 CREATE TABLE project (
@@ -166,6 +166,7 @@ CREATE TABLE export_record (
   file_sha256 TEXT NOT NULL DEFAULT '',
   strategy_version INTEGER,
   video_version INTEGER,
+  copy_version INTEGER,
   post_version INTEGER,
   pending_claim_count INTEGER NOT NULL DEFAULT 0,
   total_claim_count INTEGER NOT NULL DEFAULT 0,

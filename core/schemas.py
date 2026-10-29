@@ -331,6 +331,7 @@ class ExportRecord(_Base):
     file_sha256: str = ""
     strategy_version: int | None = Field(default=None, ge=1)
     video_version: int | None = Field(default=None, ge=1)
+    copy_version: int | None = Field(default=None, ge=1)
     post_version: int | None = Field(default=None, ge=1)
     pending_claim_count: int = Field(default=0, ge=0)
     total_claim_count: int = Field(default=0, ge=0)

@@ -511,9 +511,9 @@ class Repository:
         with database.write_tx(self.db_path) as conn:
             conn.execute(
                 """INSERT INTO export_record (id, project_id, export_format, file_path,
-                       file_sha256, strategy_version, video_version, post_version,
+                       file_sha256, strategy_version, video_version, copy_version, post_version,
                        pending_claim_count, total_claim_count, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     record.id,
                     record.project_id,
@@ -522,6 +522,7 @@ class Repository:
                     record.file_sha256,
                     record.strategy_version,
                     record.video_version,
+                    record.copy_version,
                     record.post_version,
                     record.pending_claim_count,
                     record.total_claim_count,
@@ -791,6 +792,7 @@ def _export_from_row(row: sqlite3.Row) -> ExportRecord:
         file_sha256=row["file_sha256"],
         strategy_version=row["strategy_version"],
         video_version=row["video_version"],
+        copy_version=row["copy_version"],
         post_version=row["post_version"],
         pending_claim_count=row["pending_claim_count"],
         total_claim_count=row["total_claim_count"],

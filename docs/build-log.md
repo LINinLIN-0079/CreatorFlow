@@ -951,3 +951,28 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 测试：`tests/test_open_browser.py` 5 条（app 窗口 + 关翻译 + 独立配置 + 配置目录在包内 + 两种回退路径）。全量 **302 passed**。
 
 教训（第 14 条）：**"能打开"和"打开得对"是两件事**。默认浏览器不是我们能控制的执行环境——要么显式指定带参数的启动方式，要么接受它随时会改你的页面。
+
+### P5 补记十九 · 导出按版本选（2026-10-29 20:5x）
+
+用户（m04474）：「导出无法选择导出部分的版本 / 只是告诉你导出"传播策略"、"短视频脚本"之类的，无法选择版本」。
+
+上一轮（P5 补记十八之前那次）只做到"选哪些部分"，版本是写死的 `latest_*`。对交付场景这是硬伤：文案改坏了要拿回上一版去发，导出必须能指定版本。
+
+| 层 | 改动 |
+| --- | --- |
+| 数据层 | `export_record` 增加 `copy_version`（口播稿也有版本号），`SCHEMA_VERSION` 3 → **4**，`_migrate_v3_to_v4()` 用 `ALTER TABLE ADD COLUMN` 而不是重建表——这一列只增不改，重建要搬 10 列还要再防一次 `claim` 级联删除；迁移后 `PRAGMA foreign_key_check` 复核 |
+| 服务层 | `build_markdown(..., strategy_version=None, video_version=None, copy_version=None, post_version=None)`，新增 `_pick_versioned(items, version, label)`：`None` 取最新，给了就精确匹配，**匹配不到抛中文错**（`"短视频脚本没有 v99 这一版，请刷新页面重新选择。"`）——绝不静默退回最新，否则用户以为导出了旧版、实际拿到的是刚改坏的新版 |
+| 导出层 | `export_markdown()` 透传四个版本；文件名里的 `s{策略}-v{脚本}-p{文案}` 与 `export_record` 的三个（现在四个）版本号都取所选值 |
+| 界面层 | ④ 页「导出设置」新增一行**「每一块用哪一版」**：策略/脚本/口播/社交四个下拉（默认「最新」，选项是库里真实存在的版本号）；该块没勾选就不显示；没生成过的显示「还没生成过」。历史表版本列改为 `s1/v2/c3/p4` |
+
+一个我当时想省、后来否掉的方案：只在 `export_markdown` 里挑版本、`build_markdown` 不动 —— 那样"导出前预览"和"真正导出"会是两个版本，预览骗人比不预览更糟。所以预览与导出共用同一个 `build_markdown`，参数一个不少地传下去。
+
+测试分两层，故意都写：
+- `tests/test_export_versions.py` 5 条（服务层）：默认最新、能导出旧版策略+旧脚本、落盘记录与文件名一致、**选不存在的版本要报错不能静默退回**、没勾选的部件给版本号也不出错；
+- `tests/test_ui_export_versions.py` 2 条（**AppTest 真点**）：在 ④ 页把「短视频脚本」从「最新」改成 v1 再点导出，断言 `export_record.video_version == 1`、文件名含 `-v1-`、文件正文是旧版且不含新版；只勾策略时不应出现脚本的版本下拉。
+
+为什么非要 UI 层也测一遍：单测只证明"函数会挑版本"，而用户点的是下拉框——值有没有真的传到导出，只有把页面跑起来才知道。
+
+证据：migration 实测 `before = 3 → after = 4`、`copy_version` 列已加、`foreign_key_check` 为空；全量 **309 passed**；截图 `build/ui-test/53-export-version-pickers.png`。
+
+教训（第 13 条）：**"选项"和"选项的取值"是两件事**。给用户多了三个控件，不等于他能选到想要的那一版——版本号必须出现在三个地方（正文、记录、文件名），否则事后无法自证导出的到底是哪一版。

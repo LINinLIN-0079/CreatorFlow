@@ -105,6 +105,7 @@ class ExportDoc:
     sources: tuple[SourceDocument, ...]
     strategy_version: int | None
     video_version: int | None
+    copy_version: int | None
     post_version: int | None
     pending: tuple[tuple[str, int, Claim], ...]
     total_claim_count: int
@@ -372,12 +373,31 @@ def _events_section(
     return "".join(parts)
 
 
+def _pick_versioned(items, version: int | None, label: str):
+    """按版本号挑一版；None 表示最新。挑不到就报中文错，不做静默回退。"""
+    if version is None:
+        return items[0] if items else None
+    for item in items:
+        if item.version == version:
+            return item
+    raise ServiceError(f"{label}没有 v{version} 这一版，请刷新页面重新选择。")
+
+
 def build_markdown(
-    project_id: str, *, repo, parts: frozenset[str] | None = None
+    project_id: str,
+    *,
+    repo,
+    parts: frozenset[str] | None = None,
+    strategy_version: int | None = None,
+    video_version: int | None = None,
+    copy_version: int | None = None,
+    post_version: int | None = None,
 ) -> ExportDoc:
     """组装导出文档（不落盘）。UI 预览与真正导出共用这一个函数。
 
     `parts` 决定导出哪些部件（默认全含）；章节号是固定槽位，少一类就空着。
+    四个 `*_version` 决定每一块取哪一版（None = 最新）——导出"上周那一版脚本"是
+    真实需求：文案改坏了要能拿回上一版去发，所以版本必须可选、且要选得对。
     """
     chosen = frozenset(parts) if parts is not None else DEFAULT_PARTS
     project = repo.get_project(project_id)
@@ -387,11 +407,16 @@ def build_markdown(
     sources = tuple(repo.list_sources(project_id))
     source_titles = {s.source_id: s.title for s in sources}
     strategies = repo.list_strategies(project_id)
-    strategy = strategies[0] if strategies else None
+    strategy = _pick_versioned(strategies, strategy_version, "传播策略")
 
-    video = repo.latest_content(project_id, ContentType.short_video_script)
-    video_copy = repo.latest_content(project_id, ContentType.video_copy)
-    post = repo.latest_content(project_id, ContentType.social_post)
+    contents = repo.list_contents(project_id)
+    by_type: dict[ContentType, list] = {}
+    for draft in sorted(contents, key=lambda d: d.version, reverse=True):
+        by_type.setdefault(draft.content_type, []).append(draft)
+
+    video = _pick_versioned(by_type.get(ContentType.short_video_script, []), video_version, "短视频脚本")
+    video_copy = _pick_versioned(by_type.get(ContentType.video_copy, []), copy_version, "视频文案")
+    post = _pick_versioned(by_type.get(ContentType.social_post, []), post_version, "社交文案")
     video_claims = repo.claims_for_content(video.id) if video else []
     copy_claims = repo.claims_for_content(video_copy.id) if video_copy else []
     post_claims = repo.claims_for_content(post.id) if post else []
@@ -492,6 +517,7 @@ def build_markdown(
         sources=sources,
         strategy_version=strategy.version if strategy else None,
         video_version=video.version if video else None,
+        copy_version=video_copy.version if video_copy else None,
         post_version=post.version if post else None,
         pending=tuple(pending),
         total_claim_count=total_claims,
@@ -506,14 +532,28 @@ def export_markdown(
     repo,
     export_dir: Path,
     parts: frozenset[str] | None = None,
+    strategy_version: int | None = None,
+    video_version: int | None = None,
+    copy_version: int | None = None,
+    post_version: int | None = None,
     actor_label: str = DEFAULT_ACTOR_LABEL,
     now: datetime | None = None,
 ) -> ExportResult:
     """落盘 + 写 `export_record` + 写 `exported` 事件。
 
+    四个 `*_version` 与 `build_markdown` 同义（None = 最新）；文件名里的
+    s/v/p 三个数字就是这里选定的版本，事后能一眼看出导出的是哪一版。
     `now` 只为测试注入固定时间用；真实调用不传。
     """
-    doc = build_markdown(project_id, repo=repo, parts=parts)
+    doc = build_markdown(
+        project_id,
+        repo=repo,
+        parts=parts,
+        strategy_version=strategy_version,
+        video_version=video_version,
+        copy_version=copy_version,
+        post_version=post_version,
+    )
     folder = Path(export_dir)
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -544,6 +584,7 @@ def export_markdown(
         file_sha256=digest,
         strategy_version=doc.strategy_version,
         video_version=doc.video_version,
+        copy_version=doc.copy_version,
         post_version=doc.post_version,
         pending_claim_count=doc.pending_count,
         total_claim_count=doc.total_claim_count,
