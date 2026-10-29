@@ -77,6 +77,21 @@ class ContentOut(_Out):
     claims: list[ClaimOut] = Field(default_factory=list, max_length=20)
 
 
+class QueryPlanOut(_Out):
+    """把"要查什么"翻成检索词。刻意限制条数：一条问题最多三轮检索，避免漫游。"""
+
+    queries: list[str] = Field(min_length=1, max_length=3)
+
+
+class ResearchBriefOut(_Out):
+    """网页正文 → 摘要。只允许抄写正文里的事实，`caveats` 用来放"正文没讲清"的地方。"""
+
+    summary: str = Field(min_length=1, max_length=1200)
+    key_points: list[str] = Field(default_factory=list, max_length=8)
+    caveats: list[str] = Field(default_factory=list, max_length=8)
+    used_ids: list[str] = Field(default_factory=list, max_length=12)
+
+
 __all__ = [
     "AudienceInsightOut",
     "ChannelPlanOut",
@@ -85,6 +100,8 @@ __all__ = [
     "ContentPillarOut",
     "ExecutionStepOut",
     "KeyMessageOut",
+    "QueryPlanOut",
+    "ResearchBriefOut",
     "ShotOut",
     "StrategyOut",
 ]

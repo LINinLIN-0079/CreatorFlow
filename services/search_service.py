@@ -195,3 +195,78 @@ def search_web(
     hits = _parse_hits(payload, limit)
     note = "" if hits else "服务返回了 200，但没有解析出结果；可以换关键词或换服务。"
     return SearchOutcome(hits=hits, provider=settings.search_provider, latency_ms=latency, note=note)
+
+
+# ── 抓正文（POST /v1/tools/fetch）─────────────────────────────────
+FETCH_TIMEOUT_S = 45.0
+FETCH_CONTENT_LIMIT = 20000
+
+
+@dataclass(frozen=True, slots=True)
+class FetchedPage:
+    url: str
+    title: str
+    content: str
+    latency_ms: int = 0
+
+    @property
+    def truncated(self) -> bool:
+        return len(self.content) > FETCH_CONTENT_LIMIT
+
+
+def fetch_page(
+    settings: Settings,
+    url: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    timeout_s: float = FETCH_TIMEOUT_S,
+) -> FetchedPage:
+    """把一条网页抓成 Markdown 正文（官方 `POST /v1/tools/fetch`）。
+
+    只为"读完再总结"服务：模型需要正文，而不只是标题和摘要。
+    """
+    target = url.strip()
+    if not target:
+        raise SearchError("这条结果没有链接，抓不了正文。")
+    key = (settings.search_api_key or settings.api_key).strip()
+    if not key:
+        raise SearchError("抓取正文需要密钥：先在侧栏「模型连接」里填 API Key 并点「应用」。")
+    if not key.isascii():
+        raise SearchError("密钥里混入了非 ASCII 字符（可能粘贴了别的文字），请重新填一次。")
+
+    base = settings.search_endpoint_resolved or ""
+    if "/tools/" in base:
+        endpoint = base.rsplit("/tools/", 1)[0] + "/tools/fetch"
+    else:
+        endpoint = base.replace("/search", "/fetch") if base.endswith("/search") else base + "/fetch"
+
+    started = time.perf_counter()
+    try:
+        with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
+            resp = client.post(
+                endpoint,
+                json={"url": target},
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+            )
+    except httpx.TimeoutException as exc:
+        raise SearchError(f"抓取网页超时（>{timeout_s:.0f}s）：换一条结果试试。") from exc
+    except httpx.HTTPError as exc:
+        detail = str(exc).strip()[:120]
+        raise SearchError(redact(f"无法连接抓取端点（{type(exc).__name__}）：{detail}", key)) from exc
+
+    latency = int((time.perf_counter() - started) * 1000)
+    if resp.status_code != 200:
+        if resp.status_code in (401, 403):
+            raise SearchError(f"抓取服务拒绝了这个密钥（HTTP {resp.status_code}）。")
+        raise SearchError(f"抓取失败（HTTP {resp.status_code}）：{redact(resp.text[:200], key)}")
+
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise SearchError("抓取返回的不是 JSON：端点可能填错了。") from exc
+
+    content = str(payload.get("content") or "")[:FETCH_CONTENT_LIMIT]
+    title = str(payload.get("title") or "").strip()
+    if not content.strip():
+        raise SearchError("抓回来的正文是空的：换一条结果，或直接粘贴资料。")
+    return FetchedPage(url=target, title=title, content=content, latency_ms=latency)

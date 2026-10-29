@@ -623,3 +623,22 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 
 - 证据：`uv run pytest -q` → **211 passed in 21.86s**。
 - 探测经验：`api.deepseek.com` **先鉴权再路由**，所以用假 key 探测不同路径全返回 401，无法据此区分路径是否存在——只能靠文档或真实 key 试。这条已写进教训，避免下次再用"401 说明路径对"的错误推理。
+
+### P5 补记七 · 「让 AI 查资料」：搜索 → 读正文 → 总结（2026-10-29 17:0x）
+
+用户原话：「检索没问题了，但是我需要的是 ai 搜索、查看内容、总结内容」。
+上一版只做到"给词 → 退候选链接"，人得自己点开每一条看。这一版补上后半段：
+
+| 步骤 | 实现 | 落点 |
+| --- | --- | --- |
+| 拆检索词 | 新增提示词模块 `research_plan_v1`（输出 `{"queries": [...]}`，最多 3 条） | `core/prompts.py`、`core/llm_io.py::QueryPlanOut` |
+| 读正文 | 新增 `fetch_page()` 走官方 `POST /v1/tools/fetch`，返回 `{title, content(Markdown)}`；正文上限 20000 字 | `services/search_service.py` |
+| 总结 | 新增 `research_summary_v1`：把 `[W1] 标题 + 链接 + 正文` 交给模型，输出 `summary / key_points / caveats / used_ids` | `core/llm_io.py::ResearchBriefOut` |
+| 入库 | `ResearchResult.as_source_text()` 生成"AI 检索整理（未逐条核实）+ 摘要 + 要点 + 仍需核实 + 网页出处表" | `services/research_service.py` |
+
+- 新增 `services/research_service.py`（约 300 行）：`ResearchDoc` / `ResearchResult` / `ResearchError` / `run_research(...)`。失败降级三档——拆词失败用原问题、抓正文失败退回检索摘要（标注"未抓到正文"）、总结失败退回摘要原文并写明"模型总结失败"。
+- `LLMClient` 与 `PromptRegistry.render()` 增加 `extra: dict[str,str]` 形参（只给研究类模板吃 `question` / `web_block`，不另造一套参数表）；`_STAGE_BY_MODULE` 把两个新模块归到 `content` 阶段（`prompt_run.stage` 的 CHECK 只有三值）。
+- mock 模式同步实现 `_research_plan_out` / `_research_summary_out`，离线演示也能看到"拆词 + 摘要"两步，且摘要里明确写"离线演示，不是任何真实网页内容"。
+- ① 页新增 expander「🧠 让 AI 查资料（搜索 → 读正文 → 总结）」：问题输入 + 每个检索词取几条 + 读几篇正文 + 「开始查」；结果区展示摘要/要点/仍需核实/看了哪些网页，并给可编辑的标题与正文，确认后存为 `source_type=web_search` 的资料。
+- 证据：`uv run pytest -q` → **223 passed in 21.87s**（新增 `tests/test_research_service.py` 10 条 + ① 页入口 2 条）；浏览器实测面板可见（`build/ui-test/32-research-panel.png`）。
+- 边界（必须写进材料，别当已验）：`research_plan/summary` 在**真实模型**下的效果尚未真机验证；检索与抓取已在真实密钥下打通（用户实测）。

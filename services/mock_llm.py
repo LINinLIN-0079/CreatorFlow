@@ -18,6 +18,8 @@ from core.llm_io import (
     ContentPillarOut,
     ExecutionStepOut,
     KeyMessageOut,
+    QueryPlanOut,
+    ResearchBriefOut,
     ShotOut,
     StrategyOut,
 )
@@ -213,10 +215,41 @@ def synthesize(
     sources: list[SourceDocument] | tuple[SourceDocument, ...],
     content_type: ContentType | None = None,
     strategy: StrategyDraft | None = None,  # noqa: ARG001 - 签名对齐三种模式
-) -> StrategyOut | ContentOut:
+    extra: dict[str, str] | None = None,
+) -> StrategyOut | ContentOut | QueryPlanOut | ResearchBriefOut:
     if module == "strategy":
         return strategy_out(project, sources)
     if module in ("video_script", "social_post"):
         target = content_type or ContentType(module)
         return content_out(project, sources, target)
+    if module == "research_plan":
+        return _research_plan_out(extra or {})
+    if module == "research_summary":
+        return _research_summary_out(extra or {})
     raise ValueError(f"mock 模式不支持模块 {module}")
+
+
+def _research_plan_out(extra: dict[str, str]) -> QueryPlanOut:
+    """离线演示：把问题拆成两条像样的检索词，让人看到"AI 也会拆词"这一步。"""
+    question = (extra.get("question") or "山东 文创").strip()
+    head = question[:24]
+    return QueryPlanOut(queries=[f"{head} 2026", f"{head} 价格 时间 交通"])
+
+
+def _research_summary_out(extra: dict[str, str]) -> ResearchBriefOut:
+    """离线演示：不编造事实，明确写出"这是固定样例"。"""
+    question = (extra.get("question") or "这件事").strip()
+    return ResearchBriefOut(
+        summary=(
+            f"（离线演示）关于「{question}」：演示模式不联网读网页，这里只展示摘要长什么样。"
+            "真实模式下，这段会由模型依据抓到的网页正文写成 200-400 字的回答，"
+            "并在下方列出它用到的网页编号。"
+        ),
+        key_points=[
+            "演示模式不发起真实检索与抓取，正文为固定样例。",
+            "真实模式的每一条关键信息都必须能在引用的网页里找到原句。",
+            "正文里没讲清的地方会进入「仍需核实」，不会当成事实写进方案。",
+        ],
+        caveats=["离线演示：以上不是任何真实网页的内容，不能当作调研结论。"],
+        used_ids=[],
+    )

@@ -159,6 +159,43 @@ class PromptSpec:
         return Template(self.system).safe_substitute(variables)
 
 
+# 检索与研究（"AI 搜索 → 读正文 → 总结"）用到的两个模板。
+# 它们不参与"生成方案/内容"，所以不喂 project 的长字段，只吃 question 与网页正文。
+_RESEARCH_PLAN_SYSTEM = """你是检索策略助手。给你一个要查证的问题和传播场景，产出 1-3 条中文检索词。
+
+要求：
+1. 每条不超过 30 个字，像人在搜索框里输入的那样；
+2. 优先具体可核查的词：地名、机构名、时间、价格、活动名；
+3. 不要把整句话原样当检索词，要拆成更容易命中资料的短语；
+4. 只输出一个 JSON 对象，不要 Markdown 代码块。
+
+输出格式：{"queries": ["检索词1", "检索词2"]}"""
+
+_RESEARCH_PLAN_USER = """场景：$scenario_name（项目：$project_name）
+
+要查证的问题：
+$question"""
+
+_RESEARCH_SUMMARY_SYSTEM = """你是资料整理助手。下面给你若干网页正文，每段以 [W编号] 开头，并附有链接。
+
+请**只依据这些正文**回答用户的问题，输出一个 JSON 对象：
+- summary：200-400 字，直接回答问题，写清"据资料"；
+- key_points：3-6 条可直接引用的要点，每条不超过 80 字；
+- caveats：正文里没讲清、互相矛盾、或明显是宣传口径的地方（没有就给空数组）；
+- used_ids：你实际用到的 [W编号]，例如 ["W1", "W3"]。
+
+硬要求：
+1. 不许补写正文里没有的数字、日期、价格、人名；
+2. 不许把推测写成事实，不确定的内容放进 caveats；
+3. 只输出 JSON，不要 Markdown 代码块。"""
+
+_RESEARCH_SUMMARY_USER = """用户的问题：
+$question
+
+网页正文：
+$web_block"""
+
+
 def _scenario_name(project_type: ProjectType) -> str:
     return {
         ProjectType.intangible_heritage: "非遗传播",
@@ -211,6 +248,10 @@ _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("video_script", "video_script_v1", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("social_post", "social_post_v1", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("claim_repair", "claim_repair_v1", REPAIR_SYSTEM, _REPAIR_USER),
+    PromptSpec("research_plan", "research_plan_v1", _RESEARCH_PLAN_SYSTEM, _RESEARCH_PLAN_USER),
+    PromptSpec(
+        "research_summary", "research_summary_v1", _RESEARCH_SUMMARY_SYSTEM, _RESEARCH_SUMMARY_USER
+    ),
 )
 
 
@@ -245,6 +286,7 @@ class PromptRegistry:
         content_type: ContentType | None = None,
         platform: str = "",
         errors: str = "",
+        extra: dict[str, str] | None = None,
     ) -> list[Message]:
         spec = self.spec(module)
         if module in ("video_script", "social_post") and content_type is None:
@@ -266,6 +308,10 @@ class PromptRegistry:
             "shape_hint": self._shape_hint(content_type),
             "errors": errors or "（未提供）",
         }
+        if extra:
+            # 检索研究类模板吃的是 question / web_block 这类额外变量，
+            # 统一并进来，避免给 render() 造第二套参数表。
+            variables.update({k: str(v) for k, v in extra.items()})
         system = Template(spec.system).safe_substitute(variables)
         user = Template(spec.user).safe_substitute(variables)
         rendered = f"{system}\n{user}"

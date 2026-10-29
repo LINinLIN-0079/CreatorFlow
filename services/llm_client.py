@@ -154,6 +154,9 @@ _STAGE_BY_MODULE: dict[str, Stage] = {
     "video_script": Stage.content,
     "social_post": Stage.content,
     "claim_repair": Stage.claim_check,
+    # 检索研究属于"用模型加工外部资料"，归到 content 阶段（prompt_run.stage 的 CHECK 只有三值）
+    "research_plan": Stage.content,
+    "research_summary": Stage.content,
 }
 
 
@@ -187,6 +190,7 @@ class LLMClient:
         strategy: StrategyDraft | None = None,
         content_type: ContentType | None = None,
         platform: str = "",
+        extra: dict[str, str] | None = None,
     ) -> LlmResult:
         mode = self.settings.effective_mode
         messages = self.registry.render(
@@ -196,6 +200,7 @@ class LLMClient:
             strategy=strategy,
             content_type=content_type,
             platform=platform,
+            extra=extra,
         )
         prompt_version = self.registry.version(module)
         prompt_sha256 = self.registry.fingerprint(module)
@@ -231,6 +236,7 @@ class LLMClient:
                     strategy=strategy,
                     messages=working_messages,
                     request_hash=request_hash,
+                    extra=extra,
                 )
             except _BackendError as exc:
                 latency = int((self._clock() - attempt_started) * 1000)
@@ -378,13 +384,19 @@ class LLMClient:
         strategy: StrategyDraft | None,
         messages: list[Message],
         request_hash: str,
+        extra: dict[str, str] | None = None,
     ) -> _CallResult:
         if mode == "live":
             return self._call_live(messages, request_hash=request_hash)
         if mode == "replay":
             return self._call_replay(request_hash)
         return self._call_mock(
-            module, project=project, sources=sources, content_type=content_type, strategy=strategy
+            module,
+            project=project,
+            sources=sources,
+            content_type=content_type,
+            strategy=strategy,
+            extra=extra,
         )
 
     def _call_mock(
@@ -395,6 +407,7 @@ class LLMClient:
         sources: list[SourceDocument],
         content_type: ContentType | None,
         strategy: StrategyDraft | None,
+        extra: dict[str, str] | None = None,
     ) -> _CallResult:
         fixture = self._fixture_path(module, project.project_type, content_type)
         if fixture.is_file():
@@ -408,7 +421,12 @@ class LLMClient:
                     detail=str(exc),
                 ) from exc
         data = mock_llm.synthesize(
-            module, project=project, sources=sources, content_type=content_type, strategy=strategy
+            module,
+            project=project,
+            sources=sources,
+            content_type=content_type,
+            strategy=strategy,
+            extra=extra,
         )
         return _CallResult(text=data.model_dump_json())
 

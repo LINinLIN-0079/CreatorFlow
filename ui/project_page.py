@@ -14,6 +14,7 @@ from config.settings import Settings
 from core.enums import ProjectType
 from core.ids import new_id, utcnow
 from core.schemas import Project, SourceDocument
+from services.research_service import ResearchError, ResearchResult, run_research
 from services.search_service import SearchError, SearchHit, search_web
 from services.vision_service import VisionError, analyze_image, guess_title
 from ui.common import footer, page_header, mode_banner
@@ -36,6 +37,7 @@ TYPE_LABEL = {
 
 SESSION_IMAGE = "cf_image_result"
 SESSION_SEARCH = "cf_search_hits"
+SESSION_RESEARCH = "cf_research_result"
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -306,6 +308,107 @@ def _search_panel(settings: Settings, repo, project_id: str) -> None:
             st.rerun()
 
 
+def _research_panel(settings: Settings, repo, project, sources) -> None:
+    """AI 查资料：拆检索词 → 抓正文 → 总结 → 人改完入库（一条资料，带出处表）。"""
+    if not settings.search_enabled:
+        st.caption(
+            "这一步需要联网检索：到左侧「模型连接 → 检索服务」选一个服务（下拉选完就生效）。"
+            "不开也能用上面的「联网检索候选资料」或「添加一条资料」。"
+        )
+        return
+
+    question = st.text_input(
+        "要查什么（一句话，越具体越好）",
+        key=f"cf_research_q_{project.id}",
+        placeholder="例如：博山琉璃体验课的价格、时长和预约方式",
+    )
+    col1, col2 = st.columns(2)
+    with col1:
+        per_query = st.slider("每个检索词取几条", 1, 6, 4, key="cf_research_per")
+    with col2:
+        fetch_top = st.slider("读几篇正文", 1, 5, 3, key="cf_research_fetch")
+
+    if st.button("开始查", key=f"cf_research_run_{project.id}", type="primary"):
+        if not question.strip():
+            st.warning("先写一句要查什么。")
+        else:
+            llm = get_llm(settings)
+            try:
+                with st.spinner("拆检索词 → 检索 → 读正文 → 总结…（真实模式可能要十几秒）"):
+                    result = run_research(
+                        settings,
+                        llm,
+                        project=project,
+                        question=question,
+                        sources=sources,
+                        per_query=per_query,
+                        fetch_top=fetch_top,
+                    )
+                st.session_state[SESSION_RESEARCH] = {
+                    "project_id": project.id,
+                    "result": result,
+                }
+            except ResearchError as exc:
+                st.error(exc.message_zh)
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"这一轮没跑完：{type(exc).__name__}：{exc}")
+
+    stored = st.session_state.get(SESSION_RESEARCH)
+    if not stored or stored.get("project_id") != project.id:
+        return
+    result: ResearchResult = stored["result"]
+
+    st.divider()
+    st.markdown(f"**问题**：{result.question}")
+    st.caption(
+        f"检索词：{' / '.join(result.queries)} · 候选 {result.searched_count} 条 · "
+        f"读了 {len(result.docs)} 篇 · 用时 {result.elapsed_ms} ms · 服务 {result.provider}"
+    )
+    if result.note:
+        st.warning(result.note)
+
+    st.markdown(result.brief.summary)
+    if result.brief.key_points:
+        st.markdown("**关键要点**")
+        for point in result.brief.key_points:
+            st.markdown(f"- {point}")
+    if result.brief.caveats:
+        st.warning("仍需核实：\n" + "\n".join(f"- {c}" for c in result.brief.caveats))
+
+    with st.expander(f"看了哪些网页（{len(result.docs)} 篇）", expanded=False):
+        for doc in result.docs:
+            flag = "" if doc.fetched else "（未抓到正文，用的是检索摘要）"
+            st.markdown(f"- **[{doc.label}] {doc.title or '（无标题）'}**{flag} — {doc.url}")
+            if doc.note:
+                st.caption(doc.note)
+
+    st.markdown("**入库前可以改**（正文会带上网页出处表，方便以后核对）")
+    title = st.text_input("资料标题", value=result.title, key=f"cf_research_title_{project.id}")
+    body = st.text_area(
+        "资料正文",
+        value=result.as_source_text(),
+        height=260,
+        key=f"cf_research_body_{project.id}",
+    )
+    if st.button("把这条存为资料", key=f"cf_research_commit_{project.id}"):
+        sid = _next_source_id(repo, project.id)
+        try:
+            _add_source(
+                repo,
+                project.id,
+                source_id=sid,
+                title=title or result.title,
+                content=body,
+                source_type="web_search",
+            )
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"入库失败：{exc}")
+        else:
+            st.session_state[SESSION_RESEARCH] = None
+            st.success(f"已入库为资料 {sid}（来源类型：联网检索）。")
+            st.rerun()
+
+
 def _render_project(repo, project, settings: Settings) -> None:
     st.subheader(f"当前项目：{project.name}")
     st.caption(
@@ -356,6 +459,9 @@ def _render_project(repo, project, settings: Settings) -> None:
 
     with st.expander("🔎 联网检索候选资料（勾选后入库）", expanded=False):
         _search_panel(settings, repo, project.id)
+
+    with st.expander("🧠 让 AI 查资料（搜索 → 读正文 → 总结）", expanded=False):
+        _research_panel(settings, repo, project, sources)
 
     if any(s.is_demo_data for s in sources):
         st.caption(

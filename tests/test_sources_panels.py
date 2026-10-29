@@ -189,3 +189,17 @@ def test_选了服务但端点缺失时给出原因(project, monkeypatch, tmp_pa
     app = _open(app, proj.id)
     text = " ".join(w.value for w in app.warning)
     assert "没有可用的端点" in text, text
+
+def test_来源页有让_AI_查资料入口(project):
+    """入口必须在，否则用户根本不知道有"搜→读→总结"这条路。"""
+    repo, proj = project
+    app = _open(AppTest.from_file(str(APP), default_timeout=30), proj.id)
+    labels = " ".join(str(getattr(e, "label", "")) for e in app.expander)
+    assert "让 AI 查资料" in labels
+
+
+def test_未开检索时研究面板给的是去开检索的指引(project):
+    repo, proj = project  # 默认 provider=none
+    app = _open(AppTest.from_file(str(APP), default_timeout=30), proj.id)
+    text = " ".join(c.value for c in app.caption)
+    assert "检索服务" in text and "下拉选完就生效" in text
