@@ -142,6 +142,11 @@ uv run python scripts/demo_generate.py    # 三示例端到端自检（无需密
 - `mock` 模式的文字是按输入拼装的固定样例，不代表模型真实能力；真实效果需要用 `live` 模式跑。
 - 只做 Markdown 导出；DOCX/PDF 需装 `python-docx` + 本机 Word（计划里留了口子，本轮没做）。
 - `replay` 模式要带录制夹具；换模型或改提示词后原夹具会失效，需要重录。
+- **别对这个页面开「整页翻译」**。Streamlit 的页面骨架是 `lang="en"`，Edge/Chrome 会误判成英文
+  并弹「翻译 英语 页面?」；点翻译后 DOM 被浏览器替换，Streamlit 重渲染会抛
+  `NotFoundError: Failed to execute 'removeChild' on 'Node'`（中文界面显示「未找到错误：未能…removeChild」）。
+  我们已经用零高度组件把 `lang` 改成 `zh-CN` 并加了 `notranslate` 兜底；若仍弹出翻译条，
+  在翻译图标里选「不翻译此网站」即可，它与本项目逻辑无关。
 
 ## 9. 数据与隐私
 

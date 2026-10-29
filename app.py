@@ -14,6 +14,7 @@ import streamlit as st
 from config.logging_conf import get_logger, setup_logging
 from config.settings import Settings, SettingsError, load_settings
 from ui import connection
+from ui.html_hints import apply_language_hints
 
 APP_VERSION = "0.1.0"
 
@@ -69,6 +70,10 @@ def main() -> None:
         layout="wide",
         initial_sidebar_state="expanded",
     )
+    # Streamlit 自带 index.html 是 lang="en"，浏览器会因此建议"翻译英文页面"，
+    # 一旦翻译，DOM 被替换后 Streamlit 重渲染会抛 removeChild（用户实测过）。
+    # 这里尽力把父页面标成中文并禁止整页翻译（同源 iframe 内联脚本）。
+    apply_language_hints()
     base = _bootstrap()
     settings = connection.effective_settings(base)
     choice = _sidebar(settings, base)

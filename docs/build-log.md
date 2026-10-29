@@ -683,3 +683,27 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 包内真机验证（解压后用自带 `runtime\python.exe` 跑）：`--server.headless true --server.port 8595` → `/_stcore/health` **1.6s 返回 200**，不再出现邮箱提问。
 
 教训（第 6 条）：**"Python 层面全绿"和"双击能不能用"是两层事**。交付包的门禁必须有一条"从包里真跑一次启动脚本"，否则坏的是外壳，测试永远看不见。
+
+### P5 补记十 · 点「应用」后浏览器报 `removeChild`：浏览器整页翻译 + Streamlit（2026-10-29 17:2x）
+
+用户截图：「未找到错误：未能在"节点"上执行 "removeChild"：被移除的节点不是该节点的子节点」，
+发生在**填入 API Key 之后**。
+
+排查结论（不是我们的业务逻辑错误，但必须在本机兜住）：
+1. Streamlit 自带的 `index.html` 是 `<html lang="en">`，Edge/Chrome 因此把这一页判成**英文**，
+   弹出「翻译 英语 页面?」（本项目早前的桌面截图里就拍到过这个气泡，当时没意识到后果）。
+2. 用户点了翻译之后，浏览器会复制/替换 DOM 节点；Streamlit 下一次重渲染按旧引用
+   `removeChild`，于是 `NotFoundError`。**任何状态变化都会触发**，所以"加了个 key 就报错"完全对得上。
+3. 我们的面板里还有两处"条件渲染的输入框"（自定义模型名 / 检索端点），会额外造成 widget 增删，
+   在翻译场景下最容易踩到这一步。
+
+处置（三层，都不改变产品行为）：
+| 层 | 做法 | 验证 |
+| --- | --- | --- |
+| 入口 | 新增 `ui/html_hints.py`：零高度 `components.html` 里用同源 iframe 把父页面 `lang` 改成 `zh-CN`、并插入 `<meta name="google" content="notranslate">`；`app.main()` 开头调用，失败静默 | CDP 实测 `document.documentElement.lang === "zh-CN"`、`meta notranslate` 存在、`stException` 为空 |
+| 面板 | 两个条件渲染的 `text_input` 改成**常驻 + disabled**（widget 集合跨 rerun 恒定） | 新增用例：切「检索服务」前后，面板里「自定义模型名」「检索端点」各恰好 1 个 |
+| 说明 | README §8 与 `docs/deliverables/qa-prep.md` 加 Q14：报错来源、页面已做的兜底、"不翻译此网站"的操作 | — |
+
+证据：`uv run pytest -q` → **235 passed**（新增 2 条：输入框数量恒定、页面声明中文）。
+教训（第 7 条）：**浏览器本身会改你的 DOM**。依赖前端框架的应用，一定要显式声明页面语言，
+并把"条件渲染"改成"常驻 + 禁用"，否则用户在浏览器里点一个翻译按钮，你的应用就"挂了"。

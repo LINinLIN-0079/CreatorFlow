@@ -362,18 +362,21 @@ def render_panel(base: Settings, effective: Settings) -> None:
             key=_WIDGET_BASE,
             help="OpenAI 兼容的 base_url，例如 https://api.deepseek.com/v1",
         )
-        if st.session_state.get(_WIDGET_MODEL_PICK) == CUSTOM_OPTION:
-            st.text_input(
-                "自定义模型名",
-                key=_WIDGET_MODEL,
-                placeholder="例如 deepseek-chat",
-            )
-        if st.session_state.get(_WIDGET_SEARCH_PROVIDER) != SEARCH_LABELS["none"]:
-            st.text_input(
-                "检索端点",
-                key=_WIDGET_SEARCH_ENDPOINT,
-                placeholder="留空用服务的默认地址",
-            )
+        # 常驻但禁用，而不是"选自定义才出现"：widget 在两次 rerun 之间增删，
+        # 会让前端做节点替换——浏览器开着整页翻译时这一步最容易炸成 removeChild。
+        st.text_input(
+            "自定义模型名（选「自定义…」时生效）",
+            key=_WIDGET_MODEL,
+            placeholder="例如 deepseek-chat",
+            disabled=st.session_state.get(_WIDGET_MODEL_PICK) != CUSTOM_OPTION,
+        )
+        # 同理常驻：检索关掉时它只是灰着，不下线
+        st.text_input(
+            "检索端点（留空用默认地址）",
+            key=_WIDGET_SEARCH_ENDPOINT,
+            placeholder="留空用服务的默认地址",
+            disabled=st.session_state.get(_WIDGET_SEARCH_PROVIDER) == SEARCH_LABELS["none"],
+        )
         st.caption("上面两个输入框改完点「应用」；下拉框是选完就生效，不用点。")
 
         # 侧栏很窄，四个按钮挤在一行会把中文标签截成"应…/测…"（用户实测反馈过这个问题）。

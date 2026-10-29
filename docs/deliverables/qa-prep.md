@@ -123,3 +123,11 @@ uv run python -c "from storage.repository import Repository; r=Repository('data/
 ## 附：三句话收尾（评委说"时间到"时用）
 
 > 「一句话总结：CreatorFlow 让 AI 起草，让人负责。它最值钱的东西不是生成按钮，是那个**去不掉的黄色标记**。谢谢各位。」
+
+### Q14. 页面上出现过 `removeChild` 报错，是 bug 吗？
+
+不是应用逻辑的 bug，是**浏览器整页翻译**和 Streamlit 的渲染机制冲突：Streamlit 的
+`index.html` 声明 `lang="en"`，Edge/Chrome 因而建议翻译成中文；翻译后 DOM 被浏览器替换，
+Streamlit 下次重渲染按旧引用移除节点，就抛 `NotFoundError: Failed to execute 'removeChild'`。
+我们的处置：用零高度组件把页面语言改成 `zh-CN` 并写入 `<meta name="google" content="notranslate">`；
+**即便不点翻译，功能也完全正常**。评审机上如果弹出翻译条，选「不翻译此网站」即可。

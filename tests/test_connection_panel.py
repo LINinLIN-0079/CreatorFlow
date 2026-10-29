@@ -251,3 +251,29 @@ def test_检索服务切成关闭后端点被清空(monkeypatch, tmp_path) -> No
     assert app.session_state["cf_session_search_provider"] == "none"
     assert app.session_state["cf_session_search_endpoint"] == ""
 
+
+
+def test_面板输入框数量不随下拉变化(monkeypatch, tmp_path):
+    """widget 增删会让前端做节点替换，浏览器开着整页翻译时最容易炸成 removeChild。
+
+    所以「自定义模型名」「检索端点」改成常驻（不可用时灰着），这条用例守住这个约定。
+    """
+    for provider in ("none", "deepseek"):
+        app = _fresh_app(monkeypatch, tmp_path)
+        app.sidebar.selectbox[2].set_value(
+            {"none": "关闭（不联网）", "deepseek": "DeepSeek 检索"}[provider]
+        )
+        app.run()
+        labels = [x.label for x in app.sidebar.text_input]
+        assert sum(1 for x in labels if "自定义模型名" in x) == 1, labels
+        assert sum(1 for x in labels if "检索端点" in x) == 1, labels
+
+
+def test_页面声明成中文且禁止整页翻译():
+    """Streamlit 原生 index.html 是 lang="en"，浏览器会因此建议翻译英文页面；
+    翻译后 Streamlit 重渲染会抛 removeChild（用户实测）。"""
+    from ui import html_hints
+
+    assert "zh-CN" in html_hints._HINT
+    assert "notranslate" in html_hints._HINT
+    assert callable(html_hints.apply_language_hints)
