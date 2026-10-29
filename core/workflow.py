@@ -82,16 +82,42 @@ def strategy_draft_from_out(
     )
 
 
-def _check_content_shape(out: ContentOut, content_type: ContentType) -> None:
+def _check_content_shape(out: ContentOut, content_type: ContentType, *, strict: bool = False) -> None:
     sections = out.structured_sections or {}
+    body = (out.body or "").strip()
     if content_type is ContentType.short_video_script:
         shots = sections.get("shots")
         if not isinstance(shots, list) or not shots:
             raise PipelineError("短视频脚本必须有分镜（structured_sections.shots），模型这次没给出来")
+        if strict:
+            # 实测教训：模型会用一句"这条视频讲清了四件事"糊过去，分镜与正文都是空的。
+            if len(shots) < 6:
+                raise PipelineError(
+                    f"短视频脚本只给了 {len(shots)} 个分镜，至少要 6 个（60 秒竖屏通常 8–12 个），请重写"
+                )
+            if len(body) < 300:
+                raise PipelineError(f"短视频脚本正文只有 {len(body)} 字，至少要 300 字的完整脚本，请重写")
     elif content_type is ContentType.social_post:
         hashtags = sections.get("hashtags")
         if not isinstance(hashtags, list):
             raise PipelineError("社交文案必须给出话题标签（structured_sections.hashtags）")
+        if strict and len(body) < 80:
+            raise PipelineError(f"社交文案正文只有 {len(body)} 字，至少要有 80 字的具体信息，请重写")
+    elif content_type is ContentType.video_copy:
+        segments = sections.get("segments")
+        if not isinstance(segments, list) or not segments:
+            raise PipelineError("视频文案必须有分段（structured_sections.segments），模型这次没给出来")
+        if strict:
+            if len(segments) < 4:
+                raise PipelineError(
+                    f"口播文案只有 {len(segments)} 段，至少 4 段且要与脚本分镜一一对应，请重写"
+                )
+            for segment in segments:
+                speech = str(segment.get("speech", "")).strip() if isinstance(segment, dict) else ""
+                if len(speech) < 20:
+                    raise PipelineError("口播文案有段落不足 20 字，等于没内容，每段请写到 30–70 字")
+            if len(body) < 250:
+                raise PipelineError(f"口播文案正文只有 {len(body)} 字，至少要 250 字的逐段台词，请重写")
 
 
 def content_draft_from_out(
@@ -102,8 +128,9 @@ def content_draft_from_out(
     *,
     strategy_id: str | None = None,
     prompt_run_id: str | None = None,
+    strict: bool = False,
 ) -> ContentDraft:
-    _check_content_shape(out, content_type)
+    _check_content_shape(out, content_type, strict=strict)
     return ContentDraft(
         id=new_id("content"),
         project_id=project_id,
@@ -127,8 +154,13 @@ def run_content_pipeline(
     version: int,
     strategy_id: str | None = None,
     prompt_run_id: str | None = None,
+    strict: bool = False,
 ) -> PipelineResult:
-    """步骤 0–6 中不涉及 IO 的部分：内容形状 → 主张抽取 → 来源校验 → 去重 → 状态裁决。"""
+    """步骤 0–6 中不涉及 IO 的部分：内容形状 → 主张抽取 → 来源校验 → 去重 → 状态裁决。
+
+    `strict=True` 时额外检查"够不够详尽"（分镜/段落数量与正文字数）。真实生成走 strict，
+    这样一句"这条视频讲清了四件事"不会再被当成合格脚本存进库。
+    """
     draft = content_draft_from_out(
         project.id,
         version,
@@ -136,6 +168,7 @@ def run_content_pipeline(
         out,
         strategy_id=strategy_id,
         prompt_run_id=prompt_run_id,
+        strict=strict,
     )
     known_source_ids = {source.source_id for source in sources}
     validation = run_validation(project.id, draft.id, out.claims, known_source_ids)
@@ -147,6 +180,18 @@ def run_content_pipeline(
         issues=validation.issues,
         stats=stats,
     )
+
+
+def check_content_detail(out: ContentOut, content_type: ContentType) -> None:
+    """交付门槛：内容够不够详尽。抛 ValueError 供 LLM 客户端当失败重问。
+
+    单独暴露成公开函数，是因为它有两个调用点：服务层的生成入口（strict 流程）
+    与 LLM 客户端的修复重试（模型给了合规但空洞的输出时，要带着原因再问一次）。
+    """
+    try:
+        _check_content_shape(out, content_type, strict=True)
+    except PipelineError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def scenario_of(project: Project) -> ProjectType:

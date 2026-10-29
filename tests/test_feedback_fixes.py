@@ -13,6 +13,8 @@ import pytest
 
 from core.enums import ContentType, ReviewStatus
 from core.schemas import ContentDraft
+from core.llm_io import ContentOut
+from core.workflow import PipelineError, content_draft_from_out
 from core.ids import new_id, utcnow
 from services import content_service, export_service, strategy_service
 from services.errors import ServiceError
@@ -160,3 +162,56 @@ def test_导出包含视频文案章节(repo, settings):
     # 章节号是固定槽位：来源清单仍是 5，社交文案那一槽空着
     assert "## 4 社交平台文案" not in doc.markdown
     assert "## 5 来源清单" in doc.markdown
+
+
+# --- 第三轮补充：模型用一句话糊过去时，严格模式要拒收（用户反馈"完全不够详尽"）
+
+
+def test_严格模式拒收只有三个分镜的脚本() -> None:
+    out = ContentOut(
+        title="测试",
+        body="这条视频讲清了包多大、能装什么、什么材质。",
+        structured_sections={
+            "shots": [
+                {"no": 1, "duration_s": 8, "visual": "展示", "vo": "介绍一下", "on_screen": "帆布包"}
+            ]
+        },
+    )
+    with pytest.raises(PipelineError, match="分镜"):
+        content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.short_video_script, out, strict=True)
+
+
+def test_严格模式拒收正文太短的脚本() -> None:
+    shots = [
+        {"no": index, "duration_s": 7, "visual": f"画面 {index}", "vo": f"口播 {index}", "on_screen": "标题"}
+        for index in range(1, 9)
+    ]
+    out = ContentOut(title="测试", body="太短了。", structured_sections={"shots": shots})
+    with pytest.raises(PipelineError, match="字数|字"):
+        content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.short_video_script, out, strict=True)
+
+
+def test_严格模式拒收只有两段的口播文案() -> None:
+    out = ContentOut(
+        title="测试",
+        body="第一段念完，第二段也念完。",
+        structured_sections={
+            "segments": [
+                {"no": 1, "speech": "第一段台词，能直接念出来的一段话。", "duration_s": 8, "shot_no": 1},
+                {"no": 2, "speech": "第二段台词，同样是能直接念出来的话。", "duration_s": 8, "shot_no": 2},
+            ]
+        },
+    )
+    with pytest.raises(PipelineError, match="段"):
+        content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.video_copy, out, strict=True)
+
+
+def test_非严格模式保留旧的宽松行为() -> None:
+    """单元级流程测试一直用短样例，不能因为交付门槛把它们全打翻。"""
+    out = ContentOut(
+        title="测试",
+        body="正文很短。",
+        structured_sections={"shots": [{"no": 1, "duration_s": 8, "visual": "v", "vo": "o", "on_screen": "s"}]},
+    )
+    draft = content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.short_video_script, out)
+    assert draft.body == "正文很短。"

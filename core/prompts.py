@@ -53,13 +53,26 @@ SCENARIO_HINTS: dict[ProjectType, str] = {
 
 CONTENT_TYPE_HINTS: dict[ContentType, str] = {
     ContentType.short_video_script: (
-        "产出 60 秒以内的竖屏短视频脚本：3–5 个分镜，每个分镜写清画面（visual）、"
-        "口播（vo）、屏幕文字（on_screen）与时长（duration_s，秒）。"
+        "产出 60 秒竖屏短视频脚本（9:16，抖音 / 视频号语境）。要求：\n"
+        "- 分镜 8–12 个，总时长控制在 55–60 秒；每个分镜必须写清 visual（景别 + 主体动作 + 字幕贴纸 + 转场）、"
+        "vo（口播，25–60 字，能直接念出来）、on_screen（屏幕文字，≤14 字）、duration_s（4–8 秒）。\n"
+        "- 开头 3 秒必须给钩子：提问、反差或具体数字，不要先自我介绍。\n"
+        "- 结尾必须给一个明确的行动指引（在哪看、问什么、什么时候来）。\n"
+        "- body 是完整可拍的脚本，500–900 字：先写一段「60 秒结构」（几镜、每镜干什么、总时长），"
+        "再按「镜 1 / 镜 2 …」逐镜写画面与口播，最后写拍摄与剪辑注意（机位、口播语速、BGM、字幕样式）。"
     ),
-    ContentType.social_post: "产出可直接发布的一条社交平台文案：标题 + 正文 + 话题标签（hashtags）。",
+    ContentType.social_post: (
+        "产出可直接发布的一条社交平台文案：标题 + 正文（150–400 字）+ 话题标签（hashtags）。"
+        "正文要写具体信息（尺寸、材质、价格、流程、时间地点），不要只写形容词。"
+    ),
     ContentType.video_copy: (
-        "产出短视频的配套口播文案：按分镜顺序给出一段段能直接念的稿子（speech），"
-        "每段标出对应镜号与大致时长；句子要短、能一口气念完，不要写画面描述。"
+        "产出上面短视频脚本的配套口播文案（能直接对着分镜念的逐段稿子）。要求：\n"
+        "- 段数与脚本分镜一一对应（每段给 shot_no 与 duration_s），至少 4 段。\n"
+        "- 每段 speech 30–70 字，只用短句、一口气能念完；必须说出具体事实"
+        "（尺寸、材质、价格、流程、时间地点），而不是口号。\n"
+        "- 不写画面描述、不写「这一段讲什么」的说明，就是能直接念的台词。\n"
+        "- body 是完整口播稿，350–700 字：第 1 段是 3 秒钩子，中间逐段推进，"
+        "最后一段是行动指引 + 「具体以官方发布为准」这类风险提示。"
     ),
 }
 
@@ -89,6 +102,11 @@ CONTENT_SYSTEM = (
 - 每条 claim 给：text（主张原文，尽量短）、evidence_text（来自哪句资料）、
   candidate_source_ids（资料里真实存在的 source_id 数组）、claim_kind（factual / assumption / missing_info）。
 - 不要在正文里写「已核实」「据官方确认」这类结论性表述。
+- body 是给人直接拿去用的成品，**不允许**用「本条视频讲清了…」「这段口播介绍了…」这类元描述代替正文；
+  每个分镜、每一段都要落到具体信息（尺寸、材质、价格、流程、时间地点）。
+- 长度是硬要求：短视频脚本 body ≥ 500 字、口播文案 body ≥ 350 字、社交文案 body ≥ 150 字。
+  短了程序会判不合格并要求重写。
+- claims 与正文里的事实句一一对应，最多 12 条；正文没写的事实不要列成 claim。
 """
     + COMMON_RULES
 )
@@ -339,16 +357,17 @@ class PromptRegistry:
     def _shape_hint(content_type: ContentType | None) -> str:
         if content_type is ContentType.short_video_script:
             return (
-                'structured_sections 必须是 {"shots": [{"no": 1, "duration_s": 8, "visual": "…", '
-                '"vo": "…", "on_screen": "…"}]}，shots 至少 3 个。'
+                'structured_sections 必须是 {"shots": [{"no": 1, "duration_s": 6, "visual": "…", '
+                '"vo": "…", "on_screen": "…"}]}；shots 8–12 个，每镜必含五个字段，'
+                "duration_s 取 4–8，vo 25–60 字，on_screen ≤14 字。"
             )
         if content_type is ContentType.social_post:
             return 'structured_sections 必须是 {"hashtags": ["#话题1", "#话题2"]}。'
         if content_type is ContentType.video_copy:
             return (
                 'structured_sections 必须是 {"segments": [{"no": 1, "speech": "…", '
-                '"duration_s": 8, "shot_no": 1}]}，segments 至少 3 段，'
-                "每段的 shot_no 要与视频脚本的分镜号对应。"
+                '"duration_s": 6, "shot_no": 1}]}；segments ≥ 4 段且每段 speech 30–70 字，'
+                "shot_no 逐段与视频脚本的分镜号对应。"
             )
         return ""
 

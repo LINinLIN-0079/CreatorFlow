@@ -192,6 +192,7 @@ class LLMClient:
         content_type: ContentType | None = None,
         platform: str = "",
         extra: dict[str, str] | None = None,
+        check: Callable[[object], None] | None = None,
     ) -> LlmResult:
         mode = self.settings.effective_mode
         messages = self.registry.render(
@@ -312,10 +313,21 @@ class LLMClient:
                 except ValidationError as exc:
                     error_class = LlmErrorClass.SCHEMA_MISMATCH
                     shape_error = exc
+                else:
+                    # 业务侧的"够不够详尽"也走修复重试：模型给一句"这条视频讲清了四件事"
+                    # 时字段是合规的，但内容等于没写——只有把它当失败重问一次，才算真拦住。
+                    if check is not None:
+                        try:
+                            check(data)
+                        except ValueError as exc:
+                            error_class = LlmErrorClass.SCHEMA_MISMATCH
+                            shape_error = exc
+                            data = None
 
             if error_class is not None or data is None:
                 assert shape_error is not None and error_class is not None
                 exc = shape_error
+                thin = isinstance(exc, ValueError) and not isinstance(exc, ValidationError)
                 latency = int((self._clock() - attempt_started) * 1000)
                 attempts.append(
                     LlmAttempt(
@@ -329,7 +341,13 @@ class LLMClient:
                 )
                 last_error = LlmError(
                     error_class,
-                    "模型输出格式异常，正在尝试修复" if repairs_left else "模型输出格式异常，已重试修复仍失败",
+                    (
+                        ("模型这次写得太单薄（%s），正在重写" % str(exc)[:60])
+                        if thin and repairs_left
+                        else ("模型这次写得太单薄（%s），重写后仍不达标" % str(exc)[:60])
+                        if thin
+                        else ("模型输出格式异常，正在尝试修复" if repairs_left else "模型输出格式异常，已重试修复仍失败")
+                    ),
                     attempts=attempts,
                     http_status=call.http_status,
                     detail=str(exc)[:500],

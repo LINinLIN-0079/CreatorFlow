@@ -167,57 +167,18 @@ def content_out(
     scenario = SCENARIO_NAMES[project.project_type]
 
     if content_type is ContentType.short_video_script:
-        picks = unique[:3] or []
-        shots: list[ShotOut] = []
-        lines: list[str] = []
-        for index, source in enumerate(picks, start=1):
-            sentence = _first_sentence(source.content)
-            shots.append(
-                ShotOut(
-                    no=index,
-                    duration_s=8.0,
-                    visual=f"实景/特写：{source.title[:24]}",
-                    vo=sentence,
-                    on_screen=f"[{source.source_id}]",
-                )
-            )
-            lines.append(f"{index}. {shots[-1].visual}｜口播：{sentence}")
-        if not shots:
-            shots.append(
-                ShotOut(no=1, duration_s=8.0, visual="项目方提供的素材画面", vo="资料待补充", on_screen="")
-            )
-            lines.append("1. 项目方提供的素材画面｜口播：资料待补充")
-        body = "\n".join(lines) + "\n结尾：提示观众「资料细节以官方发布为准」。"
+        shots, body = _video_script(project, unique, scenario)
         return ContentOut(
-            title=f"{project.name[:40]}｜60 秒{scenario}脚本",
+            title=f"{project.name[:40]}｜60 秒{scenario}脚本（8 镜）",
             body=body[:8000],
             structured_sections={"shots": [shot.model_dump() for shot in shots]},
             claims=claims,
         )
 
     if content_type is ContentType.video_copy:
-        picks = unique[:3] or []
-        segments: list[dict[str, object]] = []
-        lines: list[str] = []
-        for index, source in enumerate(picks, start=1):
-            sentence = _first_sentence(source.content, limit=90)
-            segments.append(
-                {
-                    "no": index,
-                    "speech": sentence,
-                    "duration_s": 8.0,
-                    "shot_no": index,
-                }
-            )
-            lines.append(f"第 {index} 段（对应镜号 {index}）：{sentence}")
-        if not segments:
-            segments.append(
-                {"no": 1, "speech": "先把资料补上，这段口播才有东西可念。", "duration_s": 6.0, "shot_no": 1}
-            )
-            lines.append("第 1 段（对应镜号 1）：先把资料补上，这段口播才有东西可念。")
-        body = "\n\n".join(lines) + "\n\n结尾旁白：具体安排请以官方发布为准。"
+        segments, body = _video_copy(project, unique, scenario)
         return ContentOut(
-            title=f"{project.name[:40]}｜{scenario}口播文案",
+            title=f"{project.name[:40]}｜{scenario}口播文案（8 段）",
             body=body[:8000],
             structured_sections={"segments": segments},
             claims=claims,
@@ -234,6 +195,136 @@ def content_out(
         structured_sections={"hashtags": hashtags},
         claims=claims,
     )
+
+
+# 离线演示的脚本骨架：8 个镜头，每镜给画面、口播、屏幕文字、时长。
+# 资料够多时口播换成资料里的句子，但仍然保持"一镜一句具体信息"的密度。
+_SHOT_PLAN: tuple[tuple[str, str], ...] = (
+    ("钩子 · 主体怼近景（手持轻晃 + 快速推近）", "先抛一个具体问题，把人钉在前 3 秒"),
+    ("全景 · 使用场景（自然光、环境入画）", "交代这是什么、在什么场景用"),
+    ("特写 · 关键细节一（材质 / 纹样 / 工序）", "讲第一个硬信息"),
+    ("特写 · 关键细节二（尺寸 / 规格 / 容量）", "讲第二个硬信息，带数字"),
+    ("中景 · 操作或体验过程（跟着手走）", "讲流程：怎么用、怎么参与"),
+    ("近景 · 对比或前后差异（分屏 / 叠化）", "讲对比，打消一个疑虑"),
+    ("中景 · 价格与规则（口播 + 字幕上屏）", "讲价格、退换、时间限制"),
+    ("收尾 · 主体 + 行动指引（字幕停留 2 秒）", "给一个明确动作：去哪看、问什么"),
+)
+
+
+def _fact_pool(unique: list[SourceDocument], limit: int = 12) -> list[str]:
+    """把每条资料拆成句子，凑成够 8 个镜头用的"事实池"。
+
+    资料通常不止一句：一条规格描述里就有尺寸、材质、容量三件事。
+    直接按 source 取会让镜 4 之后只剩占位话，所以这里按句子取值。
+    """
+    import re
+
+    pool: list[str] = []
+    for source in unique:
+        text = " ".join(source.content.split())
+        for part in re.split(r"[。；;!?！？]", text):
+            sentence = part.strip(" ：:")
+            if len(sentence) >= 20:
+                pool.append(sentence)
+    return pool[:limit]
+
+
+def _video_script(
+    project: Project,
+    unique: list[SourceDocument],
+    scenario: str,
+) -> tuple[list[ShotOut], str]:
+    facts = _fact_pool(unique)
+    while len(facts) < len(_SHOT_PLAN):
+        facts.append("")
+
+    shots: list[ShotOut] = []
+    for index, (visual, purpose) in enumerate(_SHOT_PLAN, start=1):
+        fact = facts[index - 1]
+        source = unique[index - 1] if index - 1 < len(unique) else None
+        if index == 1:
+            vo = f"先别划走，{fact[:40]}" if fact else f"{project.name[:16]}，到底值不值得买？"
+        elif index == len(_SHOT_PLAN):
+            vo = "想看实物细节或问具体规格，评论区留言，我们按官方口径回复。"
+        elif fact:
+            vo = fact[:60]
+        else:
+            vo = f"{purpose}：这条信息还需要项目方补充，先按现有资料讲。"
+        shots.append(
+            ShotOut(
+                no=index,
+                duration_s=7.0 if index in (1, len(_SHOT_PLAN)) else 8.0,
+                visual=visual,
+                vo=vo,
+                on_screen=(f"[{source.source_id}]" if source else "") or "待核实",
+            )
+        )
+
+    total = sum(shot.duration_s for shot in shots)
+    lines: list[str] = [
+        f"【60 秒结构】共 {len(shots)} 镜，总时长 {total:.0f} 秒；前 3 秒抛问题、中间讲事实、最后给动作。",
+        "",
+    ]
+    for shot in shots:
+        lines.append(f"镜 {shot.no}（{shot.duration_s:.0f}s）")
+        lines.append(f"- 画面：{shot.visual}")
+        lines.append(f"- 口播：{shot.vo}")
+        lines.append(f"- 屏幕文字：{shot.on_screen}")
+        lines.append("")
+    lines.extend(
+        [
+            "【拍摄与剪辑注意】",
+            "- 机位：竖屏 9:16，主机位与主体齐胸高度，特写用 50mm 等效避免畸变。",
+            "- 口播语速：每秒 4.5–5 字，镜 1 与镜 8 略慢，留出字幕停留。",
+            "- BGM：轻鼓点，音量压到人声之下（-18dB 左右），不要盖住数字。",
+            "- 字幕：关键数字单独上屏，字号不小于画面高度 1/12；引用资料处角标标来源编号。",
+            f"- 合规：本片按{scenario}口径拍摄，未核实的说法一律不上屏，结尾保留「具体以官方发布为准」。",
+        ]
+    )
+    return shots, "\n".join(lines)
+
+
+def _video_copy(
+    project: Project,
+    unique: list[SourceDocument],
+    scenario: str,
+) -> tuple[list[dict[str, object]], str]:
+    facts = _fact_pool(unique)
+    while len(facts) < len(_SHOT_PLAN):
+        facts.append("")
+
+    segments: list[dict[str, object]] = []
+    lines: list[str] = []
+    for index, (_, purpose) in enumerate(_SHOT_PLAN, start=1):
+        fact = facts[index - 1]
+        if index == 1:
+            speech = (
+                f"先别划走，{fact[:40]}" if fact else f"{project.name[:16]}到底怎么样？三十秒给你讲清楚。"
+            )
+        elif index == len(_SHOT_PLAN):
+            speech = (
+                "想看实物细节、问具体规格，评论区留言，我们按官方口径回你。"
+                "具体价格与规则以官方发布为准。"
+            )
+        elif fact:
+            speech = f"这一条是重点：{fact[:62]}"
+        else:
+            speech = f"{purpose}。这条还缺资料，先按现有信息讲，别硬编。"
+        segments.append(
+            {
+                "no": index,
+                "speech": speech,
+                "duration_s": 7.0 if index in (1, len(_SHOT_PLAN)) else 8.0,
+                "shot_no": index,
+            }
+        )
+        lines.append(f"第 {index} 段（对应镜号 {index}）：{speech}")
+
+    total = sum(float(segment["duration_s"]) for segment in segments)
+    lines.insert(0, f"【口播总览】共 {len(segments)} 段，总时长 {total:.0f} 秒，逐段对应脚本镜号。")
+    lines.append("")
+    lines.append("【念稿提示】每段之间停半拍；读到数字与价格时放慢，方便字幕跟上。")
+    return segments, "\n\n".join(lines)
 
 
 def synthesize(

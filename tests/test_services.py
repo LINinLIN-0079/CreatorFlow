@@ -130,7 +130,12 @@ class _StubLlm:
     def generate_json(self, module, *, out_model, project, sources, idempotency_key, **kwargs):
         data = ContentOut(
             title="测试",
-            body="古镇夜游从 19 点开始，现场还有非遗市集。",
+            body=(
+                "古镇夜游从 19 点开始，现场还有非遗市集。\n"
+                "门票与预约方式见景区公告，活动如遇雨天顺延一天；\n"
+                "自驾建议停南门外停车场，步行约 5 分钟到场；\n"
+                "想去的记得提前在小程序上选日期，当日不设现场售票。"
+            ),
             structured_sections={"hashtags": ["#夜游", "#非遗"]},
             claims=[ClaimOut(text="夜游 19 点开始", candidate_source_ids=["S9"])],
         )

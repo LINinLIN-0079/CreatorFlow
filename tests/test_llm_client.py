@@ -16,6 +16,7 @@ import pytest
 
 from core.enums import ContentType, LlmErrorClass, LlmMode, ProjectType
 from core.llm_io import ClaimOut, ContentOut, StrategyOut
+from core.workflow import check_content_detail
 from core.prompts import DEFAULT_REGISTRY, FORBIDDEN_TERMS
 from services import mock_llm
 from services.llm_client import LLMClient, LlmError
@@ -287,3 +288,43 @@ def test_lc12_content_module_routes_to_right_stage(settings) -> None:
     )
     assert video.stage.value == "content"
     assert ContentType.short_video_script.value in video.idempotency_key or video.idempotency_key == "c1"
+
+
+def test_lc13_thin_content_is_sent_back_for_repair(settings) -> None:
+    """字段合规但内容空洞（一句话脚本）必须走修复重试，而不是当成成功。
+
+    这是用户实测 "API 生成出来完全不够详尽" 的直接回归：模型给的内容字段都对，
+    只有一两个分镜和一句话正文，旧实现会把它存进库。
+    """
+    thin = {
+        "title": "风筝纹样帆布包｜脚本",
+        "body": "这条视频讲清了包多大、能装什么、什么材质、纹样出自哪里。",
+        "structured_sections": {
+            "shots": [
+                {"no": 1, "duration_s": 8, "visual": "展示产品", "vo": "介绍一下这个包", "on_screen": "帆布包"}
+            ]
+        },
+        "claims": [
+            {"text": "帆布包主体为 12 安棉帆布", "candidate_source_ids": ["S1"], "claim_kind": "factual"}
+        ],
+    }
+    rich = mock_llm.content_out(PROJECT, SOURCES, ContentType.short_video_script).model_dump()
+    replies = iter([json.dumps(thin, ensure_ascii=False), json.dumps(rich, ensure_ascii=False)])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _chat(next(replies))
+
+    client = _client(_live(settings), handler)
+    result = client.generate_json(
+        "video_script",
+        out_model=ContentOut,
+        project=PROJECT,
+        sources=SOURCES,
+        idempotency_key="k1",
+        content_type=ContentType.short_video_script,
+        check=lambda data: check_content_detail(data, ContentType.short_video_script),
+    )
+    assert [a.status for a in result.attempts] == ["failed", "ok"]
+    assert result.attempts[0].error_class is LlmErrorClass.SCHEMA_MISMATCH
+    assert len(result.data.structured_sections["shots"]) >= 6
+    assert len(result.data.body) >= 300

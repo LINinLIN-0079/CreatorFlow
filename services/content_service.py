@@ -12,7 +12,7 @@ from core.enums import ActorType, ContentType, EventAction, LlmErrorClass, Targe
 from core.ids import new_id, utcnow
 from core.llm_io import ContentOut
 from core.schemas import Claim, ClaimSource, ContentDraft, PromptRun, ReviewEvent, ValidationIssue
-from core.workflow import PipelineStats, run_content_pipeline
+from core.workflow import PipelineStats, check_content_detail, run_content_pipeline
 from services import prompt_runs
 from services.llm_client import LLMClient, LlmError, LlmResult
 from services.strategy_service import ServiceError, preflight
@@ -58,6 +58,9 @@ def generate_content(
             project=project,
             sources=sources,
             idempotency_key=idempotency_key,
+            # "字段合规但内容空洞"要走修复重试：模型只写一句"这条视频讲清了…"时，
+            # 让它带着"太短/分镜太少"的原因重写一次，而不是把空洞稿存进库。
+            check=lambda data: check_content_detail(data, content_type),
             strategy=strategy,
             content_type=content_type,
             platform=(strategy.channel_plan[0].platform if strategy and strategy.channel_plan else ""),
@@ -79,6 +82,7 @@ def generate_content(
         version=version,
         strategy_id=strategy.id if strategy else None,
         prompt_run_id=runs[-1].id,
+        strict=True,
     )
     repo.add_content_bundle(pipeline.content, pipeline.claims, pipeline.links, pipeline.issues)
     repo.add_event(
