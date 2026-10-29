@@ -10,6 +10,7 @@ from __future__ import annotations
 import streamlit as st
 
 from config.settings import Settings
+from core.schemas import as_dict
 from core.enums import ContentType, ReviewStatus
 from services.content_service import generate_content
 from services.errors import ServiceError
@@ -47,21 +48,19 @@ def _shots_table(content) -> None:
     if not shots:
         return
     st.markdown("**分镜**")
-    st.dataframe(
-        [
+    rows = []
+    for shot in shots:
+        data = as_dict(shot)
+        rows.append(
             {
-                "镜头": shot.get("no", ""),
-                "时长(s)": shot.get("duration_s", ""),
-                "画面": shot.get("visual", ""),
-                "旁白": shot.get("vo", ""),
-                "字幕": shot.get("on_screen", ""),
+                "镜头": data.get("no", ""),
+                "时长(s)": data.get("duration_s", ""),
+                "画面": data.get("visual", ""),
+                "旁白": data.get("vo", ""),
+                "字幕": data.get("on_screen", ""),
             }
-            for shot in shots
-            if isinstance(shot, dict)
-        ],
-        width="stretch",
-        hide_index=True,
-    )
+        )
+    st.dataframe(rows, width="stretch", hide_index=True)
 
 
 def _claim_row(repo, claim) -> None:

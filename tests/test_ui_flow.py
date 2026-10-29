@@ -99,3 +99,24 @@ def test_策略页能点击生成并落到库里(seeded):
     assert strategy is not None, "点击后库里应有策略版本"
     assert strategy.version == 1
     assert strategy.content_pillars, "策略应包含内容支柱"
+
+
+def test_导出页点一下就能拿到文件(seeded, tmp_path):
+    repo, project = seeded
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    app.session_state["creatorflow_project_id"] = project.id
+    app.run()
+    app.sidebar.radio[0].set_value("④ 导出与历史").run()
+
+    buttons = [b for b in app.button if b.label == "生成 Markdown 导出"]
+    assert buttons, "导出页应有导出按钮"
+    buttons[0].click().run()
+
+    assert not app.exception, [e.value for e in app.exception]
+    files = list((tmp_path / "exports").glob("*.md"))
+    assert files, "点击后应在导出目录产生 .md 文件"
+    text = files[0].read_text(encoding="utf-8")
+    assert "待核实清单" in text
+    assert repo.list_exports(project.id), "应写入导出记录"
+

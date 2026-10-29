@@ -47,6 +47,22 @@ _ID_PATTERNS: dict[str, str] = {
 }
 
 
+def as_dict(value: object) -> dict:
+    """把「可能是 Pydantic 子模型、也可能是 dict」的子结构统一成 dict。
+
+    领域模型会把 `audience_insights` 这类列表元素校验成子模型，于是渲染层
+    如果只认 dict，就会把 `AudienceInsight(text=..., is_assumption=True)`
+    的 repr 直接印到界面和导出文件里——这个函数两个地方都要用。
+    """
+
+    if isinstance(value, dict):
+        return value
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        return dump()
+    return {"text": str(value)}
+
+
 class _Base(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 

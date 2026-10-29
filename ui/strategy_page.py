@@ -9,6 +9,7 @@ from __future__ import annotations
 import streamlit as st
 
 from config.settings import Settings
+from core.schemas import as_dict
 from services.errors import ServiceError
 from services.strategy_service import generate_strategy
 from ui.common import footer, page_header, mode_banner
@@ -22,44 +23,43 @@ def _render_strategy(strategy) -> None:
 
     st.markdown("#### 受众洞察")
     for item in strategy.audience_insights:
-        text = item.get("text", "") if isinstance(item, dict) else str(item)
-        is_assumption = item.get("is_assumption", True) if isinstance(item, dict) else True
+        data = as_dict(item)
+        text = data.get("text", "")
+        is_assumption = data.get("is_assumption", True)
         tag = "**〔假设，待验证〕** " if is_assumption else ""
         st.markdown(f"- {tag}{text}")
 
     st.markdown("#### 核心信息")
     for item in strategy.key_messages:
-        text = item.get("text", "") if isinstance(item, dict) else str(item)
-        priority = item.get("priority", "") if isinstance(item, dict) else ""
+        data = as_dict(item)
+        text = data.get("text", "")
+        priority = data.get("priority", "")
         st.markdown(f"- {text}" + (f"  `优先级 {priority}`" if priority else ""))
 
     cols = st.columns(2)
     with cols[0]:
         st.markdown("#### 内容支柱")
         for item in strategy.content_pillars:
-            name = item.get("name", "") if isinstance(item, dict) else str(item)
-            angle = item.get("angle", "") if isinstance(item, dict) else ""
+            data = as_dict(item)
+            name = data.get("name", "")
+            angle = data.get("angle", "")
             st.markdown(f"- **{name}**：{angle}")
     with cols[1]:
         st.markdown("#### 渠道计划")
         for item in strategy.channel_plan:
-            if not isinstance(item, dict):
-                st.markdown(f"- {item}")
-                continue
+            data = as_dict(item)
             st.markdown(
-                f"- **{item.get('platform', '')}** · {item.get('cadence', '')}"
-                f"  \n{item.get('note', '')}"
+                f"- **{data.get('platform', '')}** · {data.get('cadence', '')}"
+                f"  \n{data.get('note', '')}"
             )
 
     st.markdown("#### 执行清单")
     for i, item in enumerate(strategy.execution_checklist, start=1):
-        if isinstance(item, dict):
-            st.markdown(
-                f"{i}. {item.get('step', '')} — 责任：{item.get('owner', '')}；"
-                f"时间：{item.get('due_hint', '')}"
-            )
-        else:
-            st.markdown(f"{i}. {item}")
+        data = as_dict(item)
+        st.markdown(
+            f"{i}. {data.get('step', '')} — 责任：{data.get('owner', '')}；"
+            f"时间：{data.get('due_hint', '')}"
+        )
 
     if strategy.missing_information:
         st.warning("**还缺这些信息**（模型主动说明，不是它编的）：")

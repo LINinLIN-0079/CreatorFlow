@@ -1,0 +1,428 @@
+"""导出：把项目导出成一份**带着风险**的 Markdown。
+
+这一层最容易被做成"生成好看的文件"，所以这里刻意反着做：
+
+1. 待核实项在文件**开头**就要报数，不是塞在附录里等人翻；
+2. 每条主张都带状态与已关联来源，"来源已关联"和"人工已确认"在文件里是两列；
+3. 演示数据必须显式标注，避免虚构资料被当成真实调研；
+4. 导出动作本身写进 `export_record` 与 `review_event`，可回溯是谁在什么时候导出的。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from core.enums import (
+    ActorType,
+    ContentType,
+    EventAction,
+    ExportFormat,
+    ReviewStatus,
+    TargetType,
+)
+from core.ids import new_id, utcnow
+from core.schemas import (
+    Claim,
+    ContentDraft,
+    ExportRecord,
+    Project,
+    ReviewEvent,
+    SourceDocument,
+    StrategyDraft,
+    as_dict,
+)
+from services.errors import ServiceError
+
+DEFAULT_ACTOR_LABEL = "local_user"
+FILE_SAFE = re.compile(r"[^A-Za-z0-9._-]")
+
+TYPE_ZH = {
+    "intangible_heritage": "非遗",
+    "local_tourism": "文旅",
+    "cultural_product": "文创",
+    "other": "其他",
+}
+CONTENT_ZH = {
+    "short_video_script": "短视频脚本",
+    "social_post": "社交平台文案",
+}
+STATUS_ZH = {
+    "needs_review": "待核实",
+    "human_confirmed": "已人工确认",
+    "rejected": "已驳回",
+}
+ACTION_ZH = {
+    "generated": "生成",
+    "edited": "人工编辑",
+    "marked_reviewed": "审核",
+    "exported": "导出",
+}
+ACTOR_ZH = {"ai": "AI", "human": "人工", "system": "系统"}
+
+
+@dataclass(frozen=True, slots=True)
+class ExportDoc:
+    """导出文档的内存形态：先能预览，再决定落盘。"""
+
+    project: Project
+    markdown: str
+    sources: tuple[SourceDocument, ...]
+    strategy_version: int | None
+    video_version: int | None
+    post_version: int | None
+    pending: tuple[tuple[str, int, Claim], ...]
+    total_claim_count: int
+    has_demo_source: bool
+
+    @property
+    def pending_count(self) -> int:
+        return len(self.pending)
+
+
+@dataclass(frozen=True, slots=True)
+class ExportResult:
+    doc: ExportDoc
+    record: ExportRecord
+    event: ReviewEvent
+    path: Path
+
+    @property
+    def filename(self) -> str:
+        return self.path.name
+
+
+def safe_filename(project_id: str, *, strategy: int | None, video: int | None, post: int | None) -> str:
+    """`{project_id}_{YYYYMMDD-HHMMSS}_s{sv}-v{vv}-p{pv}.md`（01 §11 文件名规则）。"""
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    def num(value: int | None) -> str:
+        return str(value) if value else "0"
+
+    raw = f"{project_id}_{ts}_s{num(strategy)}-v{num(video)}-p{num(post)}.md"
+    return FILE_SAFE.sub("_", raw)[:96]
+
+
+def _fmt_time(value: datetime) -> str:
+    return value.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _cell(text: str) -> str:
+    """表格单元格：竖线会拆列、换行会拆行，统一压平。"""
+    return (text or "").replace("|", "／").replace("\n", " ").strip()
+
+
+def _as_dict(item: object) -> dict:
+    return as_dict(item)
+
+
+def _claims_table(claims: list[Claim], sources: dict[str, str]) -> str:
+    if not claims:
+        return "_本版没有提取到事实性主张。_\n"
+    lines = [
+        "| 序号 | 主张 | 状态 | 已关联来源 | 备注 |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for claim in claims:
+        refs = "、".join(
+            f"{sid}《{sources.get(sid, '来源已删除')}》" for sid in claim.candidate_source_ids
+        ) or "—"
+        note = _cell(claim.reviewer_note) or "—"
+        mark = {"needs_review": "🟡", "human_confirmed": "🟢", "rejected": "🔴"}[claim.review_status.value]
+        lines.append(
+            f"| {claim.seq} | {_cell(claim.text)} | {mark} {STATUS_ZH[claim.review_status.value]} "
+            f"| {_cell(refs)} | {note} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _strategy_section(strategy: StrategyDraft | None) -> str:
+    if strategy is None:
+        return "## 1 传播策略\n\n_尚未生成策略。_\n"
+    parts = [f"## 1 传播策略（v{strategy.version}）\n"]
+
+    parts.append("\n### 1.1 传播目标\n")
+    parts.append(f"{strategy.objective.strip() or '—'}\n")
+
+    parts.append("\n### 1.2 受众洞察\n")
+    parts.append("> 带〔假设〕标记的条目是推断，未经真实受众访谈验证。\n\n")
+    if strategy.audience_insights:
+        for item in strategy.audience_insights:
+            data = _as_dict(item)
+            tag = "〔假设，待验证〕 " if data.get("is_assumption", True) else ""
+            parts.append(f"- {tag}{data.get('text', '')}\n")
+    else:
+        parts.append("_无_\n")
+
+    parts.append("\n### 1.3 核心信息\n")
+    if strategy.key_messages:
+        for item in strategy.key_messages:
+            data = _as_dict(item)
+            priority = data.get("priority")
+            tail = f"（优先级 {priority}）" if priority not in (None, "") else ""
+            parts.append(f"- {data.get('text', '')}{tail}\n")
+    else:
+        parts.append("_无_\n")
+
+    parts.append("\n### 1.4 内容支柱\n")
+    if strategy.content_pillars:
+        for item in strategy.content_pillars:
+            data = _as_dict(item)
+            parts.append(f"- **{data.get('name', '')}**：{data.get('angle', '')}\n")
+    else:
+        parts.append("_无_\n")
+
+    parts.append("\n### 1.5 渠道计划\n")
+    if strategy.channel_plan:
+        for item in strategy.channel_plan:
+            data = _as_dict(item)
+            parts.append(
+                f"- **{data.get('platform', '')}** · 频次 {data.get('cadence', '')}："
+                f"{data.get('note', '')}\n"
+            )
+    else:
+        parts.append("_无_\n")
+
+    parts.append("\n### 1.6 执行清单\n")
+    if strategy.execution_checklist:
+        for i, item in enumerate(strategy.execution_checklist, start=1):
+            data = _as_dict(item)
+            parts.append(
+                f"{i}. {data.get('step', '')} — 责任：{data.get('owner', '')}；"
+                f"时间：{data.get('due_hint', '')}\n"
+            )
+    else:
+        parts.append("_无_\n")
+
+    parts.append("\n### 1.7 仍需补充的信息\n")
+    if strategy.missing_information:
+        for item in strategy.missing_information:
+            parts.append(f"- {item}\n")
+    else:
+        parts.append("_无（模型未声明缺口，不代表资料已充分）_\n")
+    return "".join(parts)
+
+
+def _content_section(index: int, draft: ContentDraft | None, claims: list[Claim], sources: dict[str, str]) -> str:
+    title = f"## {index} {CONTENT_ZH[draft.content_type.value]}" if draft else ""
+    if draft is None:
+        return f"{title}\n\n_尚未生成。_\n"
+    parts = [f"{title}（v{draft.version}）\n"]
+    parts.append(f"\n### {index}.1 标题\n\n{draft.title.strip() or '—'}\n")
+    parts.append(f"\n### {index}.2 正文\n\n{draft.body.strip()}\n")
+
+    sections = draft.structured_sections or {}
+    if draft.content_type.value == "short_video_script" and sections.get("shots"):
+        parts.append(f"\n### {index}.3 分镜\n")
+        parts.append("| 镜号 | 时长 | 画面 | 旁白 | 屏幕文字 |\n| --- | --- | --- | --- | --- |\n")
+        for shot in sections["shots"]:
+            data = _as_dict(shot)
+            parts.append(
+                f"| {data.get('no', '')} | {data.get('duration_s', '')}s | {_cell(str(data.get('visual', '')))} "
+                f"| {_cell(str(data.get('vo', '')))} | {_cell(str(data.get('on_screen', '')))} |\n"
+            )
+    if draft.content_type.value == "social_post" and sections.get("hashtags"):
+        tags = " ".join(f"#{tag.lstrip('#')}" for tag in sections["hashtags"])
+        parts.append(f"\n### {index}.3 话题标签\n\n{tags}\n")
+
+    parts.append(f"\n### {index}.4 主张、来源与审核状态\n\n")
+    parts.append(_claims_table(claims, sources))
+    return "".join(parts)
+
+
+def _sources_section(sources: tuple[SourceDocument, ...]) -> str:
+    parts = ["## 4 来源清单\n\n"]
+    if not sources:
+        return "".join(parts) + "_没有录入任何资料——本文件的所有主张都无从核实。_\n"
+    parts.append("| source_id | 标题 | 类型 | 演示数据 |\n| --- | --- | --- | --- |\n")
+    for source in sources:
+        demo = "是（虚构演示资料）" if source.is_demo_data else "否"
+        parts.append(f"| {source.source_id} | {_cell(source.title)} | {source.source_type.value} | {demo} |\n")
+    return "".join(parts)
+
+
+def _pending_section(doc_claims: list[tuple[str, int, Claim]]) -> str:
+    parts = ["## 5 待核实清单\n\n"]
+    if not doc_claims:
+        return "".join(parts) + "本版无待核实项。\n"
+    parts.append(
+        f"**本版仍有 {len(doc_claims)} 条主张未经人工确认**，不得作为事实依据对外引用。\n\n"
+    )
+    parts.append("| 内容类型 | 版本 | 序号 | 主张 | 已关联来源 | 备注 |\n| --- | --- | --- | --- | --- | --- |\n")
+    for type_zh, version, claim in doc_claims:
+        refs = "、".join(claim.candidate_source_ids) or "—"
+        parts.append(
+            f"| {type_zh} | v{version} | {claim.seq} | {_cell(claim.text)} | {_cell(refs)} "
+            f"| {_cell(claim.reviewer_note) or '—'} |\n"
+        )
+    return "".join(parts)
+
+
+def _events_section(events: list[ReviewEvent], content_names: dict[str, str] | None = None) -> str:
+    content_names = content_names or {}
+    parts = ["## 6 审核记录\n\n"]
+    if not events:
+        return "".join(parts) + "_无记录。_\n"
+    parts.append("| 时间 | 动作 | 目标 | 状态变化 | 执行者 | 备注 |\n| --- | --- | --- | --- | --- | --- |\n")
+    for event in events:
+        change = ""
+        if event.before_status or event.after_status:
+            before = STATUS_ZH.get(event.before_status.value, "—") if event.before_status else "—"
+            after = STATUS_ZH.get(event.after_status.value, "—") if event.after_status else "—"
+            change = f"{before} → {after}"
+        target = event.target_type.value
+        if target == "content":
+            target = content_names.get(event.target_id, "content")
+        actor = ACTOR_ZH.get(event.actor_type.value, event.actor_type.value)
+        if event.actor_type is ActorType.human:
+            actor = f"{actor}（{_cell(event.actor_label)}）"
+        parts.append(
+            f"| {_fmt_time(event.created_at)} | {ACTION_ZH.get(event.action.value, event.action.value)} "
+            f"| {target} v{event.target_version or '-'} "
+            f"| {change or '—'} | {actor} | {_cell(event.note) or '—'} |\n"
+        )
+    return "".join(parts)
+
+
+def build_markdown(project_id: str, *, repo) -> ExportDoc:
+    """组装导出文档（不落盘）。UI 预览与真正导出共用这一个函数。"""
+    project = repo.get_project(project_id)
+    if project is None:
+        raise ServiceError(f"项目不存在：{project_id}")
+
+    sources = tuple(repo.list_sources(project_id))
+    source_titles = {s.source_id: s.title for s in sources}
+    strategies = repo.list_strategies(project_id)
+    strategy = strategies[0] if strategies else None
+
+    video = repo.latest_content(project_id, ContentType.short_video_script)
+    post = repo.latest_content(project_id, ContentType.social_post)
+    video_claims = repo.claims_for_content(video.id) if video else []
+    post_claims = repo.claims_for_content(post.id) if post else []
+
+    pending: list[tuple[str, int, Claim]] = []
+    for draft, claims in ((video, video_claims), (post, post_claims)):
+        if draft is None:
+            continue
+        for claim in claims:
+            if claim.review_status is ReviewStatus.needs_review:
+                pending.append((CONTENT_ZH[draft.content_type.value], draft.version, claim))
+    pending.sort(key=lambda item: (item[0], item[1], item[2].seq))
+
+    total_claims = len(video_claims) + len(post_claims)
+    has_demo = any(s.is_demo_data for s in sources)
+
+    head = [f"# {project.name} 传播方案\n\n"]
+    if pending:
+        head.append(
+            f"> ⚠️ 本次导出含 **{len(pending)} 条待核实主张**，未作为事实依据；"
+            "引用前请逐条核对来源。\n\n"
+        )
+    if has_demo:
+        head.append("> 🧪 本项目的资料为**虚构演示数据**，仅用于展示工作流，不可当作真实调研结论。\n\n")
+    head.append(
+        f"- 项目类型：{TYPE_ZH.get(project.project_type.value, project.project_type.value)}\n"
+        f"- 传播目标：{project.goals.strip() or '—'}\n"
+        f"- 目标受众：{project.audiences.strip() or '—'}\n"
+        f"- 当前版本：策略 v{strategy.version if strategy else '-'}"
+        f" / 短视频 v{video.version if video else '-'} / 文案 v{post.version if post else '-'}\n"
+        f"- 事实状态：{total_claims - len(pending)}/{total_claims} 条已人工确认\n"
+        f"- 导出时间：{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M')}\n"
+        f"- 生成方式：CreatorFlow（AI 生成 + 人工审核留痕）\n\n"
+    )
+
+    body = [
+        _strategy_section(strategy),
+        "\n",
+        _content_section(2, video, video_claims, source_titles),
+        "\n",
+        _content_section(3, post, post_claims, source_titles),
+        "\n",
+        _sources_section(sources),
+        "\n",
+        _pending_section(pending),
+        "\n",
+        _events_section(
+            list(repo.list_events(project_id, limit=200)),
+            {
+                d.id: CONTENT_ZH[d.content_type.value]
+                for d in (video, post)
+                if d is not None
+            },
+        ),
+        "\n",
+        "## 7 说明\n\n"
+        "- 本文件的策略与文案由大模型基于项目资料生成，`llm_mode` 见项目内运行记录。\n"
+        "- 主张与来源的关联由程序校验（来源必须真实存在），但**来源存在 ≠ 事实已确认**。\n"
+        "- 审核状态只能由人工在应用内点击确认，模型无法自行写入。\n"
+        "- 未确认的主张在本文中以 🟡 标注并汇总在「待核实清单」，请勿将其改写为既定事实。\n",
+    ]
+
+    return ExportDoc(
+        project=project,
+        markdown="".join(head + body),
+        sources=sources,
+        strategy_version=strategy.version if strategy else None,
+        video_version=video.version if video else None,
+        post_version=post.version if post else None,
+        pending=tuple(pending),
+        total_claim_count=total_claims,
+        has_demo_source=has_demo,
+    )
+
+
+def export_markdown(project_id: str, *, repo, export_dir: Path, actor_label: str = DEFAULT_ACTOR_LABEL) -> ExportResult:
+    """落盘 + 写 `export_record` + 写 `exported` 事件。"""
+    doc = build_markdown(project_id, repo=repo)
+    folder = Path(export_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    name = safe_filename(
+        project_id,
+        strategy=doc.strategy_version,
+        video=doc.video_version,
+        post=doc.post_version,
+    )
+    path = folder / name
+    counter = 1
+    while path.exists():
+        stem = Path(name).stem
+        path = folder / f"{stem}_{counter}.md"
+        counter += 1
+
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(doc.markdown)
+
+    digest = hashlib.sha256(doc.markdown.encode("utf-8")).hexdigest()
+    now = utcnow()
+    record = ExportRecord(
+        id=new_id("export"),
+        project_id=project_id,
+        export_format=ExportFormat.markdown,
+        file_path=str(path),
+        file_sha256=digest,
+        strategy_version=doc.strategy_version,
+        video_version=doc.video_version,
+        post_version=doc.post_version,
+        pending_claim_count=doc.pending_count,
+        total_claim_count=doc.total_claim_count,
+        created_at=now,
+    )
+    repo.add_export(record)
+
+    event = ReviewEvent(
+        id=new_id("review"),
+        project_id=project_id,
+        target_type=TargetType.export,
+        target_id=record.id,
+        action=EventAction.exported,
+        actor_type=ActorType.human,
+        actor_label=actor_label,
+        note=f"{path.name}（待核实 {doc.pending_count} 条）",
+        created_at=now,
+    )
+    repo.add_event(event)
+    return ExportResult(doc=doc, record=record, event=event, path=path)

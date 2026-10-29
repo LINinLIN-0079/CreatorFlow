@@ -279,3 +279,55 @@ $ uv run pytest -q tests/test_ui_flow.py
 
 **G3 通过（2026-10-29）**。下一阶段 P4：Markdown 导出（必须附「仍需核实」清单）、
 `eval_run.py` 指标、免安装目录包与 G4/G5。
+## P4 · 导出、指标与双交付包（2026-10-29）
+
+目标：把「工作区里的东西」变成「能交上去的东西」——一份带待核实清单的 Markdown 方案、
+三组可复现指标、两个别人电脑上能跑的包。
+
+### 命令与结果
+
+| 命令 | 结果 |
+|---|---|
+| `uv run pytest -q` | **148 passed in 15.87s** |
+| `uv run pytest -q --cov=. --cov-report=term-missing` | TOTAL **87.2%**（export_service 94.2%、strategy_page 91.0%） |
+| `uv run python scripts/eval_run.py` | 三示例各 6 条主张、来源支持率 100%、待核实 6、总耗时 750 ms（mock） |
+| `uv run python scripts/make_package.py` | 源码包 76 文件 / 254.6 KB |
+| `uv run python scripts/make_package.py --portable ...` | 免安装包 99.5 MB（内嵌 CPython 3.12.10） |
+
+### 交付物
+
+| 文件 | 作用 |
+|---|---|
+| `services/export_service.py` | 组装 Markdown（7 节）+ 落 `export_record` + 写 `exported` 事件 |
+| `tests/test_export.py` | 17 条：清单只含待核实、假数据横幅、同秒不覆盖、`\|` 不破表等 |
+| `scripts/eval_run.py` | 来源支持率 / 待核实率 / 耗时与尝试次数 → `build/eval/*.json` |
+| `scripts/make_package.py` | 从 `git ls-files` 出包，排除 db/日志/密钥 |
+| `scripts/pick_port.py` + `start.bat` | 双击启动，8501 占用自动顺延到 8510 |
+| `ui/export_page.py` | 导出按钮 + 下载 + 预览；历史页列出每次导出 |
+
+### 踩到的坑
+
+1. **Pydantic 子模型把界面和导出都污染了**（真 bug，用户可见）：`audience_insights` 这类字段
+   在领域模型里被校验成 `AudienceInsight(...)` 子模型，而渲染层只判 `isinstance(item, dict)`，
+   于是页面上和 Markdown 里都出现了 `- 〔假设，待验证〕 text='受众关心交通' is_assumption=True`
+   和 `- ****：` 这种空行。修法是在 `core/schemas.py` 加 `as_dict()`（dict → 原样；
+   有 `model_dump` → 调它；否则退化成文本），**导出与两个页面统一调用它**。
+   教训：`isinstance(x, dict)` 不是「键值对」的判据，Pydantic 模型才是这里的主角。
+2. **免安装包的 Python 版本要实测**：python.org 上没有 3.12.13 的 embed 包（404），
+   实际能下的是 **3.12.10**；`python312._pth` 里的 `#import site` 必须手动取消注释，
+   否则 pip 装完也 import 不到。
+3. **`LLMClient` 没有 `.mode` 属性**，指标脚本里要用 `settings.effective_mode`；
+   这类"我以为有"的属性在脚本里报 `AttributeError` 最快，比在 UI 里猜快十倍。
+4. **测试断言要盯"用户看到的那一版"**：审核页默认停短视频，断言却写社交文案 → 假失败。
+
+### G4 判定
+
+| 判据 | 实测 | 结论 |
+|---|---|---|
+| 导出含正文 + 来源清单 | 7 节齐全，来源表含演示数据标注 | ✅ |
+| 待核实项不被隐藏 | 开头横幅 + 第 5 节清单 + `pending_claim_count` 落库 | ✅ |
+| 导出可追溯 | `export_record`（sha256/版本/计数）+ `exported` 事件 | ✅ |
+| 别人电脑能跑（源码包） | 解压后 health ok、AppTest 无异常 | ✅ |
+| 别人电脑能跑（免安装包） | 自带 runtime 跑 AppTest：四页齐全、自动建 data/logs | ✅ |
+
+**G4 通过（2026-10-29）**。P5：材料、彩排、11-27 冻结、11-28~30 提交。
