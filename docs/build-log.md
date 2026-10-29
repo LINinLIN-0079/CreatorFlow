@@ -396,3 +396,28 @@ uv run python scripts/ui_browser_check.py --keep
 | 演示环境干净 | 无 Deploy 按钮、无重复横幅 | ✅ |
 
 **G4 复验通过（2026-10-29）**。
+
+## P5 · 材料与彩排（2026-10-29）
+
+材料包落在 `docs/deliverables/`（6 份），不写代码，只把已有事实整理成可提交/可答辩的文本。
+
+| 文档 | 来源事实 | 关键约束 |
+|---|---|---|
+| `ai-usage.md` | 运行时 DeepSeek deepseek-chat + 三模式；开发期用 AI 编程助手并如实披露；9 个 AI 写出的缺陷记在本文档与 build-log | 必须写不利信息（示例虚构、mock 不代表能力） |
+| `demo-script.md` | 180 秒时间轴、旁白约 800 字、点击路径与兜底 | 不切项目、不现场改 `.env` |
+| `qa-prep.md` | 12 问答题卡，全部指向仓库里的可核查证据 | 回答只讲机制，不吹质量 |
+| `submission-checklist.md` | 官方 7 项 + 命名 + 200 字简介（实测 185 字）+ 邮件模板 | 附件 1/3 不归本人；附件 2/4 需签章 |
+| `case-a.md` | 真实 DB 与 `exports/prj_99072112ed214417_20261029-133418_s1-v1-p1.md` | 明确"证明/没证明"两栏 |
+| `test-report.md` | 149 条用例分布、覆盖率 87.5%、mock 指标、9 个缺陷 | 不宣称效率提升 |
+
+数字核对（写文档时现场重跑）：
+
+```
+uv run pytest -q --cov=. --cov-report=term-missing   -> 149 passed / TOTAL 87.5%
+uv run pytest --collect-only -q                       -> 149 nodes（schemas 26 / review 23 / llm_client 20 / export 18 / storage 12 / no_key 10 / pipeline 10 / services 9 / examples 8 / layering 5 / ui_flow 4 / ui_smoke 4）
+build/eval/eval_20261029-123438.json                  -> 18/18 有来源、支持率 100%、9 次尝试、750 ms
+```
+
+**坑**：`--collect-only -q` 的节点行要用 Python 统计（PowerShell 里 `Where-Object '::'` 会漏行，第一次算出 139 差点写进报告；149 是 python 复核后的数）。
+
+踩过的口径错误：`ai-usage.md` 初稿写"14 条错误码"，实际 `core/enums.py` 只有 8 类 `LlmErrorClass`（01 文档的 14 类是设计稿，落地时合并为 8 类 + 中文提示映射）——已按代码改正。
