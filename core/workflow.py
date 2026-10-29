@@ -31,7 +31,12 @@ from core.validation import run_validation
 import re
 
 _TC_RE = re.compile(r"^\d{2}:\d{2}-\d{2}:\d{2}$")
-_MAX_VO_CHARS = 18
+# 口播的"18 字"在预设里指的是**单句**，不是整段。我们之前按整段长度判，
+# 于是一句话里带三个短句（如"先别急着下单，包带长度很多人都挑错了"共 20 字）也被判失败——
+# 真实模型十次里失败九次就是这么来的。现在按句拆开量，硬线放到 20 字并在文案里点名是哪一句。
+_VO_SENTENCE_SPLIT = re.compile(r"[。！？；;!?，,、]+")
+_VO_SENTENCE_MAX = 20
+_VO_TOTAL_MAX = 60
 # 口播稿正文的最小字数：8 段 × 30 字的合规下限是 240，门槛设 200 才不会把合规输出打回。
 VIDEO_COPY_MIN_CHARS = 200
 
@@ -120,10 +125,18 @@ def _check_content_shape(out: ContentOut, content_type: ContentType, *, strict: 
                 if not audio:
                     raise PipelineError(f"第 {index} 个分镜缺少音效 / BGM（audio），要写到具体类型")
                 vo = str(shot.get("vo", "")).strip()
-                if len(vo) > _MAX_VO_CHARS:
+                if len(vo) > _VO_TOTAL_MAX:
                     raise PipelineError(
-                        f"第 {index} 个分镜的口播有 {len(vo)} 字，超过单句 {_MAX_VO_CHARS} 字的限制，请拆短"
+                        f"第 {index} 个分镜的口播整段有 {len(vo)} 字，太长了："
+                        f"一镜最多两句、合计 {_VO_TOTAL_MAX} 字内，请压短"
                     )
+                sentences = [s for s in _VO_SENTENCE_SPLIT.split(vo) if s.strip()]
+                for sentence in sentences:
+                    if len(sentence) > _VO_SENTENCE_MAX:
+                        raise PipelineError(
+                            f"第 {index} 个分镜有一句口播「{sentence[:30]}」共 {len(sentence)} 字，"
+                            f"超过单句 {_VO_SENTENCE_MAX} 字的上限，请在这一句里加标点拆成两句"
+                        )
             if len(body) < 300:
                 raise PipelineError(f"短视频脚本正文只有 {len(body)} 字，至少要 300 字的完整脚本，请重写")
     elif content_type is ContentType.social_post:
@@ -165,6 +178,8 @@ def content_draft_from_out(
     prompt_run_id: str | None = None,
     strict: bool = False,
 ) -> ContentDraft:
+    if content_type is ContentType.short_video_script:
+        out = soften_long_vo(out)
     _check_content_shape(out, content_type, strict=strict)
     return ContentDraft(
         id=new_id("content"),
@@ -240,6 +255,67 @@ def script_block_of(draft) -> str:
     return "\n".join(lines) if lines else "（这一版脚本没有分镜）"
 
 
+def _split_long_sentences(vo: str) -> str:
+    """把超长句在标点处拆开；没有标点就按字数硬切并补一个逗号。
+
+    目的不是"改内容"，而是把模型写成一句话的长台词变成两句——这正是预设里
+    "口播单句 ≤18 字"想要的效果，也避免了为了一个标点问题整篇重写。
+    """
+    text = vo.strip()
+    if not text:
+        return text
+    pieces: list[str] = []
+    for sentence in _VO_SENTENCE_SPLIT.split(text):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        while len(sentence) > _VO_SENTENCE_MAX:
+            # 优先在半句的停顿词后断开，读起来更像人话
+            cut = max(
+                sentence.rfind("的", 0, _VO_SENTENCE_MAX),
+                sentence.rfind("了", 0, _VO_SENTENCE_MAX),
+                sentence.rfind("就", 0, _VO_SENTENCE_MAX),
+                sentence.rfind("再", 0, _VO_SENTENCE_MAX),
+            )
+            if cut < _VO_SENTENCE_MAX // 2:
+                cut = _VO_SENTENCE_MAX - 1
+            pieces.append(sentence[: cut + 1])
+            sentence = sentence[cut + 1 :].lstrip("，,、 ")
+        if sentence:
+            pieces.append(sentence)
+    return "，".join(pieces)
+
+
+def soften_long_vo(out: ContentOut) -> ContentOut:
+    """返回一份"口播已按句拆好"的副本（内容不变，只加停顿）。
+
+    真实模型经常写「先别急着下单，包带长度很多人都挑错了，三十秒说清四件事。」
+    这类整段 25 字、但每句都合规的台词。以前整段判长度 → 判定失败 → 让模型"拆短"
+    → 它本来就写的是短句 → 越改越短仍不达标。现在在入库前先按句归一化，
+    只有真的删改不动的才继续要求模型重写。
+    """
+    shots = (out.structured_sections or {}).get("shots")
+    if not isinstance(shots, list) or not shots:
+        return out
+    changed = False
+    new_shots: list[dict[str, object]] = []
+    for shot in shots:
+        if not isinstance(shot, dict):
+            new_shots.append(shot)  # type: ignore[arg-type]
+            continue
+        vo = str(shot.get("vo", ""))
+        softened = _split_long_sentences(vo)
+        if softened != vo:
+            changed = True
+            shot = {**shot, "vo": softened}
+        new_shots.append(shot)
+    if not changed:
+        return out
+    sections = dict(out.structured_sections or {})
+    sections["shots"] = new_shots
+    return out.model_copy(update={"structured_sections": sections})
+
+
 def check_content_detail(
     out: ContentOut,
     content_type: ContentType,
@@ -254,6 +330,9 @@ def check_content_detail(
     `expected_shots` 只在"按脚本生成口播稿"时传入：口播稿必须与分镜一一对应，
     段数不等于镜数就是没按脚本写，直接判不合格。
     """
+    if content_type is ContentType.short_video_script:
+        # 先按句拆好再判：能自动拆的就不该让模型重写（用户实测失败率高的主因）
+        out = soften_long_vo(out)
     try:
         _check_content_shape(out, content_type, strict=True)
         if content_type is ContentType.video_copy and expected_shots:

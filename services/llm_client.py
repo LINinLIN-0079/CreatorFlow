@@ -36,11 +36,20 @@ from services import mock_llm
 
 log = get_logger(__name__)
 
-MAX_TOTAL_ATTEMPTS = 5  # 与 schema.sql 的 attempt CHECK 1..5 对齐
-MAX_REPAIR_ATTEMPTS = 2
+MAX_TOTAL_ATTEMPTS = 3  # 1 次首轮 + 最多 2 次自动重试（schema.sql 的 attempt CHECK 允许 1..5）
+MAX_REPAIR_ATTEMPTS = 2  # 内容/格式类修复重试的上限：最多 2 次
+MAX_TRANSIENT_RETRIES = 2  # 网络超时 / 限流 / 空响应：有限重试 + 指数退避
 # 截断时最多自动放宽两次上限：2000 → 4000 → 8000
 MAX_TRUNCATION_ESCALATIONS = 2
 MAX_TOKENS_CEILING = 8000
+
+# 失败分类（决定"谁来修"）：
+#   FORMAT_ERRORS      —— 模型自己能改：JSON 不合法、字段/形状不符、内容不达标
+#   TRANSIENT_ERRORS   —— 等一等可能就好：超时、限流、空响应（有限重试 + 退避）
+#   CONFIG_ERRORS      —— 只能人去改：缺密钥、鉴权失败；重试没有任何意义
+FORMAT_ERRORS = frozenset({LlmErrorClass.INVALID_JSON, LlmErrorClass.SCHEMA_MISMATCH})
+TRANSIENT_ERRORS = frozenset(RETRYABLE_ERRORS)
+CONFIG_ERRORS = frozenset({LlmErrorClass.CONFIG_MISSING, LlmErrorClass.AUTH})
 BACKOFF_CAP_S = 8.0
 RESPONSE_TEXT_LIMIT = 2000
 
@@ -71,6 +80,9 @@ class LlmResult:
     elapsed_ms: int
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # 可观测性：首次失败的类型 + 一共自动重试了几次（含网络重试与修复重试）
+    first_error_class: LlmErrorClass | None = None
+    retry_count: int = 0
 
     @property
     def last_attempt(self) -> LlmAttempt:
@@ -229,7 +241,9 @@ class LLMClient:
 
         started = self._clock()
         attempts: list[LlmAttempt] = []
-        retries_left = max(1, self.settings.max_attempts) - 1
+        first_error_class: LlmErrorClass | None = None
+        retry_count = 0
+        retries_left = min(MAX_TRANSIENT_RETRIES, max(1, self.settings.max_attempts) - 1)
         repairs_left = MAX_REPAIR_ATTEMPTS
         # 输出被 max_tokens 截断时可以自动放宽上限重问（不解 JSON、不占用修复预算）：
         # 12 镜分镜脚本 + 逐镜口播很容易超过 2000 token，截断则 JSON 必然是不完整的。
@@ -264,6 +278,7 @@ class LLMClient:
                         http_status=exc.http_status,
                     )
                 )
+                first_error_class = first_error_class or exc.error_class
                 last_error = LlmError(
                     exc.error_class,
                     exc.message_zh,
@@ -272,8 +287,20 @@ class LLMClient:
                     detail=exc.detail,
                     meta=meta,
                 )
-                if exc.error_class in RETRYABLE_ERRORS and retries_left > 0:
+                if exc.error_class in CONFIG_ERRORS:
+                    # 缺密钥 / 鉴权失败：重试和"让模型改"都不会有用，直接报配置问题。
+                    log.error("llm config-error module=%s error=%s", module, exc.error_class)
+                    raise LlmError(
+                        exc.error_class,
+                        f"{exc.message_zh}（这是配置问题：把密钥/权限改好再点一次，重新生成没有意义）",
+                        attempts=attempts,
+                        http_status=exc.http_status,
+                        detail=exc.detail,
+                        meta=meta,
+                    ) from exc
+                if exc.error_class in TRANSIENT_ERRORS and retries_left > 0:
                     retries_left -= 1
+                    retry_count += 1
                     self._sleep(self._backoff(number))
                     log.warning(
                         "llm retry module=%s attempt=%s error=%s detail=%s",
@@ -283,6 +310,8 @@ class LLMClient:
                         exc.detail,
                     )
                     continue
+                self._log_outcome(module, ok=False, first_error=first_error_class,
+                                  retries=retry_count, attempts=attempts, started=started)
                 raise last_error from exc
 
             text = call.text.strip()
@@ -304,10 +333,14 @@ class LLMClient:
                     http_status=call.http_status,
                     meta=meta,
                 )
+                first_error_class = first_error_class or LlmErrorClass.EMPTY_RESPONSE
                 if retries_left > 0:
                     retries_left -= 1
+                    retry_count += 1
                     self._sleep(self._backoff(number))
                     continue
+                self._log_outcome(module, ok=False, first_error=first_error_class,
+                                  retries=retry_count, attempts=attempts, started=started)
                 raise last_error
 
             # 先判"是不是 JSON"，再判"是不是我们要的形状"：两种失败的处置完全不同
@@ -321,6 +354,8 @@ class LLMClient:
                 # 这时候重问同一句、或把残句当"修复"喂回去都是浪费一次机会，
                 # 正确做法是把上限翻倍再来一次。
                 escalate_left -= 1
+                first_error_class = first_error_class or LlmErrorClass.INVALID_JSON
+                retry_count += 1
                 used = call_max_tokens or self.settings.max_tokens
                 call_max_tokens = min(used * 2, MAX_TOKENS_CEILING)
                 latency = int((self._clock() - attempt_started) * 1000)
@@ -408,12 +443,23 @@ class LLMClient:
                     detail=str(exc)[:500],
                     meta=meta,
                 )
+                first_error_class = first_error_class or error_class
                 if repairs_left > 0:
                     repairs_left -= 1
-                    working_messages = self._repair_messages(messages, text, exc)
+                    retry_count += 1
+                    working_messages = self._repair_messages(
+                        messages,
+                        text,
+                        exc,
+                        error_class=error_class,
+                        attempt=retry_count,
+                        limit=MAX_REPAIR_ATTEMPTS,
+                    )
                     log.warning("llm repair module=%s attempt=%s error=%s", module, number, error_class)
                     continue
                 self._dump_debug(module, text, str(exc))
+                self._log_outcome(module, ok=False, first_error=first_error_class,
+                                  retries=retry_count, attempts=attempts, started=started)
                 raise last_error from exc
 
             latency = int((self._clock() - attempt_started) * 1000)
@@ -426,6 +472,14 @@ class LLMClient:
                     response_text=self._safe_text(text),
                     http_status=call.http_status,
                 )
+            )
+            self._log_outcome(
+                module,
+                ok=True,
+                first_error=first_error_class,
+                retries=retry_count,
+                attempts=attempts,
+                started=started,
             )
             return LlmResult(
                 module=module,
@@ -442,6 +496,8 @@ class LLMClient:
                 elapsed_ms=int((self._clock() - started) * 1000),
                 input_tokens=call.input_tokens,
                 output_tokens=call.output_tokens,
+                first_error_class=first_error_class,
+                retry_count=retry_count,
             )
 
         raise last_error or LlmError(LlmErrorClass.UNKNOWN, "未知错误", meta=meta)
@@ -633,14 +689,67 @@ class LLMClient:
     def _backoff(self, attempt: int) -> float:
         return min(self.settings.backoff_base_s * 2 ** (attempt - 1), BACKOFF_CAP_S) + self._rng.uniform(0, 0.3)
 
-    def _repair_messages(self, original: list[Message], bad_text: str, exc: Exception) -> list[Message]:
-        errors = str(exc)[:800]
-        repair = self.registry.render_repair(errors=errors)
+    def _repair_messages(
+        self,
+        original: list[Message],
+        bad_text: str,
+        exc: Exception,
+        *,
+        error_class: LlmErrorClass,
+        attempt: int,
+        limit: int,
+    ) -> list[Message]:
+        """把"上一次为什么没过"整理成可操作的摘要，随修复指令一起回喂给模型。
+
+        只喂 pydantic 的英文报错不够——模型看不懂就不改（真实案例：它一直写
+        `claim/source_ids/fact` 这套自己的字段名，52 条校验错误重试两次全照旧）。
+        所以这里先给出失败分类，再给出逐条原因，最后用硬约束锁住"不许改业务"。
+        """
+        kind = "格式/字段不符合约定" if error_class is LlmErrorClass.SCHEMA_MISMATCH else "输出不是合法 JSON"
+        hints = {
+            LlmErrorClass.INVALID_JSON: "整份输出必须是单个合法 JSON 对象，不要有解释文字、不要用 ```json 包裹。",
+            LlmErrorClass.SCHEMA_MISMATCH: "字段名、字段类型、枚举取值必须与契约一致；不要自造字段名（如 claim/source_ids）。",
+        }
+        summary = "\n".join(
+            [
+                f"【上一次输出未通过校验】第 {attempt}/{limit} 次自动修复",
+                f"【失败类型】{error_class}（{kind}）",
+                f"【修正要求】{hints.get(error_class, '严格按契约输出。')}",
+                "【必须保持】业务目标、项目资料、事实与来源约束一律不改；只修正被点名的字段或句子，其余内容原样保留。",
+                "【具体问题】",
+                str(exc)[:1200],
+            ]
+        )
+        repair = self.registry.render_repair(errors=summary)
         return [
             *original,
             {"role": "assistant", "content": bad_text[:RESPONSE_TEXT_LIMIT]},
             repair[-1],
         ]
+
+    def _log_outcome(
+        self,
+        module: str,
+        *,
+        ok: bool,
+        first_error: LlmErrorClass | None,
+        retries: int,
+        attempts: list[LlmAttempt],
+        started: float,
+    ) -> None:
+        """结构化结果日志：首次失败类型 / 重试次数 / 最终结果 / 耗时。
+
+        这里只打模块名与错误码——日志里不写 prompt、不写响应正文、不写密钥。
+        """
+        log.info(
+            "llm outcome module=%s ok=%s first_error=%s retries=%s attempts=%s elapsed_ms=%s",
+            module,
+            ok,
+            first_error.value if first_error else "-",
+            retries,
+            len(attempts),
+            int((self._clock() - started) * 1000),
+        )
 
     def _safe_text(self, text: str) -> str:
         return redact(text[:RESPONSE_TEXT_LIMIT], self.settings.api_key or "")

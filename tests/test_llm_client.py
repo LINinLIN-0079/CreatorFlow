@@ -226,6 +226,7 @@ def test_lc08_persistently_broken_json_fails_after_repairs(settings, tmp_path) -
             "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
         )
     assert excinfo.value.error_class is LlmErrorClass.SCHEMA_MISMATCH
+    # 1 次首轮 + 2 次修复重试（产品约定：最多自动重试 2 次，到上限就如实报错）
     assert len(excinfo.value.attempts) == 3, "1 次失败 + 2 次修复重试"
     assert list((tmp_path / "logs" / "debug").glob("*")), "失败的原始响应必须留档便于复盘"
 

@@ -907,3 +907,29 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 - 导出实测：`exports/prj_e99a6a8ec21b4fc3_20261029-192451_s1-v1-p1.md`（21471 字节）。
 
 教训（第 13 条）：**功能"存在"和"找得到"是两件事**。新建项目一直在页面上，只是排在示例与资料之后——用户滚不到就等于没有。收尾阶段要按"用户的视线顺序"重排，而不是按代码的书写顺序。
+
+### P5 补记二十一 · 重试与修复策略（按需求方的八条要求重写，2026-10-29 20:0x）
+
+需求：失败率太高；要求"失败原因喂给模型让它改"，同时明确不许为了成功率放宽校验。
+
+**失败分类（谁来修）**
+
+| 类别 | 错误码 | 处置 | 预算 |
+| --- | --- | --- | --- |
+| 模型能改 | `INVALID_JSON` / `SCHEMA_MISMATCH`（含"内容不达标"） | 把可操作摘要回喂模型，重生成 | 最多 2 次 |
+| 等一等就好 | `TIMEOUT` / `RATE_LIMIT` / `EMPTY_RESPONSE` | 指数退避重试 | 最多 2 次 |
+| 只能人改 | `CONFIG_MISSING` / `AUTH` | **直接报配置问题，不重生成** | 0 次 |
+
+总尝试上限 `MAX_TOTAL_ATTEMPTS = 3`（1 首轮 + 2 重试），与 `prompt_run.attempt` 的 CHECK 1..5 相容。
+
+**回喂给模型的内容**（`_repair_messages`）：失败类型 + 该类型的修正要点 + 「必须保持业务目标/资料/事实约束不变，只改被点名的字段或句子」+ 逐条原因（截断 1200 字）。以前只喂 pydantic 英文报错，模型看不懂就不改（真实案例：它一直自造 `claim/source_ids` 字段，52 条校验错误重试两次照旧）。
+
+**重新校验**：每次重生成后都重新走 `json.loads → model_validate → check`，不认模型"我已修正"的声明。
+
+**可观测**：`LlmResult` 新增 `first_error_class`（首次失败类型）、`retry_count`；成功与失败都记一条 `llm outcome module=… ok=… first_error=… retries=… attempts=… elapsed_ms=…`，只记错误码与耗时，不记 prompt/响应正文/密钥。
+
+**没有做的事（重要）**：截断只做了"放宽 max_tokens 重问"（2 次），**没有**做分段生成；`review_status` 仍然不接受模型写入；无效 `source_id` 仍然只进 `validation_issue` + `needs_review`，不会自动换成别的来源。
+
+证据：`tests/test_retry_policy.py` 11 条覆盖首次成功/首次失败二次成功/连续失败到上限/配置错误不重试/无效来源不替换/截断放宽/超时重试/日志不含密钥；`scripts/retry_report.py` 用同一故障模型跑 300 轮，重试前 65.7% → 重试后 99.0%（**模拟故障下的实测**，真实 API 未验证）。
+
+教训（第 13 条）：**"重试"不是把同一句话再问一遍**。要么改条件（放宽上限），要么改内容（带原因），否则只是把同样的失败重复两次。

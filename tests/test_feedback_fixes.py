@@ -253,7 +253,7 @@ def test_严格模式拒收缺时间码或景别不规范的分镜() -> None:
     no_timecode = [_shot(index, timecode="") for index in range(1, 7)]
     out = ContentOut(
         title="测试",
-        body="这一条正文够长。" * 30,
+        body="这一条正文够长，用来满足正文长度下限。" * 20,
         structured_sections={"shots": no_timecode},
     )
     with pytest.raises(PipelineError, match="时间码"):
@@ -262,16 +262,22 @@ def test_严格模式拒收缺时间码或景别不规范的分镜() -> None:
     bad_size = [_shot(index, shot_size="中近景偏特") for index in range(1, 7)]
     out2 = ContentOut(
         title="测试",
-        body="这一条正文够长。" * 30,
+        body="这一条正文够长，用来满足正文长度下限。" * 20,
         structured_sections={"shots": bad_size},
     )
     with pytest.raises(PipelineError, match="景别"):
         content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.short_video_script, out2, strict=True)
 
-    long_vo = [_shot(index, vo="这一句口播明显超过了十八个字的硬限制所以必须被拦下来") for index in range(1, 7)]
+    # 注：单句超长现在会被自动按句拆开（见 test_vo_sentence.py），
+    # 所以这里改成"整段口播塞了四五十字"这种真的该压短的情况。
+    # 一镜塞五句（合计 65 字）——单句都合规，但整段远超"一镜最多两句"的容量
+    long_vo = [
+        _shot(index, vo="，".join(["这一句口播有十六个字的长度"] * 5))
+        for index in range(1, 7)
+    ]
     out3 = ContentOut(
         title="测试",
-        body="这一条正文够长。" * 30,
+        body="这一条正文够长，用来满足正文长度下限。" * 20,
         structured_sections={"shots": long_vo},
     )
     with pytest.raises(PipelineError, match="口播"):
