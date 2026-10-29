@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from core.enums import ContentType, ProjectType
 from core.ids import new_id, utcnow
-from core.llm_io import ContentOut, StrategyOut
+from core.llm_io import SHOT_SIZES, ContentOut, StrategyOut
 from core.schemas import (
     AudienceInsight,
     ChannelPlanItem,
@@ -26,6 +26,12 @@ from core.schemas import (
     ValidationIssue,
 )
 from core.validation import run_validation
+
+
+import re
+
+_TC_RE = re.compile(r"^\d{2}:\d{2}-\d{2}:\d{2}$")
+_MAX_VO_CHARS = 18
 
 
 class PipelineError(RuntimeError):
@@ -95,6 +101,27 @@ def _check_content_shape(out: ContentOut, content_type: ContentType, *, strict: 
                 raise PipelineError(
                     f"短视频脚本只给了 {len(shots)} 个分镜，至少要 6 个（60 秒竖屏通常 8–12 个），请重写"
                 )
+            for index, shot in enumerate(shots, start=1):
+                if not isinstance(shot, dict):
+                    raise PipelineError(f"第 {index} 个分镜不是对象，请按字段表重写")
+                timecode = str(shot.get("timecode", "")).strip()
+                if not _TC_RE.match(timecode):
+                    raise PipelineError(
+                        f"第 {index} 个分镜的时间码「{timecode}」不合规，必须写成 00:00-00:03 这种格式"
+                    )
+                shot_size = str(shot.get("shot_size", "")).strip()
+                if shot_size not in SHOT_SIZES:
+                    raise PipelineError(
+                        f"第 {index} 个分镜的景别「{shot_size}」不合规，只能取 {'/'.join(SHOT_SIZES)} 之一"
+                    )
+                audio = str(shot.get("audio", "")).strip()
+                if not audio:
+                    raise PipelineError(f"第 {index} 个分镜缺少音效 / BGM（audio），要写到具体类型")
+                vo = str(shot.get("vo", "")).strip()
+                if len(vo) > _MAX_VO_CHARS:
+                    raise PipelineError(
+                        f"第 {index} 个分镜的口播有 {len(vo)} 字，超过单句 {_MAX_VO_CHARS} 字的限制，请拆短"
+                    )
             if len(body) < 300:
                 raise PipelineError(f"短视频脚本正文只有 {len(body)} 字，至少要 300 字的完整脚本，请重写")
     elif content_type is ContentType.social_post:

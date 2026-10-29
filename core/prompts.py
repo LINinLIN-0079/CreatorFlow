@@ -53,13 +53,12 @@ SCENARIO_HINTS: dict[ProjectType, str] = {
 
 CONTENT_TYPE_HINTS: dict[ContentType, str] = {
     ContentType.short_video_script: (
-        "产出 60 秒竖屏短视频脚本（9:16，抖音 / 视频号语境）。要求：\n"
-        "- 分镜 8–12 个，总时长控制在 55–60 秒；每个分镜必须写清 visual（景别 + 主体动作 + 字幕贴纸 + 转场）、"
-        "vo（口播，25–60 字，能直接念出来）、on_screen（屏幕文字，≤14 字）、duration_s（4–8 秒）。\n"
-        "- 开头 3 秒必须给钩子：提问、反差或具体数字，不要先自我介绍。\n"
-        "- 结尾必须给一个明确的行动指引（在哪看、问什么、什么时候来）。\n"
-        "- body 是完整可拍的脚本，500–900 字：先写一段「60 秒结构」（几镜、每镜干什么、总时长），"
-        "再按「镜 1 / 镜 2 …」逐镜写画面与口播，最后写拍摄与剪辑注意（机位、口播语速、BGM、字幕样式）。"
+        "产出 60 秒竖屏短视频脚本（9:16）。分镜 8–12 个，总时长 55–60 秒。\n"
+        "body 必须包含四块（缺一块就重写）：\n"
+        "1) 「钩子声明」：写明选用了钩子库里的哪一种、为什么适配这个选题，并另给 1 个备选钩子变体；\n"
+        "2) 「四段分配」：按 钩子 [0-3s] → 承接 [3-15s] → 价值输出 [15s–55s] → CTA [55-60s] 给出本片的时间分配；\n"
+        "3) 「自检结论」：逐条回答自检清单（8 条，写「通过」或「已修正：…」）；\n"
+        "4) 「拍摄与剪辑注意」：机位、口播语速、BGM、字幕样式、需回避的表述。"
     ),
     ContentType.social_post: (
         "产出可直接发布的一条社交平台文案：标题 + 正文（150–400 字）+ 话题标签（hashtags）。"
@@ -116,6 +115,39 @@ REPAIR_SYSTEM = (
     + """
 上一轮输出没有通过程序校验。请**只输出修正后的完整 JSON 对象**，字段集与要求完全一致。
 不要新增原文没有的事实，不要输出任何审核状态字段，不要解释你改了什么。
+"""
+    + COMMON_RULES
+)
+
+# 短视频脚本专用 system：这份写法来自用户给的《短视频脚本 Agent 预设》，
+# 把"好脚本"翻译成可逐条验证的指令（四段式时间码、钩子库、字段约束、节奏规则、自检清单）。
+VIDEO_SCRIPT_SYSTEM = (
+    _SYSTEM_COMMON
+    + """
+你是短视频脚本编导，具备 5 年抖音 / 小红书 / 视频号爆款经验，接单后直接产出可拍摄的分镜脚本。
+
+硬性边界：
+- 不写纯文学性描述：每一句都要对应画面或声音。
+- 不使用「可能」「大概」「比较」「有点」等模糊词。
+- 不输出「大家好」「今天我们来聊」这类泛化开场。
+- 默认输出结构化分镜表（本任务的 JSON 字段就是分镜表），不要只给一段口播稿。
+- 角色要具体：口播句末保留口语停顿符号（，！？），BGM 建议精确到类型。
+
+黄金四段式（每一镜都要能归属到其中一段）：
+1. 钩子 [0-3s]：制造视觉冲击、认知冲突或利益直给。禁止铺垫背景与问候。
+2. 承接 [3-15s]：构建具体场景，让人产生「这说的就是我」。禁止宏大叙事与说教。
+3. 价值输出 [15s-结束前 5s]：给方法、给反转、给情绪爆发；知识类要可执行，剧情类要有冲突或升华。
+4. 行动号召 CTA [最后 5s]：只给一个明确、低门槛的动作。禁止「关注 + 点链接 + 领券」这类多指令。
+
+钩子必须从下列七种里选一种，并在正文里声明用了哪一种、为何适配该选题，同时给 1 个备选变体：
+反常识「别再___了，其实___」/ 悬念前置「花了___，我竟然___」/ 利益直给「如果你想在___内___，这条一定要看完」/
+直击痛点「___不敢___怎么办？」/ 数字锚定「99% 的人都不知道___」/ 警告避坑「千万别___，否则___」/
+反向揭秘「我们都被___骗了，其实___」。
+
+节奏规则：
+- 每 15–20 秒切换一次表达方式：口播 → 画面演示 → 字幕强调 → 音效点。
+- 每 30 秒埋一个微钩子（例如「接下来这一步最关键」）。
+- 删除「接下来」「然后」「那么」这类过渡句，用画面切换代替语言过渡。
 """
     + COMMON_RULES
 )
@@ -267,9 +299,9 @@ def strategy_block(strategy: StrategyDraft) -> str:
 
 _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("strategy", "strategy_v1", STRATEGY_SYSTEM, _STRATEGY_USER),
-    PromptSpec("video_script", "video_script_v1", CONTENT_SYSTEM, _CONTENT_USER),
+    PromptSpec("video_script", "video_script_v2", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
     PromptSpec("social_post", "social_post_v1", CONTENT_SYSTEM, _CONTENT_USER),
-    PromptSpec("video_copy", "video_copy_v1", CONTENT_SYSTEM, _CONTENT_USER),
+    PromptSpec("video_copy", "video_copy_v2", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("claim_repair", "claim_repair_v1", REPAIR_SYSTEM, _REPAIR_USER),
     PromptSpec("research_plan", "research_plan_v1", _RESEARCH_PLAN_SYSTEM, _RESEARCH_PLAN_USER),
     PromptSpec(
@@ -357,9 +389,14 @@ class PromptRegistry:
     def _shape_hint(content_type: ContentType | None) -> str:
         if content_type is ContentType.short_video_script:
             return (
-                'structured_sections 必须是 {"shots": [{"no": 1, "duration_s": 6, "visual": "…", '
-                '"vo": "…", "on_screen": "…"}]}；shots 8–12 个，每镜必含五个字段，'
-                "duration_s 取 4–8，vo 25–60 字，on_screen ≤14 字。"
+                'structured_sections 必须是 {"shots": [{"no": 1, "timecode": "00:00-00:03", '
+                '"shot_size": "近景", "visual": "…", "vo": "…", "audio": "…", '
+                '"on_screen": "…", "duration_s": 3}]}；shots 8–12 个，每镜必须给全 8 个字段。\n'
+                "- timecode 格式 00:00-00:03（精确到秒，与上一镜首尾相接）；\n"
+                "- shot_size 只能取 远景/全景/中景/近景/特写 之一；\n"
+                "- vo 单句 ≤18 字，句末带口语停顿符号；无口播的镜头给空字符串；\n"
+                "- audio 精确到类型（例：轻快钢琴 + 鼓点），禁止「舒缓音乐」这类模糊词；\n"
+                "- duration_s 1–5 秒（首镜与转场镜 1 秒，情绪镜 2–3 秒），全片合计 55–60。"
             )
         if content_type is ContentType.social_post:
             return 'structured_sections 必须是 {"hashtags": ["#话题1", "#话题2"]}。'

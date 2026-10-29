@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from core.enums import ClaimKind
 
@@ -62,12 +62,34 @@ class ClaimOut(_Out):
     claim_kind: ClaimKind = ClaimKind.factual
 
 
+# 五级景别：预设文档明确禁止"中近景偏特"这类混合表述，所以做成枚举式校验。
+SHOT_SIZES: tuple[str, ...] = ("远景", "全景", "中景", "近景", "特写")
+
+
 class ShotOut(_Out):
+    """一个镜头。字段按"编导能照着拍"的最小集设计（见 docs/plan 与本轮预设文档）。
+
+    shot_size 只允许五级景别；timecode 必须能被剪辑软件按秒对齐；
+    audio 精确到类型（"轻快钢琴 + 鼓点"），不接受"舒缓音乐"这类模糊词；
+    vo 是这一镜的口播，单句短，长内容交给 video_copy（口播稿）承载。
+    """
+
     no: int = Field(ge=1, le=20)
     duration_s: float = Field(gt=0, le=60)
     visual: str = Field(min_length=1, max_length=200)
     vo: str = Field(default="", max_length=200)
     on_screen: str = Field(default="", max_length=80)
+    timecode: str = Field(default="", max_length=20)
+    shot_size: str = Field(default="", max_length=10)
+    audio: str = Field(default="", max_length=80)
+
+    @field_validator("shot_size")
+    @classmethod
+    def _shot_size_allowed(cls, value: str) -> str:
+        cleaned = value.strip()
+        if cleaned and cleaned not in SHOT_SIZES:
+            raise ValueError(f"景别只能是 {'/'.join(SHOT_SIZES)} 之一，收到「{cleaned}」")
+        return cleaned
 
 
 class ContentOut(_Out):

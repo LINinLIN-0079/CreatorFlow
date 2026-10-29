@@ -228,12 +228,20 @@ def _content_section(index: int, draft: ContentDraft | None, claims: list[Claim]
     sections = draft.structured_sections or {}
     if draft.content_type.value == "short_video_script" and sections.get("shots"):
         parts.append(f"\n### {index}.3 分镜\n")
-        parts.append("| 镜号 | 时长 | 画面 | 旁白 | 屏幕文字 |\n| --- | --- | --- | --- | --- |\n")
+        # 列与预设文档的「分镜表最小字段集」一致：镜号 / 时间码 / 景别 / 画面 / 口播 / 音效 / 时长
+        parts.append(
+            "| 镜号 | 时间码 | 景别 | 画面 | 口播 | 音效/BGM | 时长(s) |\n"
+            "| --- | --- | --- | --- | --- | --- | --- |\n"
+        )
         for shot in sections["shots"]:
             data = _as_dict(shot)
             parts.append(
-                f"| {data.get('no', '')} | {data.get('duration_s', '')}s | {_cell(str(data.get('visual', '')))} "
-                f"| {_cell(str(data.get('vo', '')))} | {_cell(str(data.get('on_screen', '')))} |\n"
+                f"| {data.get('no', '')} | {_cell(str(data.get('timecode', '') or '—'))} "
+                f"| {_cell(str(data.get('shot_size', '') or '—'))} "
+                f"| {_cell(str(data.get('visual', '')))} "
+                f"| {_cell(str(data.get('vo', '')))} "
+                f"| {_cell(str(data.get('audio', '') or '—'))} "
+                f"| {data.get('duration_s', '')} |\n"
             )
     if draft.content_type.value == "video_copy" and sections.get("segments"):
         parts.append(f"\n### {index}.3 分段口播\n")

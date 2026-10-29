@@ -197,22 +197,33 @@ def content_out(
     )
 
 
-# 离线演示的脚本骨架：8 个镜头，每镜给画面、口播、屏幕文字、时长。
-# 资料够多时口播换成资料里的句子，但仍然保持"一镜一句具体信息"的密度。
-_SHOT_PLAN: tuple[tuple[str, str], ...] = (
-    ("钩子 · 主体怼近景（手持轻晃 + 快速推近）", "先抛一个具体问题，把人钉在前 3 秒"),
-    ("全景 · 使用场景（自然光、环境入画）", "交代这是什么、在什么场景用"),
-    ("特写 · 关键细节一（材质 / 纹样 / 工序）", "讲第一个硬信息"),
-    ("特写 · 关键细节二（尺寸 / 规格 / 容量）", "讲第二个硬信息，带数字"),
-    ("中景 · 操作或体验过程（跟着手走）", "讲流程：怎么用、怎么参与"),
-    ("近景 · 对比或前后差异（分屏 / 叠化）", "讲对比，打消一个疑虑"),
-    ("中景 · 价格与规则（口播 + 字幕上屏）", "讲价格、退换、时间限制"),
-    ("收尾 · 主体 + 行动指引（字幕停留 2 秒）", "给一个明确动作：去哪看、问什么"),
+# 离线演示的脚本骨架：12 个镜头 × 5 秒 = 60 秒，字段与真实 API 目标形态一致
+# （时间码 / 景别 / 画面 / 口播 / 音效 / 屏幕文字 / 时长），这样离线看的就是交付标准。
+# 每镜给：景别、时长、音效、这一镜要完成的任务。
+_SHOT_PLAN: tuple[tuple[str, str, float, str, str], ...] = (
+    ("特写 · 主体怼近景，手上动作先入画", "特写", 5.0, "轻快钢琴 + 单点鼓", "钩子：抛一个具体问题，把人钉在前 3 秒"),
+    ("全景 · 使用场景，自然光、环境入画", "全景", 5.0, "钢琴铺底 + 环境声", "承接：交代这是什么、在什么场景用"),
+    ("中景 · 主体全貌，缓慢环绕", "中景", 5.0, "鼓点四拍进入", "承接：让观众看清东西长什么样"),
+    ("特写 · 细节一，手指点住关键处", "特写", 5.0, "鼓点 + 轻微打字音", "价值：讲第一个硬信息"),
+    ("特写 · 细节二，卷尺 / 标注入画", "特写", 5.0, "鼓点", "价值：讲第二个硬信息，带数字"),
+    ("近景 · 真实使用或体验过程，跟着手走", "近景", 5.0, "环境声为主", "价值：讲流程：怎么用、怎么参与"),
+    ("中景 · 对比镜头，分屏或前后叠化", "中景", 5.0, "鼓点加速", "价值：讲对比，打消一个疑虑"),
+    ("近景 · 卖点动作化，手部特写完成一个动作", "近景", 5.0, "音效点：清脆提示音", "价值：把卖点变成看得见的动作"),
+    ("中景 · 规则与条件，字幕上屏", "中景", 5.0, "钢琴铺底", "价值：讲规则、时间、限制"),
+    ("特写 · 价格牌 / 票据，镜头对准数字", "特写", 5.0, "鼓点收束", "价值：讲价格与退换"),
+    ("中景 · 出处与可信度，资料角标入画", "中景", 5.0, "钢琴渐强", "价值：给可信度，标明来源"),
+    ("全景 · 主体 + 行动指引，字幕停留 2 秒", "全景", 5.0, "鼓点结束 + 收尾和弦", "CTA：给一个明确动作"),
+)
+
+_HOOK_LIBRARY = (
+    ("反常识", "先别急着下单，包带长度很多人都挑错了"),
+    ("利益直给", "想买之前先看这条，三十秒说清四件事"),
+    ("数字锚定", "四个数字，把这个包说清楚"),
 )
 
 
 def _fact_pool(unique: list[SourceDocument], limit: int = 12) -> list[str]:
-    """把每条资料拆成句子，凑成够 8 个镜头用的"事实池"。
+    """把每条资料拆成句子，凑成够 12 个镜头用的"事实池"。
 
     资料通常不止一句：一条规格描述里就有尺寸、材质、容量三件事。
     直接按 source 取会让镜 4 之后只剩占位话，所以这里按句子取值。
@@ -229,6 +240,20 @@ def _fact_pool(unique: list[SourceDocument], limit: int = 12) -> list[str]:
     return pool[:limit]
 
 
+def _timecode(seconds: float) -> str:
+    total = int(round(seconds))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _vo_clip(fact: str, limit: int = 16) -> str:
+    """口播单句 ≤18 字是硬约束（预设文档里 60 秒视频甚至建议 ≤8 字），
+    所以这里统一截到 16 字并补一个停顿符号。"""
+    clipped = fact.strip()
+    if len(clipped) > limit:
+        clipped = clipped[:limit]
+    return clipped + "，" if clipped else ""
+
+
 def _video_script(
     project: Project,
     unique: list[SourceDocument],
@@ -239,44 +264,70 @@ def _video_script(
         facts.append("")
 
     shots: list[ShotOut] = []
-    for index, (visual, purpose) in enumerate(_SHOT_PLAN, start=1):
+    cursor = 0.0
+    for index, (visual, shot_size, duration, audio, purpose) in enumerate(_SHOT_PLAN, start=1):
         fact = facts[index - 1]
         source = unique[index - 1] if index - 1 < len(unique) else None
         if index == 1:
-            vo = f"先别划走，{fact[:40]}" if fact else f"{project.name[:16]}，到底值不值得买？"
+            hook_name, hook_line = _HOOK_LIBRARY[0]
+            vo = hook_line[:16] + "，"
         elif index == len(_SHOT_PLAN):
-            vo = "想看实物细节或问具体规格，评论区留言，我们按官方口径回复。"
+            vo = "想看细节就评论区问，"
         elif fact:
-            vo = fact[:60]
+            vo = _vo_clip(fact)
         else:
-            vo = f"{purpose}：这条信息还需要项目方补充，先按现有资料讲。"
+            vo = "这条还没资料，"
+        start_tc, end_tc = cursor, cursor + duration
+        cursor = end_tc
         shots.append(
             ShotOut(
                 no=index,
-                duration_s=7.0 if index in (1, len(_SHOT_PLAN)) else 8.0,
+                duration_s=duration,
                 visual=visual,
                 vo=vo,
                 on_screen=(f"[{source.source_id}]" if source else "") or "待核实",
+                timecode=f"{_timecode(start_tc)}-{_timecode(end_tc)}",
+                shot_size=shot_size,
+                audio=audio,
             )
         )
 
     total = sum(shot.duration_s for shot in shots)
+    hook_name, hook_line = _HOOK_LIBRARY[0]
     lines: list[str] = [
-        f"【60 秒结构】共 {len(shots)} 镜，总时长 {total:.0f} 秒；前 3 秒抛问题、中间讲事实、最后给动作。",
+        "【钩子声明】用「反常识」类钩子：先别急着下单，包带长度很多人都挑错了——"
+        "这类选题的观众通常已经动心，需要的是「停一下」的理由。备选变体：「四个数字，把这个包说清楚」（数字锚定）。",
         "",
+        f"【四段分配】共 {len(shots)} 镜 / {total:.0f} 秒：",
+        "- 钩子 [00:00-00:05]：镜 1，反常识提问，不铺垫问候；",
+        f"- 承接 [00:05-00:15]：镜 2–3，场景与全貌，让观众知道自己在看什么；",
+        f"- 价值输出 [00:15-00:55]：镜 4–11，逐镜给硬信息（材质、尺寸、流程、对比、价格、出处）；",
+        f"- CTA [00:55-01:00]：镜 12，只要一个动作（评论区问细节）。",
+        "",
+        "【分镜】",
     ]
     for shot in shots:
-        lines.append(f"镜 {shot.no}（{shot.duration_s:.0f}s）")
-        lines.append(f"- 画面：{shot.visual}")
-        lines.append(f"- 口播：{shot.vo}")
-        lines.append(f"- 屏幕文字：{shot.on_screen}")
-        lines.append("")
+        lines.append(
+            f"{shot.no:02d} | {shot.timecode} | {shot.shot_size} | {shot.visual} | "
+            f"口播：{shot.vo} | 音效：{shot.audio} | {shot.duration_s:.0f}s"
+        )
     lines.extend(
         [
+            "",
+            "【自检结论】",
+            "1) 钩子在前 3 秒且可归类到钩子库 —— 通过（反常识）；",
+            "2) 前 15 秒完成钩子 + 承接 —— 通过（镜 1–3）；",
+            "3) 每镜都有时间码 / 景别 / 画面 / 口播 / 音效 —— 通过；",
+            "4) 口播单句 ≤18 字且带停顿符号 —— 通过；",
+            "5) BGM / 音效具体到类型 —— 通过；",
+            "6) CTA 只有一个核心指令 —— 通过（评论区问细节）；",
+            "7) 无「可能 / 大概 / 比较」等模糊词 —— 通过；",
+            "8) 总时长与四段分配匹配 —— 通过（60 秒）。",
+            "",
             "【拍摄与剪辑注意】",
             "- 机位：竖屏 9:16，主机位与主体齐胸高度，特写用 50mm 等效避免畸变。",
-            "- 口播语速：每秒 4.5–5 字，镜 1 与镜 8 略慢，留出字幕停留。",
-            "- BGM：轻鼓点，音量压到人声之下（-18dB 左右），不要盖住数字。",
+            "- 口播语速：每秒 4.5–5 字，情绪镜留半拍；数字处放慢，方便字幕跟上。",
+            "- BGM：轻快钢琴 + 鼓点，压到人声之下（-18dB 左右），不要盖住数字。",
             "- 字幕：关键数字单独上屏，字号不小于画面高度 1/12；引用资料处角标标来源编号。",
             f"- 合规：本片按{scenario}口径拍摄，未核实的说法一律不上屏，结尾保留「具体以官方发布为准」。",
         ]
@@ -295,26 +346,21 @@ def _video_copy(
 
     segments: list[dict[str, object]] = []
     lines: list[str] = []
-    for index, (_, purpose) in enumerate(_SHOT_PLAN, start=1):
+    for index, (_, _, duration, _, purpose) in enumerate(_SHOT_PLAN, start=1):
         fact = facts[index - 1]
         if index == 1:
-            speech = (
-                f"先别划走，{fact[:40]}" if fact else f"{project.name[:16]}到底怎么样？三十秒给你讲清楚。"
-            )
+            speech = "先别急着下单，包带长度很多人都挑错了，三十秒说清四件事。"
         elif index == len(_SHOT_PLAN):
-            speech = (
-                "想看实物细节、问具体规格，评论区留言，我们按官方口径回你。"
-                "具体价格与规则以官方发布为准。"
-            )
+            speech = "想看实物细节、问具体规格，评论区留言，我们按官方口径回你，具体以官方发布为准。"
         elif fact:
-            speech = f"这一条是重点：{fact[:62]}"
+            speech = f"这一条是重点：{fact[:70]}。"
         else:
             speech = f"{purpose}。这条还缺资料，先按现有信息讲，别硬编。"
         segments.append(
             {
                 "no": index,
                 "speech": speech,
-                "duration_s": 7.0 if index in (1, len(_SHOT_PLAN)) else 8.0,
+                "duration_s": duration,
                 "shot_no": index,
             }
         )
@@ -323,7 +369,7 @@ def _video_copy(
     total = sum(float(segment["duration_s"]) for segment in segments)
     lines.insert(0, f"【口播总览】共 {len(segments)} 段，总时长 {total:.0f} 秒，逐段对应脚本镜号。")
     lines.append("")
-    lines.append("【念稿提示】每段之间停半拍；读到数字与价格时放慢，方便字幕跟上。")
+    lines.append("【念稿提示】每段之间停半拍；读到数字与价格时放慢，方便字幕跟上；不要加「大家好」这类开场。")
     return segments, "\n\n".join(lines)
 
 

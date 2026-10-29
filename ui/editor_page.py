@@ -54,11 +54,13 @@ def _shots_table(content) -> None:
         data = as_dict(shot)
         rows.append(
             {
-                "镜头": data.get("no", ""),
-                "时长(s)": data.get("duration_s", ""),
+                "镜号": data.get("no", ""),
+                "时间码": data.get("timecode", "") or "—",
+                "景别": data.get("shot_size", "") or "—",
                 "画面": data.get("visual", ""),
-                "旁白": data.get("vo", ""),
-                "字幕": data.get("on_screen", ""),
+                "口播": data.get("vo", ""),
+                "音效/BGM": data.get("audio", "") or "—",
+                "时长(s)": data.get("duration_s", ""),
             }
         )
     st.dataframe(rows, width="stretch", hide_index=True)

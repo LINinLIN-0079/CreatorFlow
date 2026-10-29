@@ -52,6 +52,24 @@ def _link_validated(repo, project_id: str, claim_id: str, source_id: str) -> Non
 
 
 # ── ① 资料可查看/编辑 ───────────────────────────────────────────────────
+
+def _shot(no: int, **extra: object) -> dict[str, object]:
+    """按预设的分镜字段集造一条镜头：没给的字段用合规默认值。"""
+    start, end = (no - 1) * 5, no * 5
+    base: dict[str, object] = {
+        "no": no,
+        "duration_s": 5,
+        "timecode": f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}",
+        "shot_size": "近景",
+        "audio": "轻快钢琴 + 鼓点",
+        "visual": f"画面 {no}",
+        "vo": f"口播 {no}",
+        "on_screen": "标题",
+    }
+    base.update(extra)
+    return base
+
+
 def test_改资料正文会清空这条资料的已验证关联(repo):
     project = _seed(repo)
     draft = repo.add_content(make_content(project.id))
@@ -173,7 +191,7 @@ def test_严格模式拒收只有三个分镜的脚本() -> None:
         body="这条视频讲清了包多大、能装什么、什么材质。",
         structured_sections={
             "shots": [
-                {"no": 1, "duration_s": 8, "visual": "展示", "vo": "介绍一下", "on_screen": "帆布包"}
+                _shot(1, visual="展示", vo="介绍一下")
             ]
         },
     )
@@ -182,13 +200,39 @@ def test_严格模式拒收只有三个分镜的脚本() -> None:
 
 
 def test_严格模式拒收正文太短的脚本() -> None:
-    shots = [
-        {"no": index, "duration_s": 7, "visual": f"画面 {index}", "vo": f"口播 {index}", "on_screen": "标题"}
-        for index in range(1, 9)
-    ]
+    shots = [_shot(index) for index in range(1, 9)]
     out = ContentOut(title="测试", body="太短了。", structured_sections={"shots": shots})
     with pytest.raises(PipelineError, match="字数|字"):
         content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.short_video_script, out, strict=True)
+
+
+def test_严格模式拒收缺时间码或景别不规范的分镜() -> None:
+    no_timecode = [_shot(index, timecode="") for index in range(1, 7)]
+    out = ContentOut(
+        title="测试",
+        body="这一条正文够长。" * 30,
+        structured_sections={"shots": no_timecode},
+    )
+    with pytest.raises(PipelineError, match="时间码"):
+        content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.short_video_script, out, strict=True)
+
+    bad_size = [_shot(index, shot_size="中近景偏特") for index in range(1, 7)]
+    out2 = ContentOut(
+        title="测试",
+        body="这一条正文够长。" * 30,
+        structured_sections={"shots": bad_size},
+    )
+    with pytest.raises(PipelineError, match="景别"):
+        content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.short_video_script, out2, strict=True)
+
+    long_vo = [_shot(index, vo="这一句口播明显超过了十八个字的硬限制所以必须被拦下来") for index in range(1, 7)]
+    out3 = ContentOut(
+        title="测试",
+        body="这一条正文够长。" * 30,
+        structured_sections={"shots": long_vo},
+    )
+    with pytest.raises(PipelineError, match="口播"):
+        content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.short_video_script, out3, strict=True)
 
 
 def test_严格模式拒收只有两段的口播文案() -> None:
@@ -211,7 +255,7 @@ def test_非严格模式保留旧的宽松行为() -> None:
     out = ContentOut(
         title="测试",
         body="正文很短。",
-        structured_sections={"shots": [{"no": 1, "duration_s": 8, "visual": "v", "vo": "o", "on_screen": "s"}]},
+        structured_sections={"shots": [_shot(1, visual="v", vo="o")]},
     )
     draft = content_draft_from_out("prj_1f4c9a7b2e6d8053", 1, ContentType.short_video_script, out)
     assert draft.body == "正文很短。"
