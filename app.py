@@ -1,0 +1,80 @@
+"""CreatorFlow 唯一入口：页面配置、侧栏路由、启动自检。
+
+这里**不放业务规则**。页面自身在 `ui/*`，业务在 `services/*`，
+纯逻辑在 `core/*`。入口只做三件事：
+1. 读配置（失败则给中文原因并停止，绝不白屏）；
+2. 初始化日志与运行期目录；
+3. 按侧栏选择调用对应页面的 `render(settings)`。
+"""
+
+from __future__ import annotations
+
+import streamlit as st
+
+from config.logging_conf import get_logger, setup_logging
+from config.settings import Settings, SettingsError, load_settings
+
+APP_VERSION = "0.1.0"
+
+PAGES: dict[str, str] = {
+    "① 项目与资料": "ui.project_page",
+    "② 策略工作台": "ui.strategy_page",
+    "③ 内容编辑与审核": "ui.editor_page",
+    "④ 导出与历史": "ui.export_page",
+}
+
+
+def _bootstrap() -> Settings:
+    """读取配置并初始化。缺 key 不是错误；取值非法才停止并说明原因。"""
+    try:
+        settings = load_settings()
+    except SettingsError as exc:
+        st.error(f"**启动失败：配置不可用**\n\n{exc}")
+        st.caption("提示：没有配置密钥不影响启动，默认会进入离线演示模式。")
+        st.stop()
+        raise  # 让类型检查器知道此处不会继续
+
+    settings.ensure_dirs()
+    setup_logging(settings)
+    get_logger().info(
+        "app start mode=%s model=%s python=%s db=%s",
+        settings.effective_mode,
+        settings.model,
+        settings.python_version,
+        settings.db_path,
+    )
+    return settings
+
+
+def _sidebar(settings: Settings) -> str:
+    with st.sidebar:
+        st.title("🧭 CreatorFlow")
+        st.caption("AI 传播工作台 · 本地运行 · 无需联网")
+        choice = st.radio("页面", list(PAGES), label_visibility="collapsed")
+        st.divider()
+        st.caption(f"模式：`{settings.effective_mode}`")
+        st.caption(f"模型：`{settings.model}`")
+        st.caption(f"版本：v{APP_VERSION}")
+        if settings.effective_mode == "mock":
+            st.info(
+                "离线演示模式：不联网，用固定样例走完整流程。"
+                "配好 `.env` 里的密钥即可切换真实模型。",
+                icon="🧪",
+            )
+    return choice
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="CreatorFlow · AI 传播工作台",
+        page_icon="🧭",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+    settings = _bootstrap()
+    choice = _sidebar(settings)
+    module = __import__(PAGES[choice], fromlist=["render"])
+    module.render(settings)
+
+
+main()

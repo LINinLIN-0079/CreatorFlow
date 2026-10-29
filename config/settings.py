@@ -1,0 +1,208 @@
+"""配置层：全项目**唯一**读取环境变量的地方。
+
+设计口径（见 `docs/plan/01-technical-design.md` §8）：
+
+- 只认 `CREATORFLOW_*` 前缀，其余环境变量一概不读。
+- 任何一项缺失都给默认值，**绝不因为缺 key 而启动失败**（门禁 G0）。
+- `.env` 只作兜底：真实环境变量优先（`os.environ.setdefault`），因此临时改一个值
+  不必动 `.env`。
+- 路径一律相对仓库根解析，避免"从哪个目录启动"改变行为。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REQUIRED_PYTHON = (3, 12)
+LLM_MODES = ("live", "mock", "replay")
+CASSETTE_MODES = ("replay", "record", "off")
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+_TRUE = {"1", "true", "yes", "on"}
+
+
+class SettingsError(RuntimeError):
+    """配置值本身不可用（非法取值 / 解释器版本不对）。缺 key 不属于此类。"""
+
+
+def _key(name: str) -> str:
+    return f"CREATORFLOW_{name}"
+
+
+def _get(name: str, default: str = "") -> str:
+    raw = os.environ.get(_key(name))
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip()
+
+
+def _int(name: str, default: int) -> int:
+    raw = _get(name)
+    if raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise SettingsError(f"{_key(name)} 必须是整数，当前值：{raw!r}") from exc
+
+
+def _float(name: str, default: float) -> float:
+    raw = _get(name)
+    if raw == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise SettingsError(f"{_key(name)} 必须是小数，当前值：{raw!r}") from exc
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = _get(name)
+    if raw == "":
+        return default
+    return raw.lower() in _TRUE
+
+
+def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+    """大小写不敏感地匹配一个枚举值，返回 `allowed` 里的**规范写法**。"""
+    raw = _get(name, default)
+    lowered = raw.lower()
+    for option in allowed:
+        if option.lower() == lowered:
+            return option
+    raise SettingsError(
+        f"{_key(name)} 只能是 {'/'.join(allowed)} 之一，当前值：{raw!r}"
+    )
+
+
+def _load_dotenv(path: Path) -> None:
+    """极简 .env 解析：KEY=VALUE、支持 # 注释与两端引号。
+
+    故意不依赖 python-dotenv——这里只需要 20 行，少一个依赖就少一个失败点。
+    已存在的真实环境变量**不会被覆盖**。
+    """
+    if not path.is_file():
+        return
+    for line_no, raw_line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        name, _, value = line.partition("=")
+        name = name.strip()
+        value = value.strip().strip('"').strip("'")
+        if not name:
+            continue
+        os.environ.setdefault(name, value)
+
+
+def _check_python() -> None:
+    if sys.version_info[:2] != REQUIRED_PYTHON:
+        current = ".".join(str(p) for p in sys.version_info[:3])
+        raise SettingsError(
+            f"本项目要求 Python {REQUIRED_PYTHON[0]}.{REQUIRED_PYTHON[1]}.x，"
+            f"当前解释器是 {current}。请执行 `uv venv --python 3.12` 后重试。"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """冻结的配置快照。运行期只读，改配置=改环境变量后重启。"""
+
+    root: Path
+    python_version: str
+
+    # 模型
+    llm_mode: str
+    base_url: str
+    api_key: str
+    model: str
+    timeout_s: int
+    max_attempts: int
+    backoff_base_s: float
+    temperature: float
+    max_tokens: int
+    json_mode: bool
+    cassette_dir: Path
+    cassette_mode: str
+
+    # 存储与日志
+    db_path: Path
+    export_dir: Path
+    log_dir: Path
+    log_level: str
+    debug: bool
+
+    # ── 派生属性 ─────────────────────────────────────────────
+    @property
+    def llm_configured(self) -> bool:
+        """live 模式所需的最小条件：有 key。"""
+        return bool(self.api_key)
+
+    @property
+    def effective_mode(self) -> str:
+        """实际生效的模式：声明 live 但没 key 时降级为 mock。"""
+        if self.llm_mode == "live" and not self.llm_configured:
+            return "mock"
+        return self.llm_mode
+
+    @property
+    def mode_reason(self) -> str:
+        """给界面横幅用的一句话说明；正常模式返回空串。"""
+        if self.llm_mode == "live" and not self.llm_configured:
+            return f"未配置 {_key('LLM_API_KEY')}，已自动切换为离线演示模式"
+        if self.effective_mode == "mock":
+            return "离线演示模式：不联网，返回固定样例内容"
+        if self.effective_mode == "replay":
+            return f"录制回放模式：夹具目录 {self.cassette_dir}"
+        return ""
+
+    @property
+    def log_file(self) -> Path:
+        return self.log_dir / "creatorflow.jsonl"
+
+    def ensure_dirs(self) -> None:
+        """创建运行期目录。数据目录缺失是最常见的启动失败原因，这里一次性兜住。"""
+        for directory in (self.db_path.parent, self.export_dir, self.log_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+
+def load_settings(dotenv: Path | str | None = None) -> Settings:
+    """读取配置。传入 `dotenv=""` 可跳过 .env（测试用）。"""
+    _check_python()
+    if dotenv is None:
+        _load_dotenv(ROOT / ".env")
+    elif str(dotenv) != "":
+        _load_dotenv(Path(dotenv))
+
+    def _path(name: str, default: str) -> Path:
+        value = Path(_get(name, default))
+        return value if value.is_absolute() else (ROOT / value)
+
+    return Settings(
+        root=ROOT,
+        python_version=".".join(str(p) for p in sys.version_info[:3]),
+        llm_mode=_choice("LLM_MODE", "mock", LLM_MODES),
+        base_url=_get("LLM_BASE_URL", "https://api.deepseek.com/v1").rstrip("/"),
+        api_key=_get("LLM_API_KEY"),
+        model=_get("LLM_MODEL", "deepseek-chat"),
+        timeout_s=_int("LLM_TIMEOUT_S", 30),
+        max_attempts=_int("LLM_MAX_ATTEMPTS", 3),
+        backoff_base_s=_float("LLM_BACKOFF_BASE_S", 0.8),
+        temperature=_float("LLM_TEMPERATURE", 0.4),
+        max_tokens=_int("LLM_MAX_TOKENS", 2000),
+        json_mode=_bool("LLM_JSON_MODE", True),
+        cassette_dir=_path("LLM_CASSETTE_DIR", "tests/fixtures/llm"),
+        cassette_mode=_choice("LLM_CASSETTE_MODE", "replay", CASSETTE_MODES),
+        db_path=_path("DB_PATH", "data/creatorflow.db"),
+        export_dir=_path("EXPORT_DIR", "exports"),
+        log_dir=_path("LOG_DIR", "logs"),
+        log_level=_choice("LOG_LEVEL", "INFO", LOG_LEVELS),
+        debug=_bool("DEBUG", False),
+    )

@@ -1,0 +1,25 @@
+[run]
+branch = True
+source = .
+omit =
+    tests/*
+    scripts/*
+    docs/*
+    build/*
+    .venv/*
+
+[report]
+omit =
+    tests/*
+    scripts/*
+    docs/*
+    build/*
+    .venv/*
+show_missing = True
+skip_covered = False
+precision = 1
+exclude_lines =
+    pragma: no cover
+    if TYPE_CHECKING:
+    raise NotImplementedError
+    \.\.\.
