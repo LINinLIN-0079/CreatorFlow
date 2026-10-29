@@ -421,3 +421,47 @@ build/eval/eval_20261029-123438.json                  -> 18/18 有来源、支�
 **坑**：`--collect-only -q` 的节点行要用 Python 统计（PowerShell 里 `Where-Object '::'` 会漏行，第一次算出 139 差点写进报告；149 是 python 复核后的数）。
 
 踩过的口径错误：`ai-usage.md` 初稿写"14 条错误码"，实际 `core/enums.py` 只有 8 类 `LlmErrorClass`（01 文档的 14 类是设计稿，落地时合并为 8 类 + 中文提示映射）——已按代码改正。
+
+---
+
+## P5 补记 · 会话级「模型连接」面板（2026-10-29 15:1x）
+
+起因：用户问「是不是需要添加一个输入 API Key 的窗口」——mock 下全流程能点通，
+但 live 一次都没跑过，这是演示缺口。
+
+做法：**会话级**面板，不碰 `.env`。
+
+| 关注点 | 实现 |
+|---|---|
+| 密钥存哪 | `st.session_state`（`cf_session_api_key`），关标签页即失效 |
+| 怎么合成设置 | `Settings` 是 frozen dataclass → `dataclasses.replace()` 造临时实例，带会话 key 时模式一并切成 `live` |
+| 缓存不能骗人 | `llm_for()` 的缓存键里放 **sha256 指纹前 12 位**，不放 key；真正要用的 `Settings` 以 `_settings`（下划线前缀，Streamlit 约定不参与哈希）传入 |
+| 自检 | `services/llm_probe.py` 发一次 `max_tokens=8` 请求，401/429/404/超时分别翻译成中文并给耗时；文案统一过 `redact()` |
+| 界面 | 只显示遮码 `sk-…abcd`；「应用 / 清除 / 测试连接」三个动作 |
+
+新增文件：`ui/connection.py`、`services/llm_probe.py`、`tests/test_llm_probe.py`（11 条）、
+`tests/test_connection_panel.py`（9 条）；改动 `app.py`（侧栏接线）、`ui/runtime.py`（缓存键与 `key_fingerprint`）。
+
+三个坑（都是真跑才发现的）：
+
+1. `core/enums.py` 只有 **8 类** `LlmErrorClass`，设计稿里的 `INVALID_REQUEST` 并不存在 →
+   404 与其它 4xx 统一归 `UNKNOWN`，但文案仍写清 "地址或模型名不对（HTTP 404）：base_url / model"。
+2. Streamlit 里同时给 `value=` 和 `key=` 会报「default value + session state」警告 →
+   改成先 `st.session_state.setdefault(...)` 播种，再只传 `key=`。
+3. 浏览器实测两个**提交时机**问题：
+   - `st.text_input` 的值只在 Enter/失焦时提交给服务端；我用 CDP `Input.insertText` 后直接点「应用」，
+     回调读到的是空串 → 必须补一次 `Input.dispatchKeyEvent(Enter)`；
+   - expander 每次 rerun 会收起，收起后 `innerText` 为空 → 按文字找按钮会假失败，改用 `textContent`。
+
+证据：
+
+```powershell
+uv run pytest -q                          # 169 passed（149 → 169，+20 条）
+uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True masked: True cleared: True
+```
+
+截图：`build/ui-test/08-connection-filled.png`、`09-connection-applied.png`（侧栏 `模式：live（密钥来自本次会话）`、
+页头绿色「真实模型模式」横幅）、`10-connection-cleared.png`。
+
+边界：面板不写任何文件；测试用的是假 key（`sk-demo-fake-key-…`），**真实联网探测仍未做过**——
+机器上没有可用密钥，这一点在 `docs/deliverables/ai-usage.md` §6 已如实写明。

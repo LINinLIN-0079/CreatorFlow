@@ -13,6 +13,7 @@ import streamlit as st
 
 from config.logging_conf import get_logger, setup_logging
 from config.settings import Settings, SettingsError, load_settings
+from ui import connection
 
 APP_VERSION = "0.1.0"
 
@@ -46,17 +47,18 @@ def _bootstrap() -> Settings:
     return settings
 
 
-def _sidebar(settings: Settings) -> str:
+def _sidebar(settings: Settings, base: Settings) -> str:
     with st.sidebar:
         st.title("🧭 CreatorFlow")
         st.caption("AI 传播工作台 · 本地运行 · 无需联网")
         choice = st.radio("页面", list(PAGES), label_visibility="collapsed")
         st.divider()
-        st.caption(f"模式：`{settings.effective_mode}`")
+        st.caption(connection.mode_caption(base, settings))
         st.caption(f"模型：`{settings.model}`")
         st.caption(f"版本：v{APP_VERSION}")
         if settings.effective_mode == "mock":
             st.caption("🧪 离线演示模式：配好 `.env` 里的密钥即可切换真实模型。")
+        connection.render_panel(base, settings)
     return choice
 
 
@@ -67,8 +69,9 @@ def main() -> None:
         layout="wide",
         initial_sidebar_state="expanded",
     )
-    settings = _bootstrap()
-    choice = _sidebar(settings)
+    base = _bootstrap()
+    settings = connection.effective_settings(base)
+    choice = _sidebar(settings, base)
     module = __import__(PAGES[choice], fromlist=["render"])
     module.render(settings)
 

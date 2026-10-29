@@ -95,14 +95,24 @@ class ExportResult:
         return self.path.name
 
 
-def safe_filename(project_id: str, *, strategy: int | None, video: int | None, post: int | None) -> str:
-    """`{project_id}_{YYYYMMDD-HHMMSS}_s{sv}-v{vv}-p{pv}.md`（01 §11 文件名规则）。"""
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+def safe_filename(
+    project_id: str,
+    *,
+    strategy: int | None,
+    video: int | None,
+    post: int | None,
+    ts: str | None = None,
+) -> str:
+    """`{project_id}_{YYYYMMDD-HHMMSS}_s{sv}-v{vv}-p{pv}.md`（01 §11 文件名规则）。
+
+    `ts` 只为测试注入固定时间用（真实调用不传，取当前时间）。
+    """
+    stamp = ts or datetime.now().strftime("%Y%m%d-%H%M%S")
 
     def num(value: int | None) -> str:
         return str(value) if value else "0"
 
-    raw = f"{project_id}_{ts}_s{num(strategy)}-v{num(video)}-p{num(post)}.md"
+    raw = f"{project_id}_{stamp}_s{num(strategy)}-v{num(video)}-p{num(post)}.md"
     return FILE_SAFE.sub("_", raw)[:96]
 
 
@@ -383,8 +393,18 @@ def build_markdown(project_id: str, *, repo) -> ExportDoc:
     )
 
 
-def export_markdown(project_id: str, *, repo, export_dir: Path, actor_label: str = DEFAULT_ACTOR_LABEL) -> ExportResult:
-    """落盘 + 写 `export_record` + 写 `exported` 事件。"""
+def export_markdown(
+    project_id: str,
+    *,
+    repo,
+    export_dir: Path,
+    actor_label: str = DEFAULT_ACTOR_LABEL,
+    now: datetime | None = None,
+) -> ExportResult:
+    """落盘 + 写 `export_record` + 写 `exported` 事件。
+
+    `now` 只为测试注入固定时间用；真实调用不传。
+    """
     doc = build_markdown(project_id, repo=repo)
     folder = Path(export_dir)
     folder.mkdir(parents=True, exist_ok=True)
@@ -394,6 +414,7 @@ def export_markdown(project_id: str, *, repo, export_dir: Path, actor_label: str
         strategy=doc.strategy_version,
         video=doc.video_version,
         post=doc.post_version,
+        ts=(now or datetime.now()).strftime("%Y%m%d-%H%M%S"),
     )
     path = folder / name
     counter = 1

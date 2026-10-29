@@ -10,9 +10,11 @@ Streamlit 每次交互都会重跑整个脚本，所以这里用 `st.cache_resou
 
 from __future__ import annotations
 
+import hashlib
+
 import streamlit as st
 
-from config.settings import Settings, load_settings
+from config.settings import Settings
 from services.example_service import ExampleSpec, list_examples, load_into_repo
 from services.llm_factory import build_llm
 from storage.repository import Repository
@@ -28,9 +30,21 @@ def repo_for(db_path: str) -> Repository:
 
 
 @st.cache_resource(show_spinner=False)
-def llm_for(mode: str, base_url: str, model: str, has_key: bool):
-    """模式/地址/模型/有没有 key 任一变化都会重建客户端。"""
-    return build_llm(load_settings())
+def llm_for(mode: str, base_url: str, model: str, key_fp: str, _settings: Settings):
+    """模式/地址/模型/key 指纹任一变化都会重建客户端。
+
+    缓存键里只放 **key 的指纹**（sha256 前 12 位），不放 key 本身；
+    参数带前导下划线的 `_settings` 不参与哈希，用来把真正要用的设置传进去
+    —— 否则「换了一个 key」会被判成同一个缓存条目，继续用旧客户端。
+    """
+    return build_llm(_settings)
+
+
+def key_fingerprint(api_key: str) -> str:
+    """key 变了就要重建客户端，但 key 本身不进缓存键。"""
+    if not api_key:
+        return ""
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
 
 
 def get_repo(settings: Settings) -> Repository:
@@ -39,7 +53,11 @@ def get_repo(settings: Settings) -> Repository:
 
 def get_llm(settings: Settings):
     return llm_for(
-        settings.effective_mode, settings.base_url, settings.model, bool(settings.api_key)
+        settings.effective_mode,
+        settings.base_url,
+        settings.model,
+        key_fingerprint(settings.api_key),
+        settings,
     )
 
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 
 import pytest
 
@@ -161,8 +162,15 @@ def test_导出写一条exported事件(repo, project, sources, tmp_path):
 
 
 def test_同一秒重复导出不覆盖(repo, project, sources, tmp_path):
-    first = export_service.export_markdown(project.id, repo=repo, export_dir=tmp_path)
-    second = export_service.export_markdown(project.id, repo=repo, export_dir=tmp_path)
+    # 注入固定时间：真实调用取当前秒，两次导出跨秒就会"不冲突"，
+    # 那测的是时钟而不是去重逻辑（这条用例曾在全量跑时偶发失败就是这个原因）。
+    same_moment = datetime(2026, 10, 29, 15, 18, 23)
+    first = export_service.export_markdown(
+        project.id, repo=repo, export_dir=tmp_path, now=same_moment
+    )
+    second = export_service.export_markdown(
+        project.id, repo=repo, export_dir=tmp_path, now=same_moment
+    )
 
     assert first.path != second.path
     assert first.path.exists() and second.path.exists()
