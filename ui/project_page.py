@@ -221,15 +221,24 @@ def _image_panel(settings: Settings, repo, project_id: str) -> None:
 def _search_panel(settings: Settings, repo, project_id: str) -> None:
     """联网检索 → 候选列表 → 人勾选 → 入库。"""
     if not settings.search_enabled:
-        st.caption(
-            "联网检索未开启。在左侧「模型连接 → 联网检索」里选服务并填端点即可。"
-            "**不开启也能继续**：用上方的『添加一条资料』把查到的内容粘贴进来，"
-            "效果一样，区别只是谁去点那次搜索。"
-        )
+        # 两种"没开"要分开说：服务选成"关闭"，还是选了服务但没点应用/缺端点。
+        if settings.search_provider == "none":
+            st.caption(
+                "联网检索未开启（当前服务选为「关闭（不联网）」）。"
+                "需要的话在左侧「模型连接 → 检索服务」选一个服务再点**应用**。"
+                "**不开启也能继续**：用上方的『添加一条资料』把查到的内容粘贴进来，"
+                "效果一样，区别只是谁去点那次搜索。"
+            )
+        else:
+            st.warning(
+                f"已选「{settings.search_provider}」检索，但没有可用的端点——"
+                "到左侧「模型连接」里点一次**应用**（端点留空会自动用服务商默认地址），"
+                "或在「检索端点」里手填完整 URL。"
+            )
     else:
         st.caption(
-            f"检索服务：`{settings.search_provider}`。返回的是**候选**，勾选哪些由你决定——"
-            "系统不会拿检索结果冒充「市场研究」。"
+            f"检索服务：`{settings.search_provider}` · 端点 `{settings.search_endpoint_resolved}`。"
+            "返回的是**候选**，勾选哪些由你决定——系统不会拿检索结果冒充「市场研究」。"
         )
         query = st.text_input("检索关键词", key="cf_search_query", placeholder="例如：淄博 琉璃 体验课 价格 2026")
         if st.button("检索", type="primary", key="cf_search_run", disabled=not query.strip()):

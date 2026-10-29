@@ -151,3 +151,32 @@ def test_自定义端点也走同一形状():
     assert out.hits[0].title == "n"
     assert out.hits[0].url == "h"
     assert "s" in out.hits[0].as_source_text()
+
+
+def test_没密钥时给的是缺密钥而不是协议错误(monkeypatch) -> None:
+    """空密钥会拼出 "Authorization: Bearer "（尾空格），h11 判非法头抛 LocalProtocolError。
+
+    界面只显示一句 LocalProtocolError，人根本猜不到是"没填密钥"。这里要求提前拦掉。
+    """
+    from config.settings import load_settings
+
+    monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setenv("CREATORFLOW_LLM_API_KEY", "")
+    settings = load_settings(dotenv="")
+
+    with pytest.raises(SearchError) as err:
+        search_web(settings, "淄博 琉璃")
+    assert "需要密钥" in err.value.message_zh
+
+
+def test_密钥混入非ASCII时提示重新填(monkeypatch) -> None:
+    """粘贴了带中文的内容进密钥框：HTTP 头不合法，必须说清原因。"""
+    from config.settings import load_settings
+
+    monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setenv("CREATORFLOW_LLM_API_KEY", "sk-abc淄博琉璃")
+    settings = load_settings(dotenv="")
+
+    with pytest.raises(SearchError) as err:
+        search_web(settings, "淄博 琉璃")
+    assert "非 ASCII" in err.value.message_zh

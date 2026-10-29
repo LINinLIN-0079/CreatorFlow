@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from config.logging_conf import redact
-from config.settings import Settings
+from config.settings import SEARCH_DEFAULT_ENDPOINTS, Settings
 
 __all__ = [
     "DEFAULT_ENDPOINTS",
@@ -33,10 +33,9 @@ __all__ = [
     "search_web",
 ]
 
-DEFAULT_ENDPOINTS = {
-    "tavily": "https://api.tavily.com/search",
-    "deepseek": "https://api.deepseek.com/v1/search",
-}
+# 默认地址只定义一次（在 config.settings 里），这里只是给老调用方留的别名，
+# 免得两处各写一份、改一处忘另一处。
+DEFAULT_ENDPOINTS = SEARCH_DEFAULT_ENDPOINTS
 SEARCH_TIMEOUT_S = 30.0
 
 
@@ -72,7 +71,8 @@ class SearchOutcome:
 
 
 def _endpoint(settings: Settings) -> str:
-    return (settings.search_endpoint or DEFAULT_ENDPOINTS.get(settings.search_provider, "")).strip()
+    """实际请求地址。兜底逻辑只写在 Settings.search_endpoint_resolved 里，避免两处判断漂移。"""
+    return settings.search_endpoint_resolved
 
 
 def _parse_hits(payload: Any, limit: int) -> tuple[SearchHit, ...]:
@@ -138,7 +138,13 @@ def search_web(
 
     limit = max_results or settings.search_max_results
     limit = max(1, min(int(limit), 10))
-    key = settings.search_api_key or settings.api_key
+    key = (settings.search_api_key or settings.api_key).strip()
+    # 没密钥时不要发 "Authorization: Bearer "（尾部空格，h11 直接判非法头，
+    # 界面只会看到一句 LocalProtocolError，人根本猜不到是缺密钥）。
+    if not key:
+        raise SearchError("检索需要密钥：先在侧栏「模型连接」里填 API Key 并点「应用」。")
+    if not key.isascii():
+        raise SearchError("密钥里混入了非 ASCII 字符（可能粘贴了别的文字），请重新填一次。")
 
     if settings.search_provider == "tavily":
         body: dict[str, Any] = {"api_key": key, "query": text, "max_results": limit}
@@ -157,7 +163,11 @@ def search_web(
     except httpx.TimeoutException as exc:
         raise SearchError(f"检索超时（>{timeout_s:.0f}s）：稍后重试或换一个端点。") from exc
     except httpx.HTTPError as exc:
-        raise SearchError(redact(f"无法连接检索端点（{type(exc).__name__}）。", key)) from exc
+        # 带上异常文本：LocalProtocolError 这类"连上了但响应不合法"光看类名没法排查
+        # （踩过：界面只写 LocalProtocolError，人不知道该改端点还是改网络）。
+        detail = str(exc).strip()[:120]
+        suffix = f"：{detail}" if detail else "。"
+        raise SearchError(redact(f"无法连接检索端点（{type(exc).__name__}）{suffix}", key)) from exc
 
     latency = int((time.perf_counter() - started) * 1000)
     if resp.status_code != 200:

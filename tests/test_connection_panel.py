@@ -201,3 +201,53 @@ def test_应用之后输入框被清空也能用会话密钥测试连接(monkeyp
 
     assert not app.exception, [e.value for e in app.exception]
     assert seen.get("api_key") == API_KEY, "widget 被清空时应回退到会话密钥"
+
+def test_选了检索服务但没填端点也判定为已开启(monkeypatch, tmp_path) -> None:
+    """回归：用户选了「DeepSeek 检索」却没写端点，① 页却说"检索未开启"。
+
+    placeholder 写着"留空用服务的默认地址"，那 `search_enabled` 就必须认这个兜底，
+    否则界面上"选了服务"和"能不能用"永远对不上。
+    """
+    from config.settings import SEARCH_DEFAULT_ENDPOINTS, load_settings
+
+    monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setenv("CREATORFLOW_SEARCH_ENDPOINT", "")
+    settings = load_settings(dotenv="")
+
+    assert settings.search_enabled is True
+    assert settings.search_endpoint_resolved == SEARCH_DEFAULT_ENDPOINTS["deepseek"]
+
+
+def test_custom检索没端点时仍算未开启(monkeypatch) -> None:
+    """custom 没有默认地址，判断不能放宽——否则会去请求一个空 URL。"""
+    from config.settings import load_settings
+
+    monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "custom")
+    monkeypatch.setenv("CREATORFLOW_SEARCH_ENDPOINT", "")
+    settings = load_settings(dotenv="")
+
+    assert settings.search_enabled is False
+    assert settings.search_endpoint_resolved == ""
+
+
+def test_选了检索服务立刻生效不需要点应用(monkeypatch, tmp_path) -> None:
+    """回归：用户选了「DeepSeek 检索」却没点应用，① 页一直说"检索未开启"。
+
+    修法不是加提示，而是把下拉框搬出表单——选完就写进会话，与人的直觉一致。
+    """
+    app = _fresh_app(monkeypatch, tmp_path)
+
+    app.sidebar.selectbox(key="cf_search_provider").set_value("DeepSeek 检索").run()
+
+    assert app.session_state["cf_session_search_provider"] == "deepseek"
+    assert "检索 已开启" in _sidebar_text(app) + " ".join(c.value for c in app.sidebar.caption)
+
+
+def test_检索服务切成关闭后端点被清空(monkeypatch, tmp_path) -> None:
+    app = _fresh_app(monkeypatch, tmp_path)
+    app.sidebar.selectbox(key="cf_search_provider").set_value("DeepSeek 检索").run()
+    app.sidebar.selectbox(key="cf_search_provider").set_value("关闭（不联网）").run()
+
+    assert app.session_state["cf_session_search_provider"] == "none"
+    assert app.session_state["cf_session_search_endpoint"] == ""
+

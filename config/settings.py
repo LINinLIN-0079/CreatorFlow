@@ -24,6 +24,13 @@ LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 # 联网检索的服务形状。`none` = 关闭（默认）：不联网也能跑完整流程。
 # deepseek / tavily 用各自的请求体；custom 走"OpenAI 兼容的 /search"式 POST {query}。
 SEARCH_PROVIDERS = ("none", "deepseek", "tavily", "custom")
+# 各服务商的默认检索地址。面板里"检索端点"留空时用它，
+# 这样"选个服务 → 应用"就能用，不必先知道端点。
+# 注意：deepseek 这一条是按 OpenAI 兼容形状推断的（官方检索路径若不同，用户手填覆盖）。
+SEARCH_DEFAULT_ENDPOINTS = {
+    "deepseek": "https://api.deepseek.com/v1/search",
+    "tavily": "https://api.tavily.com/search",
+}
 _TRUE = {"1", "true", "yes", "on"}
 
 
@@ -157,8 +164,17 @@ class Settings:
         return self.vision_model or self.model
 
     @property
+    def search_endpoint_resolved(self) -> str:
+        """实际会去请求的地址：没填就用服务商的默认地址。
+
+        面板里「检索端点」的 placeholder 写的是"留空用服务的默认地址"，
+        所以这里必须真的兜底，否则"选了服务但没填端点"会被当成没开启。
+        """
+        return (self.search_endpoint or SEARCH_DEFAULT_ENDPOINTS.get(self.search_provider, "")).strip()
+
+    @property
     def search_enabled(self) -> bool:
-        return self.search_provider != "none" and bool(self.search_endpoint)
+        return self.search_provider != "none" and bool(self.search_endpoint_resolved)
 
     @property
     def llm_configured(self) -> bool:

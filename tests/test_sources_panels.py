@@ -163,3 +163,29 @@ def test_两个新服务的新增配置项有默认值():
     assert settings.search_provider == "none"
     assert settings.search_enabled is False
     assert settings.effective_vision_model == settings.model
+
+def test_检索关闭时页面给出粘贴兜底说明(project, monkeypatch, tmp_path):
+    """默认「关闭（不联网）」时，① 页必须说清"还能粘贴"，不能只留一句未开启。"""
+    repo, proj = project
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    app = _open(app, proj.id)
+    assert not app.exception, [e.value for e in app.exception]
+    text = " ".join(m.value for m in app.markdown) + " ".join(c.value for c in app.caption)
+    assert "关闭（不联网）" in text
+    assert "添加一条资料" in text
+
+
+def test_选了服务但端点缺失时给出原因(project, monkeypatch, tmp_path):
+    """custom 没有默认地址；这种"选了服务却缺端点"的情况要明说原因与修法。"""
+    repo, proj = project
+    monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "custom")
+    monkeypatch.setenv("CREATORFLOW_SEARCH_ENDPOINT", "")
+    settings = load_settings(dotenv="")
+    assert settings.search_enabled is False
+
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    app = _open(app, proj.id)
+    text = " ".join(w.value for w in app.warning)
+    assert "没有可用的端点" in text, text

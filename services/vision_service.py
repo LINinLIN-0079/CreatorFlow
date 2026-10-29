@@ -108,6 +108,9 @@ def analyze_image(
             "图片分析需要真实模型：请在侧栏「模型连接」里填入密钥并应用"
             "（离线演示模式不联网，做不了读图）。"
         )
+    if not settings.api_key.isascii():
+        # 头里出现非 ASCII 时 httpx 只会抛 LocalProtocolError，看不出是密钥的问题
+        raise VisionError("密钥里混入了非 ASCII 字符（可能粘贴了别的文字），请重新填一次。")
 
     model = settings.effective_vision_model
     prompt = "请按系统提示转录这张图片。" + (f"\n用户补充说明：{note.strip()}" if note.strip() else "")

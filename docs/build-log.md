@@ -585,3 +585,18 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 3. DeepSeek 检索端点的真实路径与返回形状。
 
 这三条在界面上都留了手填/换服务/换模型的出口，失败会给出中文原因而不是崩。
+
+### P5 补记五 · 用户实测「检索开了却搜不了」的两个根因与空密钥坑（2026-10-29 16:16）
+
+用户反馈：侧栏选了 `DeepSeek 检索`、`deepseek-flash` 也在模型列表里，但 ① 页仍写「联网检索未开启」；同一轮确认**识图可用**。
+
+| # | 现象 | 根因 | 修法 |
+| --- | --- | --- | --- |
+| 1 | 端点留空时被判未开启 | `search_enabled` 只认 `search_endpoint`，而输入框的 placeholder 承诺「留空用服务默认地址」 | `SEARCH_DEFAULT_ENDPOINTS` 进 `config/settings.py`，新增 `search_endpoint_resolved`；`search_enabled` 改判它 |
+| 2 | 选了下拉不点「应用」不生效 | 三个 selectbox 都在 `st.form` 里，表单提交才写 state；脏检测方案也无效（表单内 widget 值提交前不在 session_state） | 下拉移出表单、各带 `on_change` 立即写 state；表单只留文本框。caption 明写「下拉选完就生效」 |
+| 3 | 点「检索」只报 `LocalProtocolError` | 空密钥拼出 `Authorization: Bearer `（尾部空格），h11 判非法头；文案又被 `redact` 的 `(?i)bearer\s+\S+` 吃掉线索 | 发请求前拦：无密钥 → 「检索需要密钥…」；含非 ASCII → 「密钥里混入了非 ASCII 字符…」；`except httpx.HTTPError` 附带异常文本 |
+
+- 证据：`uv run pytest -q` → **210 passed in 22.25s**；`--cov=.` → **85.1%**（`TOTAL 2978 372 648 96`）。
+- 浏览器侧：以 `CREATORFLOW_SEARCH_PROVIDER=deepseek` 起服务，① 页展开检索后显示 `检索服务：deepseek · 端点 https://api.deepseek.com/v1/search` + 「检索关键词」输入框 + 「检索」按钮（`build/ui-test/29-search-panel-open.png`）。
+- 端点与请求形状已用真实地址验过：`POST https://api.deepseek.com/v1/search` 带假 key → **HTTP 401**，`search_web` 抛「检索服务拒绝了这个密钥（HTTP 401）。」⇒ 404 才需要手填端点，401 就是 key 的问题。
+- 教训：**CDP 驱动 Streamlit 有两个死区**——`[role="option"]` 点击不生效（下拉需要真实鼠标事件）、`Input.insertText` 后续焦点丢失会把中文追加进上一个输入框（表现为非 ASCII HTTP 头）。自动化脚本要么绕开下拉，要么每次输入前先 `focus()` 并清空。

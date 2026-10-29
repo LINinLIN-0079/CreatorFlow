@@ -59,7 +59,8 @@ _WIDGET_SEARCH_PROVIDER = "cf_search_provider"
 _WIDGET_SEARCH_ENDPOINT = "cf_search_endpoint"
 
 # 拉不到清单时的兜底选项：DeepSeek 官方这两代名字几乎不会变（V4 系列再加手填）。
-PRESET_MODELS = ("deepseek-chat", "deepseek-reasoner")
+# 预设只是"拉不到 /models 时的兜底"；清单优先来自服务商。`deepseek-flash` 是实测拉到的 id。
+PRESET_MODELS = ("deepseek-chat", "deepseek-reasoner", "deepseek-flash")
 CUSTOM_OPTION = "自定义…"
 FOLLOW_MODEL = "跟随主模型"
 SEARCH_LABELS = {
@@ -249,6 +250,46 @@ def _show_probe(result: ProbeResult) -> None:
             st.caption(f"错误类型：`{result.error_class}`" + (f" · HTTP {result.http_status}" if result.http_status else ""))
 
 
+def _pick_model() -> None:
+    """主模型下拉：选完立刻写进会话（选了「自定义…」就先不动，等文本框里填）。"""
+    pick = st.session_state.get(_WIDGET_MODEL_PICK) or ""
+    if pick and pick != CUSTOM_OPTION:
+        st.session_state[SESSION_MODEL] = pick
+
+
+def _pick_vision() -> None:
+    """视觉模型下拉：选「跟随主模型」就清空，让 Settings 自己回落到主模型。"""
+    pick = st.session_state.get(_WIDGET_VISION_PICK) or FOLLOW_MODEL
+    st.session_state[SESSION_VISION_MODEL] = "" if pick == FOLLOW_MODEL else pick
+
+
+def _pick_provider() -> None:
+    """检索服务下拉：选完立刻生效，不需要点「应用」。"""
+    label = st.session_state.get(_WIDGET_SEARCH_PROVIDER) or SEARCH_LABELS["none"]
+    provider = _SEARCH_BY_LABEL.get(label, "none")
+    st.session_state[SESSION_SEARCH_PROVIDER] = provider
+    if provider == "none":
+        st.session_state[SESSION_SEARCH_ENDPOINT] = ""
+
+
+def _status_line(base: Settings) -> str:
+    """一句话说清"现在到底用的是什么"，省得人在面板与页面之间来回猜。"""
+    live = effective_settings(base)
+    if not live.api_key:
+        mode = "mock（未配置密钥）"
+    elif base.api_key and live.api_key == base.api_key:
+        mode = "live（密钥来自 .env）"
+    else:
+        mode = "live（密钥来自本次会话）"
+    vision = live.vision_model or live.effective_vision_model
+    search = (
+        f"已开启（{live.search_provider} · {live.search_endpoint_resolved}）"
+        if live.search_enabled
+        else "关闭"
+    )
+    return f"当前生效 · 模式 {mode} · 生成用 `{live.model}` · 读图用 `{vision}` · 检索 {search}"
+
+
 def render_panel(base: Settings, effective: Settings) -> None:
     """在侧栏渲染连接面板。调用方负责已经处于 `with st.sidebar:` 里。"""
     # 先把输入框的初值塞进 session_state，再建 widget：
@@ -280,8 +321,34 @@ def render_panel(base: Settings, effective: Settings) -> None:
     # 面板**不放进 expander**：expander 收起时里面的 widget 不在本轮渲染里，
     # Streamlit 会把它们的值清掉——"填了 key、点了应用、再点测试连接又说没填"就是这么来的。
     #
-    # 三个动作必须走**表单提交**：`st.text_input` 的值只在回车/失焦时提交给服务端，
-    # 直接点普通按钮时服务端拿到的还是上一次的值（同一个 bug 的另一条路径）。
+    # 分工（用户实测教出来的一课）：
+    # - **下拉框放在表单外**：选完立刻生效，不需要点「应用」。用户选了「DeepSeek 检索」
+    #   却没点应用、于是①页一直说"检索未开启"，就是当时把它们也塞进表单的后果。
+    # - **文本框放在表单里**：`st.text_input` 的值只在回车/失焦时提交给服务端，
+    #   普通按钮点下去拿到的还是上一次的值，必须靠表单提交。
+    st.selectbox(
+        "主模型（生成用）",
+        [*_model_options(base, effective_model), CUSTOM_OPTION],
+        key=_WIDGET_MODEL_PICK,
+        on_change=_pick_model,
+        help="选完立刻生效。清单优先来自服务商 /models，也可以选「自定义…」手填。",
+    )
+    st.selectbox(
+        "视觉模型（读图用）",
+        [FOLLOW_MODEL, *_model_options(base, effective.effective_vision_model)],
+        key=_WIDGET_VISION_PICK,
+        on_change=_pick_vision,
+        help="导入图片时用这个模型识别；不确定就选「跟随主模型」。",
+    )
+    st.caption("联网检索（可选；关闭时用「粘贴资料」照样能跑完整流程）")
+    st.selectbox(
+        "检索服务",
+        [SEARCH_LABELS[key] for key in ("none", *[p for p in SEARCH_PROVIDERS if p != "none"])],
+        key=_WIDGET_SEARCH_PROVIDER,
+        on_change=_pick_provider,
+        help="选完立刻生效；端点留空会用服务商默认地址。",
+    )
+
     with st.form("cf_connection_form", clear_on_submit=False, border=False):
         st.text_input(
             "API Key",
@@ -295,37 +362,19 @@ def render_panel(base: Settings, effective: Settings) -> None:
             key=_WIDGET_BASE,
             help="OpenAI 兼容的 base_url，例如 https://api.deepseek.com/v1",
         )
-        st.selectbox(
-            "主模型（生成用）",
-            [*_model_options(base, effective_model), CUSTOM_OPTION],
-            key=_WIDGET_MODEL_PICK,
-            help="优先从服务商 /models 拉取真实清单；也可以选「自定义…」手填。",
-        )
         if st.session_state.get(_WIDGET_MODEL_PICK) == CUSTOM_OPTION:
             st.text_input(
                 "自定义模型名",
                 key=_WIDGET_MODEL,
                 placeholder="例如 deepseek-chat",
             )
-        st.selectbox(
-            "视觉模型（读图用）",
-            [FOLLOW_MODEL, *_model_options(base, effective.effective_vision_model)],
-            key=_WIDGET_VISION_PICK,
-            help="导入图片时用这个模型识别；不确定就选「跟随主模型」。",
-        )
-
-        st.caption("联网检索（可选；关闭时用「粘贴资料」照样能跑完整流程）")
-        st.selectbox(
-            "检索服务",
-            [SEARCH_LABELS[key] for key in ("none", *[p for p in SEARCH_PROVIDERS if p != "none"])],
-            key=_WIDGET_SEARCH_PROVIDER,
-        )
         if st.session_state.get(_WIDGET_SEARCH_PROVIDER) != SEARCH_LABELS["none"]:
             st.text_input(
                 "检索端点",
                 key=_WIDGET_SEARCH_ENDPOINT,
                 placeholder="留空用服务的默认地址",
             )
+        st.caption("上面两个输入框改完点「应用」；下拉框是选完就生效，不用点。")
 
         # 侧栏很窄，四个按钮挤在一行会把中文标签截成"应…/测…"（用户实测反馈过这个问题）。
         # 拆成两行两列，每个按钮约半个侧栏宽，中文标签能完整显示。
@@ -338,6 +387,8 @@ def render_panel(base: Settings, effective: Settings) -> None:
 
     if clear_clicked:
         st.session_state[SESSION_PROBE] = None
+
+    st.caption(_status_line(base))
 
     if refresh_clicked:
         candidate = _candidate_settings(base)
