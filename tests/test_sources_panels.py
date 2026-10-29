@@ -203,3 +203,57 @@ def test_未开检索时研究面板给的是去开检索的指引(project):
     app = _open(AppTest.from_file(str(APP), default_timeout=30), proj.id)
     text = " ".join(c.value for c in app.caption)
     assert "检索服务" in text and "下拉选完就生效" in text
+
+
+def test_点开始查能真正跑起来(project, monkeypatch):
+    """回归：`_research_panel` 里漏 import get_llm，点「开始查」会 NameError。
+
+    这条用例的价值不在"能不能查"，而在于**把按钮真正按下去**——之前所有
+    面板用例都只断言"控件在不在"，没人按过这个按钮，于是漏 import 这类
+    错误在 223 条用例里全绿的情况下照样能进到用户手上。
+    """
+    from core.llm_io import ResearchBriefOut
+    from services.research_service import ResearchResult
+
+    repo, proj = project
+    for name in [n for n in os.environ if n.startswith("CREATORFLOW_")]:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CREATORFLOW_DB_PATH", str(repo.db_path))
+    monkeypatch.setenv("CREATORFLOW_EXPORT_DIR", str(repo.db_path.parent / "exports"))
+    monkeypatch.setenv("CREATORFLOW_LOG_DIR", str(repo.db_path.parent / "logs"))
+    monkeypatch.setenv("CREATORFLOW_UPLOAD_DIR", str(repo.db_path.parent / "uploads"))
+    monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setenv("CREATORFLOW_SEARCH_API_KEY", "sk-test-0123456789")
+
+    called = {}
+
+    def fake_run_research(settings, llm, **kwargs):
+        called["question"] = kwargs["question"]
+        return ResearchResult(
+            question=kwargs["question"],
+            queries=["章丘 大葱 种植面积"],
+            docs=(),
+            brief=ResearchBriefOut(
+                summary="章丘大葱以绣惠镇一带为主产区。",
+                key_points=["主产区在绣惠镇"],
+                caveats=["具体年份数据未核实"],
+                used_ids=[],
+            ),
+            provider="deepseek",
+            elapsed_ms=12.0,
+        )
+
+    monkeypatch.setattr(project_page, "run_research", fake_run_research)
+
+    app = _open(AppTest.from_file(str(APP), default_timeout=30), proj.id)
+    assert not app.exception, [e.value for e in app.exception]
+    app.text_input(key=f"cf_research_q_{proj.id}").set_value("查一下章丘大葱")
+    app.run()
+    buttons = [b for b in app.button if b.label.strip() == "开始查"]
+    assert buttons, "找不到「开始查」按钮"
+    buttons[0].click()
+    app.run()
+
+    assert not app.exception, [e.value for e in app.exception]
+    assert called.get("question") == "查一下章丘大葱"
+    assert "章丘大葱以绣惠镇一带为主产区" in " ".join(m.value for m in app.markdown)

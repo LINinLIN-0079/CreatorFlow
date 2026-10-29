@@ -20,6 +20,7 @@ from services.vision_service import VisionError, analyze_image, guess_title
 from ui.common import footer, page_header, mode_banner
 from ui.runtime import (
     examples,
+    get_llm,
     get_repo,
     load_example,
     selected_project_id,

@@ -642,3 +642,26 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 - ① 页新增 expander「🧠 让 AI 查资料（搜索 → 读正文 → 总结）」：问题输入 + 每个检索词取几条 + 读几篇正文 + 「开始查」；结果区展示摘要/要点/仍需核实/看了哪些网页，并给可编辑的标题与正文，确认后存为 `source_type=web_search` 的资料。
 - 证据：`uv run pytest -q` → **223 passed in 21.87s**（新增 `tests/test_research_service.py` 10 条 + ① 页入口 2 条）；浏览器实测面板可见（`build/ui-test/32-research-panel.png`）。
 - 边界（必须写进材料，别当已验）：`research_plan/summary` 在**真实模型**下的效果尚未真机验证；检索与抓取已在真实密钥下打通（用户实测）。
+
+### P5 补记八 · 漏 import 的 `NameError`：为什么 223 条用例没拦住（2026-10-29 16:4x）
+
+用户实测截图：点「开始查」→ `NameError: name 'get_llm' is not defined`（`ui/project_page.py:335`，
+`_research_panel` 里调用 `get_llm(settings)` 但 `from ui.runtime import (...)` 的清单漏了它）。
+
+**为什么测试全绿却能用崩**：那一轮新增的 2 条面板用例只断言"入口在不在、文案对不对"，
+**没有任何一条真正按下「开始查」**。按钮分支（拿 llm → 调 run_research → 渲染结果）在测试里
+一次都没被执行过，于是漏 import 属于"代码路径从未被走过"，而不是"断言写松了"。
+
+修法与防复发：
+- `ui/project_page.py` 的 `from ui.runtime import (...)` 补上 `get_llm`。
+- 新增 `tests/test_sources_panels.py::test_点开始查能真正跑起来`：以 `SEARCH_PROVIDER=deepseek` 起页面，
+  monkeypatch `ui.project_page.run_research` 返回固定 `ResearchResult`，**真的点一次按钮**，
+  断言无异常 + 收到问题 + 摘要出现在页面上。
+- 反向验证这条用例真的有效：把 `get_llm` 从 import 里删掉再跑 → 用例以完全相同的
+  `NameError: name 'get_llm' is not defined` 失败；恢复后通过。**用例是真能拦住的，不是摆设。**
+- 顺带用 `pyflakes` 把 `app.py config core services storage ui scripts` 全扫了一遍：
+  没有其它"未定义名字"，只有 8 处未使用的 import 与 1 个无占位符的 f-string（不影响行为，未动）。
+
+证据：`uv run pytest -q` → **224 passed in 22.80s**。
+教训（第 5 条，进材料口述版）：**"控件在不在"和"按下去会不会炸"是两件事**；凡是按钮背后有分叉逻辑的，
+测试必须把按钮按一次，否则覆盖率数字好看、路却是断的。
