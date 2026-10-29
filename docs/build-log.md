@@ -768,3 +768,21 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 新增用例：`test_严格模式拒收缺时间码或景别不规范的分镜`（三种坏分镜各断言一条中文原因）。全量 **251 passed**。
 
 一个操作教训（第 10 条）：改 `ui/*.py` 后必须重启 Streamlit 进程——第一版截图仍显示旧列名（镜头/时长/旁白/字幕），因为进程里还是旧模块；"代码改了但截图没变"先怀疑进程，再怀疑代码。
+
+### P5 补记十四 · 用户实测三个新问题（2026-10-29 18:3x）
+
+用户连发三张截图：① 点「再生成一版」报 `sqlite3.IntegrityError: UNIQUE constraint failed: prompt_run.idempotency_key, prompt_run.attempt`；② 口播稿「只有 241 字，至少要 250 字…重写后仍不达标」；③ 生成失败后页面还停在「正在生成……」。
+
+| 问题 | 根因 | 修法 |
+| --- | --- | --- |
+| 唯一键冲突 | `idempotency_key` 只由「版本号」构成（`content:{pid}:{type}:v{version}`），而**版本号只在成功落库后才前进**。生成失败 → 版本号不变 → 再点一次还是同一个 key、attempt 又从 1 开始 → 撞 `UNIQUE(idempotency_key, attempt)` | key 末尾加运行期随机后缀（`uuid4().hex[:12]`）。同一次生成内部的重试仍共享 key（幂等语义没变），两次独立生成不再相撞 |
+| 241 字被判不合格 | 门槛写死 250；但 8 段 × 30 字 = 240，是模型在"每段 30–70 字"约束下的**合规下限**——门槛比下限还高，于是合规输出被打回，修两轮也过不去 | 抽出常量 `VIDEO_COPY_MIN_CHARS = 200`（给"段数少但每段足量"留余量），错误文案改成带缺口的引导：「至少要 200 字（还差 X 字）：请把每段补到 30–70 字，逐段给具体信息，不要只写一句概括」 |
+| 失败后一直"正在生成" | `with st.spinner(...)` 里 `st.stop()`：StopException 让 spinner 的收尾没跑完，状态容器停在进行中 | 改用 `st.status(expanded=False)` + 三处显式 `status.update(state="complete"/"error")`，失败时**同时** `st.error(...)`（状态标签收起来后仍看得见原因）；抽成 `_generate()` 一个函数，三个生成入口共用 |
+
+顺手修的显示 bug：脚本标题写死「（8 镜）」、口播标题写死「（8 段）」，与实际的 12 镜 / 12 段不一致 → 改成 `len(shots)` / `len(segments)`。
+
+新增 `tests/test_generation_regressions.py` 两条：`test_连续两次失败生成不会撞_prompt_run_的唯一键`（用一个必失败的假 LLM 连跑两次，断言两次幂等键不同、且不抛 IntegrityError——这条在修之前会红）、`test_生成失败后界面不会停在正在生成`（AppTest 真点按钮，断言行内 `st.error` 有「生成失败」、`st.status` 的 state 是 error 且没有「正在生成」的 label）。
+
+真机复验：浏览器连点两次「再生成一版」→ v10 正常生成、`stException` 为空、页面无「正在生成」。全量 **253 passed**。
+
+教训（第 11 条）：**幂等键必须唯一标识"一次请求"，不能唯一标识"一个位置"**。用版本号当 key 很自然，但失败不推进版本号时，key 就会重复——这是"看起来对、只在失败路径上炸"的典型。

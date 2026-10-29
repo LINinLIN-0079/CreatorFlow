@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import uuid4
 
 from core.enums import ActorType, EventAction, LlmErrorClass, TargetType
 from core.ids import new_id, utcnow
@@ -72,7 +73,7 @@ def generate_strategy(
 
     latest = repo.latest_strategy(project_id)
     version = repo.next_strategy_version(project_id) if force_new_version or latest is None else latest.version
-    idempotency_key = f"strategy:{project_id}:v{version}"
+    idempotency_key = f"strategy:{project_id}:v{version}:{uuid4().hex[:12]}"
 
     try:
         result = llm.generate_json(

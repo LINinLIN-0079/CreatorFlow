@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import uuid4
 
 from core.enums import ActorType, ContentType, EventAction, LlmErrorClass, TargetType
 from core.ids import new_id, utcnow
@@ -49,7 +50,12 @@ def generate_content(
 
     strategy = repo.get_strategy(strategy_id) if strategy_id else repo.latest_strategy(project_id)
     version = repo.next_content_version(project_id, content_type)
-    idempotency_key = f"content:{project_id}:{content_type.value}:v{version}"
+    # 关键：版本号只在成功落库后才前进，所以"同版本号"会重复出现。
+    # 若 key 里只有版本号，第二次失败重试就会撞上 prompt_run 的
+    # UNIQUE(idempotency_key, attempt) —— 用户点两次「再生成一版」时正好踩中。
+    # 因此每次调用带一个运行期随机后缀：同一次生成内部重试仍共享 key（这是它存在的意义），
+    # 两次独立生成不会相撞。
+    idempotency_key = f"content:{project_id}:{content_type.value}:v{version}:{uuid4().hex[:12]}"
 
     try:
         result = llm.generate_json(

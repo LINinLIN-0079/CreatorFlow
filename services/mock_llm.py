@@ -169,7 +169,7 @@ def content_out(
     if content_type is ContentType.short_video_script:
         shots, body = _video_script(project, unique, scenario)
         return ContentOut(
-            title=f"{project.name[:40]}｜60 秒{scenario}脚本（8 镜）",
+            title=f"{project.name[:40]}｜60 秒{scenario}脚本（{len(shots)} 镜）",
             body=body[:8000],
             structured_sections={"shots": [shot.model_dump() for shot in shots]},
             claims=claims,
@@ -178,7 +178,7 @@ def content_out(
     if content_type is ContentType.video_copy:
         segments, body = _video_copy(project, unique, scenario)
         return ContentOut(
-            title=f"{project.name[:40]}｜{scenario}口播文案（8 段）",
+            title=f"{project.name[:40]}｜{scenario}口播文案（{len(segments)} 段）",
             body=body[:8000],
             structured_sections={"segments": segments},
             claims=claims,

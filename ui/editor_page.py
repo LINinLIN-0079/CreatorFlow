@@ -44,6 +44,33 @@ STATUS_ICON = {
 }
 
 
+def _generate(repo, llm, project_id: str, content_type: ContentType):
+    """跑一次生成，把"进行中 / 成功 / 失败"三种状态都收在一个 st.status 里。
+
+    踩过的坑：原来用 `with st.spinner(...)` 包住 try，失败分支里 `st.stop()`，
+    结果 st.stop() 抛的异常让 spinner 的收尾没跑完，页面上一直停在"正在生成……"。
+    现在改成显式 status.update(state=...)，任何分支都会把状态改掉。
+    """
+    with st.status("正在生成……", expanded=False) as status:
+        try:
+            run = generate_content(project_id, content_type, repo=repo, llm=llm)
+        except ServiceError as exc:
+            status.update(label=f"生成失败：{exc.message_zh}", state="error")
+            st.error(f"生成失败：{exc.message_zh}")
+            if exc.error_class:
+                st.caption(f"错误类型：`{exc.error_class}`")
+            return None, exc
+        except Exception as exc:  # noqa: BLE001 - 兜底也要把状态改掉
+            status.update(label=f"生成失败：{type(exc).__name__}: {exc}", state="error")
+            st.error(f"生成失败：{type(exc).__name__}: {exc}")
+            return None, exc
+        status.update(
+            label=f"已生成 v{run.content.version}（{len(run.claims)} 条主张待核实）",
+            state="complete",
+        )
+    return run, None
+
+
 def _shots_table(content) -> None:
     shots = content.structured_sections.get("shots") or []
     if not shots:
@@ -209,18 +236,12 @@ def render(settings: Settings) -> None:
                 "（切到「视频文案（口播稿）」查看与逐条审核）"
             )
         elif st.button("顺手生成配套口播文案", key=f"cf_make_copy_{project_id}"):
-            with st.spinner("正在生成口播文案……"):
-                try:
-                    run = generate_content(
-                        project_id, ContentType.video_copy, repo=repo, llm=llm
-                    )
-                except ServiceError as exc:
-                    st.error(f"生成失败：{exc.message_zh}")
-                else:
-                    st.success(
-                        f"已生成口播文案 v{run.content.version}，"
-                        "切到「视频文案（口播稿）」逐条审核。"
-                    )
+            run, error = _generate(repo, llm, project_id, ContentType.video_copy)
+            if run is not None:
+                st.success(
+                    f"已生成口播文案 v{run.content.version}，"
+                    "切到「视频文案（口播稿）」逐条审核。"
+                )
 
     contents = [c for c in repo.list_contents(project_id) if c.content_type == content_type]
 
@@ -230,16 +251,9 @@ def render(settings: Settings) -> None:
             "生成的内容里每条事实性主张都会默认是「待核实」。"
         )
         if st.button("生成内容", type="primary"):
-            with st.spinner("正在生成……"):
-                try:
-                    run = generate_content(project_id, content_type, repo=repo, llm=llm)
-                except ServiceError as exc:
-                    st.error(f"生成失败：{exc.message_zh}")
-                    if exc.error_class:
-                        st.caption(f"错误类型：`{exc.error_class}`")
-                    st.stop()
-            st.success(f"已生成 v{run.content.version}，{len(run.claims)} 条主张待核实")
-            st.rerun()
+            run, error = _generate(repo, llm, project_id, content_type)
+            if run is not None:
+                st.rerun()
         footer(settings, VERSION)
         return
 
@@ -252,14 +266,9 @@ def render(settings: Settings) -> None:
 
     col_gen, col_note = st.columns([1, 3])
     if col_gen.button("再生成一版", help="新版本会重新走一遍生成与校验"):
-        with st.spinner("正在生成……"):
-            try:
-                run = generate_content(project_id, content_type, repo=repo, llm=llm)
-            except ServiceError as exc:
-                st.error(f"生成失败：{exc.message_zh}")
-                st.stop()
-        st.success(f"已生成 v{run.content.version}")
-        st.rerun()
+        run, error = _generate(repo, llm, project_id, content_type)
+        if run is not None:
+            st.rerun()
     col_note.caption(
         "提醒：模型给的 JSON 里没有「审核状态」这个字段，所以它无法把自己写的标成已确认。"
     )

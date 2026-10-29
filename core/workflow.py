@@ -32,6 +32,8 @@ import re
 
 _TC_RE = re.compile(r"^\d{2}:\d{2}-\d{2}:\d{2}$")
 _MAX_VO_CHARS = 18
+# 口播稿正文的最小字数：8 段 × 30 字的合规下限是 240，门槛设 200 才不会把合规输出打回。
+VIDEO_COPY_MIN_CHARS = 200
 
 
 class PipelineError(RuntimeError):
@@ -143,8 +145,14 @@ def _check_content_shape(out: ContentOut, content_type: ContentType, *, strict: 
                 speech = str(segment.get("speech", "")).strip() if isinstance(segment, dict) else ""
                 if len(speech) < 20:
                     raise PipelineError("口播文案有段落不足 20 字，等于没内容，每段请写到 30–70 字")
-            if len(body) < 250:
-                raise PipelineError(f"口播文案正文只有 {len(body)} 字，至少要 250 字的逐段台词，请重写")
+            # 实测校准：8 段 × 30 字 = 240 字，若门槛设 250，合规输出也会被打回；
+            # 所以门槛取 200（给"段数少但每段足量"留余量），并在文案里写清差多少。
+            if len(body) < VIDEO_COPY_MIN_CHARS:
+                short_by = VIDEO_COPY_MIN_CHARS - len(body)
+                raise PipelineError(
+                    f"口播文案正文只有 {len(body)} 字，至少要 {VIDEO_COPY_MIN_CHARS} 字"
+                    f"（还差 {short_by} 字）：请把每段补到 30–70 字，逐段给具体信息，不要只写一句概括"
+                )
 
 
 def content_draft_from_out(
