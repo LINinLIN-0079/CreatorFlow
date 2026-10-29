@@ -565,8 +565,13 @@ def build_strategy_markdown(
     lines += ["## 2 受众洞察（标注为假设）", ""]
     for item in strategy.audience_insights:
         data = _as_dict(item)
-        flag = "〔假设，待验证〕" if str(data.get("is_assumption")).lower() in ("true", "1") else ""
-        lines.append(f"- {flag} {data.get('text', '')}")
+        text = str(data.get("text", "")).strip()
+        if str(data.get("is_assumption")).lower() in ("true", "1"):
+            lines.append(f"- 〔假设，待验证〕 {text}")
+        else:
+            # 模型有时把"资料里的事实"也塞进受众洞察；这里如实标成依据，
+            # 免得读者把"没有标假设"误读成"已经验证过"。
+            lines.append(f"- （依据资料）{text}")
     lines.append("")
 
     lines += ["## 3 核心信息", ""]
