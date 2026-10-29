@@ -36,3 +36,7 @@ dist/
 *.spec
 *.zip
 *.log
+
+# 提交材料成稿需要入库（上面的 dist/ 规则会把它们挡掉）
+!docs/deliverables/dist/
+!docs/deliverables/dist/**
