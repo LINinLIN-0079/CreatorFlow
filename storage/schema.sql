@@ -7,7 +7,7 @@
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 -- ── 项目 ────────────────────────────────────────────────────────────────
 CREATE TABLE project (
@@ -33,7 +33,7 @@ CREATE TABLE source_document (
   title TEXT NOT NULL CHECK (length(trim(title)) > 0),
   content TEXT NOT NULL,
   source_type TEXT NOT NULL DEFAULT 'user_provided'
-    CHECK (source_type IN ('user_provided', 'other')),
+    CHECK (source_type IN ('user_provided', 'image_analysis', 'web_search', 'other')),
   is_demo_data INTEGER NOT NULL DEFAULT 0 CHECK (is_demo_data IN (0, 1)),
   created_at TEXT NOT NULL,
   PRIMARY KEY (project_id, source_id)

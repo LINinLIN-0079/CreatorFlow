@@ -21,6 +21,9 @@ REQUIRED_PYTHON = (3, 12)
 LLM_MODES = ("live", "mock", "replay")
 CASSETTE_MODES = ("replay", "record", "off")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+# 联网检索的服务形状。`none` = 关闭（默认）：不联网也能跑完整流程。
+# deepseek / tavily 用各自的请求体；custom 走"OpenAI 兼容的 /search"式 POST {query}。
+SEARCH_PROVIDERS = ("none", "deepseek", "tavily", "custom")
 _TRUE = {"1", "true", "yes", "on"}
 
 
@@ -123,6 +126,7 @@ class Settings:
     base_url: str
     api_key: str
     model: str
+    vision_model: str
     timeout_s: int
     max_attempts: int
     backoff_base_s: float
@@ -136,10 +140,26 @@ class Settings:
     db_path: Path
     export_dir: Path
     log_dir: Path
+    upload_dir: Path
     log_level: str
     debug: bool
 
+    # 联网检索（可选能力；默认关闭，关闭时一切走"粘贴/手填"的离线路径）
+    search_provider: str
+    search_endpoint: str
+    search_api_key: str
+    search_max_results: int
+
     # ── 派生属性 ─────────────────────────────────────────────
+    @property
+    def effective_vision_model(self) -> str:
+        """图片分析用的模型：没单独配就用主模型。"""
+        return self.vision_model or self.model
+
+    @property
+    def search_enabled(self) -> bool:
+        return self.search_provider != "none" and bool(self.search_endpoint)
+
     @property
     def llm_configured(self) -> bool:
         """live 模式所需的最小条件：有 key。"""
@@ -169,7 +189,7 @@ class Settings:
 
     def ensure_dirs(self) -> None:
         """创建运行期目录。数据目录缺失是最常见的启动失败原因，这里一次性兜住。"""
-        for directory in (self.db_path.parent, self.export_dir, self.log_dir):
+        for directory in (self.db_path.parent, self.export_dir, self.log_dir, self.upload_dir):
             directory.mkdir(parents=True, exist_ok=True)
 
 
@@ -192,6 +212,7 @@ def load_settings(dotenv: Path | str | None = None) -> Settings:
         base_url=_get("LLM_BASE_URL", "https://api.deepseek.com/v1").rstrip("/"),
         api_key=_get("LLM_API_KEY"),
         model=_get("LLM_MODEL", "deepseek-chat"),
+        vision_model=_get("VISION_MODEL"),
         timeout_s=_int("LLM_TIMEOUT_S", 30),
         max_attempts=_int("LLM_MAX_ATTEMPTS", 3),
         backoff_base_s=_float("LLM_BACKOFF_BASE_S", 0.8),
@@ -203,6 +224,11 @@ def load_settings(dotenv: Path | str | None = None) -> Settings:
         db_path=_path("DB_PATH", "data/creatorflow.db"),
         export_dir=_path("EXPORT_DIR", "exports"),
         log_dir=_path("LOG_DIR", "logs"),
+        upload_dir=_path("UPLOAD_DIR", "data/uploads"),
         log_level=_choice("LOG_LEVEL", "INFO", LOG_LEVELS),
         debug=_bool("DEBUG", False),
+        search_provider=_choice("SEARCH_PROVIDER", "none", SEARCH_PROVIDERS),
+        search_endpoint=_get("SEARCH_ENDPOINT"),
+        search_api_key=_get("SEARCH_API_KEY"),
+        search_max_results=_int("SEARCH_MAX_RESULTS", 5),
     )

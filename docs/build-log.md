@@ -500,3 +500,48 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 2. **widget 只在被渲染的那一轮活着**：放进 expander / 条件分支里，收起就没了；关键状态要另存一份在 session_state。
 3. **CDP 点长侧栏先 `scrollIntoView`**：按钮在折叠线以下时，坐标点击会落到别处（本次曾误点到桌面）。
 4. **AppTest 能复现"提交时机"类 bug**：把假 probe 塞进去，断言"后端收到的 key"，比截图可靠。
+
+---
+
+## P5 补记三 · 模型可切换、图片读图、联网检索（用户第 1 条反馈的落地）
+
+用户口径（2026-10-29）：「deepseekV4.1flash 就是视觉模型，因此模型连接栏需要可切换模型的功能；deepseek 的搜索功能也上线了」。
+
+### 做了什么
+
+| 能力 | 落点 | 关键约束 |
+| --- | --- | --- |
+| 主模型可切换 | 侧栏「主模型（生成用）」selectbox：选项 = `GET {base_url}/models` 拉到的真实清单 + 预设 + 当前值；选「自定义…」出现手填框 | **不硬编码模型 id**：哪个模型叫什么由服务商决定，本项目只负责拉取与兜底 |
+| 视觉模型单独指定 | 「视觉模型（读图用）」selectbox，默认「跟随主模型」 | 读图与生成可以不同模型（`Settings.effective_vision_model`） |
+| 图片 → 资料 | ① 页「🖼 导入图片（AI 读图成资料）」：上传 → 视觉模型转录 → **人核对/可改** → 确认入库 | 入库 `source_type = image_analysis`；提示词只允许写"图上可见的内容"，看不清必须写「看不清」 |
+| 联网检索 → 候选资料 | ① 页「🔎 联网检索候选资料」：关键词 → 检索 → 候选逐条勾选 → 入库 | 入库 `source_type = web_search`，正文带出处 URL；**没勾的只是看过**，不冒充市场研究 |
+| 检索服务配置 | 「检索服务」下拉（关闭 / DeepSeek / Tavily / 自定义端点）+ 端点输入 | 默认**关闭**；关闭时界面给"粘贴资料"的替代路径，流程照样跑完 |
+
+### 动到的底层
+
+- `core/enums.py`：`SourceType` 新增 `image_analysis`、`web_search`。
+- `storage/schema.sql`：`source_document.source_type` 的 CHECK 放宽为四值，`user_version` 1 → 2。
+- `storage/database.py`：新增 `_migrate_v1_to_v2()`——SQLite 改不了 CHECK，只能「建新表 → 搬数据 → 换名」；迁移期间关 FK，搬完用 `PRAGMA foreign_key_check` 复核，有孤儿就整体回滚。新表结构用 `_table_ddl()` 从 `schema.sql` 里抠出来，**不另写一份**，避免两边漂移。
+- `config/settings.py`：新增 `vision_model`、`search_provider`/`search_endpoint`/`search_api_key`/`search_max_results`、`upload_dir`；`search_enabled` 与 `effective_vision_model` 两个派生属性。
+- `services/vision_service.py`：OpenAI 兼容 multimodal（base64 data URL），错误全部翻译成中文动作（404 → "换成支持图片的模型"、空内容 → "该模型可能不支持图片"、无 key → "去模型连接里填"）。
+- `services/search_service.py`：三种服务形状（tavily 把 key 放 body、deepseek/custom 用 Bearer），结果解析对 `results`/`data`/`items`/`organic_results` 都兼容；解析不出结果时给的是"换关键词或换服务"而不是假装成功。
+- `ui/connection.py`：面板加两个模型下拉 + 检索配置 + 「刷新模型」按钮（拉清单成功会 `st.rerun()`，否则下拉框的选项还是旧的）。
+
+### 测试
+
+- `tests/test_vision_service.py`（11 条）：data URL 形状与 Authorization、跟随主模型、离线拒绝、超限/空文件、404/401/空内容/网络异常的中文文案、错误里不带明文 key、标题猜测。
+- `tests/test_search_service.py`（12 条）：关闭时的开启指引、deepseek 与 tavily 两种请求体、解析变体、`max_results` 截断、401/404/非 JSON/空关键词/网络/超时、custom 端点同形状。
+- `tests/test_sources_panels.py`（6 条）：① 页两个入口都在、检索关闭时给粘贴兜底、读图后核对并入库（`source_type=image_analysis`）、勾选候选按勾选数量入库（`web_search` + 出处）、新配置默认值。
+- 全量：**202 passed**（原 173 + 29）；`--cov=.` → TOTAL **85.1%**（vision 90.5% / search 95.2%）。
+
+### 仍然没验的（必须由人用真 key 走一遍）
+
+1. **真实的模型清单**：`GET /models` 在这个服务商上返回什么 id，我无从得知（本机没有可用 key）。面板会把返回的 id 直接排序进下拉；拉不到就落回预设 + 手填。
+2. **哪个模型真的吃图片**：读图走的是 OpenAI 兼容的 `image_url` 形式。如果服务商要求别的字段（例如 `image_base64`），会返回 4xx/空内容——界面会明确说"该模型可能不支持图片"，此时把「视觉模型」换成 Flash 系列即可。
+3. **检索端点**：DeepSeek 检索的默认地址我按 `{base_url}/search` 猜了一版（`DEFAULT_ENDPOINTS`）；若 404，请把控制台给的真实检索路径填进「检索端点」，形状是 `{"query": ..., "max_results": ...}` + `Authorization: Bearer`。
+
+### 教训
+
+1. **"能切换模型"必须是拉清单，不是写死几个名字**：写死的那一刻就注定了用户手里的新模型用不上。
+2. **CHECK 约束的迁移要一次做对**：SQLite 只能重建表，所以迁移函数必须复制数据 + 复核外键，且新表 DDL 从 schema.sql 抠出来，别手抄。
+3. **新入口要提供"关闭时也能用"的路径**：检索默认 `none`，界面就说"粘贴资料照样跑"——否则没配 API 的人会以为功能坏了。

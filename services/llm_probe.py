@@ -20,7 +20,7 @@ from config.logging_conf import redact
 from config.settings import Settings
 from core.enums import ERROR_HINTS_ZH, LlmErrorClass
 
-__all__ = ["ProbeResult", "mask_key", "probe_connection"]
+__all__ = ["ProbeResult", "list_models", "mask_key", "probe_connection"]
 
 PROBE_TIMEOUT_S = 10.0
 PROBE_MAX_TOKENS = 8
@@ -173,3 +173,60 @@ def probe_connection(
         http_status=status,
         latency_ms=latency,
     )
+
+
+def list_models(
+    settings: Settings,
+    *,
+    timeout_s: float = PROBE_TIMEOUT_S,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[list[str], str]:
+    """拉取服务商的模型清单（`GET {base_url}/models`）。
+
+    为什么必须"拉"而不是写死：模型 id 由服务商决定，本项目不能假设
+    `deepseek-chat` 之外还有谁、叫什么名（视觉模型尤其如此）。
+    面板把这份清单做成下拉，用户就能直接切换；拉不到时退回手填。
+
+    返回 `(模型 id 列表, 说明)`。说明为空表示成功；非空是给人看的中文原因。
+    这里**故意不抛异常**：拉清单失败不该阻断使用，手填仍可用。
+    """
+    if not settings.api_key:
+        return [], "还没有密钥：填入后可以拉取模型列表；也可以直接手填模型名。"
+    url = settings.base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {settings.api_key}"}
+    try:
+        with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
+            resp = client.get(url, headers=headers)
+    except httpx.TimeoutException:
+        return [], "拉取模型列表超时；可以直接手填模型名。"
+    except httpx.HTTPError as exc:
+        return [], f"拉取模型列表失败（{type(exc).__name__}）；可以直接手填模型名。"
+
+    if resp.status_code != 200:
+        hint = "该服务不提供 /models 接口" if resp.status_code == 404 else f"HTTP {resp.status_code}"
+        return [], f"拉取模型列表失败（{hint}）；可以直接手填模型名。"
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return [], "模型列表不是合法 JSON；可以直接手填模型名。"
+
+    items = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        return [], "模型列表格式不认识（不是 OpenAI 的 data 数组）；可以直接手填模型名。"
+
+    ids: list[str] = []
+    for item in items:
+        if isinstance(item, str):
+            ids.append(item)
+        elif isinstance(item, dict):
+            value = item.get("id") or item.get("name")
+            if isinstance(value, str) and value.strip():
+                ids.append(value.strip())
+    # 去重但保留服务商给的顺序（通常新模型在前）。
+    seen: set[str] = set()
+    unique = [x for x in ids if not (x in seen or seen.add(x))]
+    if not unique:
+        return [], "模型列表是空的；可以直接手填模型名。"
+    return unique, ""
+

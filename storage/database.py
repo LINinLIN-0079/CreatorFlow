@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 TABLE_NAMES = (
     "project",
     "source_document",
@@ -74,10 +74,72 @@ def init_db(db_path: Path | str) -> int:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version >= SCHEMA_VERSION:
             return version
+        if version == 1:
+            # 老库只差 source_document 的 CHECK（新增 image_analysis / web_search）。
+            # 单独升级而不是重跑 schema.sql：`CREATE TABLE IF NOT EXISTS` 不会改已存在的表。
+            _migrate_v1_to_v2(conn)
+            return int(conn.execute("PRAGMA user_version").fetchone()[0])
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
     finally:
         conn.close()
+
+
+def _table_ddl(table: str, new_name: str) -> str:
+    """从 schema.sql 里抠出某张表的建表语句，并把表名换掉。
+
+    这样迁移用的新表结构与正式 schema 永远一致，不会各写一份而漂移。
+    """
+    text = SCHEMA_PATH.read_text(encoding="utf-8")
+    marker = f"CREATE TABLE {table} ("
+    start = text.index(marker)
+    depth = 0
+    end = -1
+    index = start + len(marker) - 1  # 指向那个 "("
+    while index < len(text):
+        char = text[index]
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                end = text.index(";", index) + 1
+                break
+        index += 1
+    if end < 0:  # pragma: no cover - schema.sql 结构损坏才会走到
+        raise RuntimeError(f"schema.sql 里找不到完整的 {table} 建表语句")
+    return text[start:end].replace(marker, f"CREATE TABLE {new_name} (", 1)
+
+
+def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    """重建 source_document 表以放宽 CHECK，并保留全部已有资料。
+
+    SQLite 改不了 CHECK 约束，只能"建新表 → 搬数据 → 换名"。
+    期间 foreign_keys 必须关掉（否则 DROP 会被 claim_source 的外键拦住），
+    搬完再用 `PRAGMA foreign_key_check` 复核一遍，有孤儿就整体回滚。
+    """
+    columns = "project_id, source_id, title, content, source_type, is_demo_data, created_at"
+    temp = "source_document_migrating"
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(f"DROP TABLE IF EXISTS {temp}")
+        conn.execute(_table_ddl("source_document", temp))
+        conn.execute(
+            f"INSERT INTO {temp} ({columns}) SELECT {columns} FROM source_document"
+        )
+        conn.execute("DROP TABLE source_document")
+        conn.execute(f"ALTER TABLE {temp} RENAME TO source_document")
+        conn.execute("PRAGMA user_version = 2")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+    broken = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if broken:  # pragma: no cover - 正常数据不会走到
+        raise RuntimeError(f"迁移后发现 {len(broken)} 条外键失配，请从备份恢复数据库")
 
 
 def table_names(conn: sqlite3.Connection) -> list[str]:

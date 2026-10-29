@@ -71,6 +71,10 @@ class Stage(StrEnum):
 
 class SourceType(StrEnum):
     user_provided = "user_provided"
+    # 由视觉模型从图片里转录出来的资料；内容需要人工核对后再引用。
+    image_analysis = "image_analysis"
+    # 联网检索后由人勾选入库的候选资料；正文里带出处链接。
+    web_search = "web_search"
     other = "other"
 
 

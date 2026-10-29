@@ -6,12 +6,16 @@
 
 from __future__ import annotations
 
+import re
+
 import streamlit as st
 
 from config.settings import Settings
 from core.enums import ProjectType
 from core.ids import new_id, utcnow
 from core.schemas import Project, SourceDocument
+from services.search_service import SearchError, SearchHit, search_web
+from services.vision_service import VisionError, analyze_image, guess_title
 from ui.common import footer, page_header, mode_banner
 from ui.runtime import (
     examples,
@@ -29,6 +33,34 @@ TYPE_LABEL = {
     ProjectType.cultural_product: "文创 · 产品/联名",
     ProjectType.other: "其他",
 }
+
+SESSION_IMAGE = "cf_image_result"
+SESSION_SEARCH = "cf_search_hits"
+
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _next_source_id(repo, project_id: str) -> str:
+    """按项目内现有编号推一个下一个（S1 → S2 …）。人仍然可以改。"""
+    used = {sid.upper() for sid in repo.source_ids(project_id)}
+    n = 1
+    while f"S{n}" in used:
+        n += 1
+    return f"S{n}"
+
+
+def _add_source(repo, project_id: str, *, source_id: str, title: str, content: str, source_type: str) -> None:
+    repo.add_source(
+        SourceDocument(
+            project_id=project_id,
+            source_id=source_id.strip(),
+            title=title.strip(),
+            content=content.strip(),
+            source_type=source_type,
+            is_demo_data=False,
+            created_at=utcnow(),
+        )
+    )
 
 
 def _project_form(settings: Settings, repo) -> None:
@@ -110,7 +142,161 @@ def _source_form(repo, project_id: str) -> None:
     st.rerun()
 
 
-def _render_project(repo, project) -> None:
+def _image_panel(settings: Settings, repo, project_id: str) -> None:
+    """导入图片 → 视觉模型转录 → 人确认后入库。
+
+    为什么要"确认"这一步：读图会看错（反光、字体小、手写）。系统能做的就是
+    把它读到的**原文**摆出来让人核对，核对过才算资料——这与"事实必须由人确认"
+    是同一条原则，只是发生在更早的一环。
+    """
+    st.caption(
+        "把包装标签、价格牌、活动海报、手写笔记拍下来就能变成资料。"
+        "识别由**视觉模型**完成（左侧「模型连接」里可选模型），识别结果**必须你核对过**才入库。"
+    )
+    upload = st.file_uploader(
+        "选择一张图片（png / jpg / webp，≤5 MB）",
+        type=("png", "jpg", "jpeg", "webp"),
+        key="cf_image_upload",
+    )
+    note = st.text_input(
+        "补充说明（可选）",
+        key="cf_image_note",
+        placeholder="例如：这是门店价签，只看价格和规格",
+    )
+
+    col_a, col_b = st.columns([1, 2])
+    run = col_a.button("让 AI 读这张图", type="primary", disabled=upload is None, width="stretch")
+
+    if run and upload is not None:
+        name = _SAFE_NAME.sub("_", upload.name)[:80] or "upload.png"
+        target = settings.upload_dir / f"{new_id('source')}_{name}"
+        settings.upload_dir.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(upload.getbuffer())
+        with st.spinner("正在读图…（首次调用可能要十几秒）"):
+            try:
+                analysis = analyze_image(settings, image_path=target, note=note)
+            except VisionError as exc:
+                st.session_state[SESSION_IMAGE] = None
+                st.error(exc.message_zh)
+            else:
+                st.session_state[SESSION_IMAGE] = {
+                    "project_id": project_id,
+                    "filename": upload.name,
+                    "model": analysis.model,
+                    "latency_ms": analysis.latency_ms,
+                    "text": analysis.text,
+                }
+
+    result = st.session_state.get(SESSION_IMAGE)
+    if not result or result.get("project_id") != project_id:
+        return
+
+    st.success(
+        f"读完了（模型 `{result['model']}`，{result['latency_ms']} ms）。下面是它看到的内容，请你核对。"
+    )
+    source_id = st.text_input("资料编号", value=_next_source_id(repo, project_id), key="cf_image_sid")
+    title = st.text_input("资料标题", value=guess_title(result["filename"]), key="cf_image_title")
+    content = st.text_area("识别结果（可改，改完才是你认的版本）", value=result["text"], height=260, key="cf_image_text")
+    if st.button("确认入库", type="primary", key="cf_image_commit"):
+        if not content.strip():
+            st.error("内容不能为空")
+        else:
+            try:
+                _add_source(
+                    repo,
+                    project_id,
+                    source_id=source_id,
+                    title=title or guess_title(result["filename"]),
+                    content=content,
+                    source_type="image_analysis",
+                )
+            except Exception as exc:  # noqa: BLE001 - 约束冲突等，直接告诉人
+                st.error(f"入库失败：{exc}")
+            else:
+                st.session_state[SESSION_IMAGE] = None
+                st.success(f"资料 {source_id} 已入库（来源类型：图片识别）")
+                st.rerun()
+
+
+def _search_panel(settings: Settings, repo, project_id: str) -> None:
+    """联网检索 → 候选列表 → 人勾选 → 入库。"""
+    if not settings.search_enabled:
+        st.caption(
+            "联网检索未开启。在左侧「模型连接 → 联网检索」里选服务并填端点即可。"
+            "**不开启也能继续**：用上方的『添加一条资料』把查到的内容粘贴进来，"
+            "效果一样，区别只是谁去点那次搜索。"
+        )
+    else:
+        st.caption(
+            f"检索服务：`{settings.search_provider}`。返回的是**候选**，勾选哪些由你决定——"
+            "系统不会拿检索结果冒充「市场研究」。"
+        )
+        query = st.text_input("检索关键词", key="cf_search_query", placeholder="例如：淄博 琉璃 体验课 价格 2026")
+        if st.button("检索", type="primary", key="cf_search_run", disabled=not query.strip()):
+            with st.spinner("正在检索…"):
+                try:
+                    outcome = search_web(settings, query)
+                except SearchError as exc:
+                    st.session_state[SESSION_SEARCH] = None
+                    st.error(exc.message_zh)
+                else:
+                    st.session_state[SESSION_SEARCH] = {
+                        "project_id": project_id,
+                        "query": query,
+                        "hits": outcome.hits,
+                        "note": outcome.note,
+                        "latency_ms": outcome.latency_ms,
+                    }
+                    if not outcome.hits:
+                        st.warning(outcome.note or "没有检索到结果。")
+
+    # 候选列表独立于上面那块渲染：会话里已有候选时（例如刚检索完、或从别处载入），
+    # 即使此刻检索是关闭的，也应让人把已选中的东西入库完。
+    stored = st.session_state.get(SESSION_SEARCH)
+    if not stored or stored.get("project_id") != project_id or not stored.get("hits"):
+        return
+
+    hits: tuple[SearchHit, ...] = stored["hits"]
+    st.markdown(f"**{len(hits)} 条候选**（{stored['latency_ms']} ms）——勾选后点下方按钮入库：")
+    checks: list[tuple[int, bool]] = []
+    for index, hit in enumerate(hits):
+        checked = st.checkbox(f"{index + 1}. {hit.title or hit.url}", key=f"cf_hit_{project_id}_{index}")
+        if hit.snippet:
+            st.caption(hit.snippet[:300] + ("…" if len(hit.snippet) > 300 else ""))
+        if hit.url:
+            st.caption(f"来源：{hit.url}")
+        checks.append((index, checked))
+
+    if st.button("把勾选的加入资料", key="cf_search_commit"):
+        selected = [hits[i] for i, ok in checks if ok]
+        if not selected:
+            st.warning("一条都没勾选。")
+            return
+        base = _next_source_id(repo, project_id)
+        start = int(base[1:]) if base[1:].isdigit() else 1
+        added = 0
+        for offset, hit in enumerate(selected):
+            sid = f"S{start + offset}"
+            try:
+                _add_source(
+                    repo,
+                    project_id,
+                    source_id=sid,
+                    title=hit.title or f"检索结果 {sid}",
+                    content=hit.as_source_text(),
+                    source_type="web_search",
+                )
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"资料 {sid} 入库失败：{exc}")
+                break
+            added += 1
+        if added:
+            st.session_state[SESSION_SEARCH] = None
+            st.success(f"已入库 {added} 条检索资料（来源类型：联网检索）")
+            st.rerun()
+
+
+def _render_project(repo, project, settings: Settings) -> None:
     st.subheader(f"当前项目：{project.name}")
     st.caption(
         f"{TYPE_LABEL.get(project.project_type, project.project_type)} · "
@@ -155,6 +341,12 @@ def _render_project(repo, project) -> None:
     with st.expander("＋ 添加一条资料", expanded=not sources):
         _source_form(repo, project.id)
 
+    with st.expander("🖼 导入图片（AI 读图成资料）", expanded=False):
+        _image_panel(settings, repo, project.id)
+
+    with st.expander("🔎 联网检索候选资料（勾选后入库）", expanded=False):
+        _search_panel(settings, repo, project.id)
+
     if any(s.is_demo_data for s in sources):
         st.caption(
             "⚠️ 本项目含演示资料（虚构）。正式对外展示前请替换为真实资料，"
@@ -184,7 +376,7 @@ def render(settings: Settings) -> None:
         if choice != current:
             set_selected_project(choice)
             st.rerun()
-        _render_project(repo, repo.get_project(choice))
+        _render_project(repo, repo.get_project(choice), settings)
     else:
         st.info("还没有项目。可以从下面三个演示示例开始，也可以新建一个空白项目。")
 

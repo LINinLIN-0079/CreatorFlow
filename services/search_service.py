@@ -1,0 +1,178 @@
+"""联网检索 → 候选资料：让模型之外的一步"查资料"留在人的掌控里。
+
+为什么不是一个"自动联网"的开关：
+需求书 §4 明确写着「不做用实时抓取的数据冒充市场研究」。所以这里的定位是
+**检索助手**：用户给关键词，服务商返回候选（标题/摘要/链接），人逐条勾选，
+选中的才入库成为可引用的资料（`source_type = web_search`）。没勾的只是看过。
+
+三种服务形状（`CREATORFLOW_SEARCH_PROVIDER`）：
+- `tavily`：`POST {endpoint}`，body 里带 `api_key`（官方形状）；
+- `deepseek`：`POST {endpoint}`，`Authorization: Bearer` + `{"query","max_results"}`；
+- `custom`：同上，用于任何自建/网关的检索接口；
+- `none`（默认）：关闭。关闭时界面只给"自己粘贴一段资料"，一切仍能跑完。
+
+分层：本文件属于 `services/`，不 import `streamlit`；`transport` 只为测试注入。
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from config.logging_conf import redact
+from config.settings import Settings
+
+__all__ = [
+    "DEFAULT_ENDPOINTS",
+    "SearchError",
+    "SearchHit",
+    "SearchOutcome",
+    "search_web",
+]
+
+DEFAULT_ENDPOINTS = {
+    "tavily": "https://api.tavily.com/search",
+    "deepseek": "https://api.deepseek.com/v1/search",
+}
+SEARCH_TIMEOUT_S = 30.0
+
+
+class SearchError(RuntimeError):
+    """检索失败；`message_zh` 可直接显示。"""
+
+    def __init__(self, message_zh: str) -> None:
+        super().__init__(message_zh)
+        self.message_zh = message_zh
+
+
+@dataclass(frozen=True, slots=True)
+class SearchHit:
+    """一条候选资料。`snippet` 是服务商给的摘要，可能为空。"""
+
+    title: str
+    url: str
+    snippet: str = ""
+
+    def as_source_text(self) -> str:
+        """入库时的资料正文：摘要 + 出处。让"这条资料的来源"在正文里也看得见。"""
+        parts = [self.snippet.strip()] if self.snippet.strip() else []
+        parts.append(f"（检索结果出处：{self.url}）" if self.url else "（检索结果，未提供链接）")
+        return "\n\n".join(parts)
+
+
+@dataclass(frozen=True, slots=True)
+class SearchOutcome:
+    hits: tuple[SearchHit, ...]
+    provider: str
+    latency_ms: int
+    note: str = ""
+
+
+def _endpoint(settings: Settings) -> str:
+    return (settings.search_endpoint or DEFAULT_ENDPOINTS.get(settings.search_provider, "")).strip()
+
+
+def _parse_hits(payload: Any, limit: int) -> tuple[SearchHit, ...]:
+    """把各家形状归一成 `SearchHit`。认不出就返回空——由调用方给出"没有结果"。"""
+    items: list[Any] = []
+    if isinstance(payload, dict):
+        for key in ("results", "data", "items", "organic_results", "documents"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                items = value
+                break
+    elif isinstance(payload, list):
+        items = payload
+
+    hits: list[SearchHit] = []
+    for item in items:
+        if isinstance(item, str):
+            hits.append(SearchHit(title=item[:120], url=""))
+        elif isinstance(item, dict):
+            title = item.get("title") or item.get("name") or item.get("heading") or ""
+            url = item.get("url") or item.get("link") or item.get("href") or ""
+            snippet = (
+                item.get("snippet")
+                or item.get("content")
+                or item.get("description")
+                or item.get("text")
+                or ""
+            )
+            if not (title or snippet):
+                continue
+            hits.append(
+                SearchHit(
+                    title=str(title).strip()[:200],
+                    url=str(url).strip()[:500],
+                    snippet=str(snippet).strip()[:1500],
+                )
+            )
+        if len(hits) >= limit:
+            break
+    return tuple(hits)
+
+
+def search_web(
+    settings: Settings,
+    query: str,
+    *,
+    max_results: int | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout_s: float = SEARCH_TIMEOUT_S,
+) -> SearchOutcome:
+    """发一次检索请求。关闭时抛 `SearchError`，让界面去引导"粘贴兜底"。"""
+    text = query.strip()
+    if not text:
+        raise SearchError("请先填写检索关键词。")
+    if settings.search_provider == "none":
+        raise SearchError(
+            "联网检索未开启：在侧栏「模型连接 → 联网检索」里选一个服务并填写端点，"
+            "或者直接用下面的『粘贴一段资料』。"
+        )
+    endpoint = _endpoint(settings)
+    if not endpoint:
+        raise SearchError("检索端点为空：请在「联网检索」里填写接口地址。")
+
+    limit = max_results or settings.search_max_results
+    limit = max(1, min(int(limit), 10))
+    key = settings.search_api_key or settings.api_key
+
+    if settings.search_provider == "tavily":
+        body: dict[str, Any] = {"api_key": key, "query": text, "max_results": limit}
+        headers = {"Content-Type": "application/json"}
+    else:
+        body = {"query": text, "max_results": limit}
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+        }
+
+    started = time.perf_counter()
+    try:
+        with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
+            resp = client.post(endpoint, json=body, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise SearchError(f"检索超时（>{timeout_s:.0f}s）：稍后重试或换一个端点。") from exc
+    except httpx.HTTPError as exc:
+        raise SearchError(redact(f"无法连接检索端点（{type(exc).__name__}）。", key)) from exc
+
+    latency = int((time.perf_counter() - started) * 1000)
+    if resp.status_code != 200:
+        detail = redact(resp.text[:300], key)
+        if resp.status_code in (401, 403):
+            raise SearchError(f"检索服务拒绝了这个密钥（HTTP {resp.status_code}）。")
+        if resp.status_code == 404:
+            raise SearchError(f"检索端点不存在（HTTP 404）：{endpoint}。请确认服务与路径。")
+        raise SearchError(f"检索失败（HTTP {resp.status_code}）：{detail}")
+
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise SearchError("检索返回的不是 JSON：多为端点填错（可能填成了网页地址）。") from exc
+
+    hits = _parse_hits(payload, limit)
+    note = "" if hits else "服务返回了 200，但没有解析出结果；可以换关键词或换服务。"
+    return SearchOutcome(hits=hits, provider=settings.search_provider, latency_ms=latency, note=note)
