@@ -34,7 +34,8 @@ for /f "usebackq delims=" %%p in (`"%PY%" scripts\pick_port.py`) do set "PORT=%%
 if not defined PORT set "PORT=8501"
 
 echo [*] Starting on http://localhost:!PORT!
-echo     A browser tab will open in a few seconds.
+echo     A separate browser window will open in a few seconds (translation disabled).
+echo     If your browser still offers to translate the page, choose 'Never translate'.
 echo     Close this window to stop CreatorFlow.
 echo.
 rem 4) 后台等健康检查通过再开浏览器（headless=true 不会自己开，见 scripts/open_browser.py）

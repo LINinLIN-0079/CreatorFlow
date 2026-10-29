@@ -933,3 +933,21 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 证据：`tests/test_retry_policy.py` 11 条覆盖首次成功/首次失败二次成功/连续失败到上限/配置错误不重试/无效来源不替换/截断放宽/超时重试/日志不含密钥；`scripts/retry_report.py` 用同一故障模型跑 300 轮，重试前 65.7% → 重试后 99.0%（**模拟故障下的实测**，真实 API 未验证）。
 
 教训（第 13 条）：**"重试"不是把同一句话再问一遍**。要么改条件（放宽上限），要么改内容（带原因），否则只是把同样的失败重复两次。
+
+### P5 补记二十二 · 双击 start.bat 不再落到"会翻译的浏览器"
+
+用户反馈：`start.bat` 打开的是默认浏览器，浏览器弹出「翻译 英语 页面?」，点了之后页面坏掉、模型连接面板用不了。
+
+根因链条：Streamlit 的页面骨架写死 `<html lang="en">` → 中文 Chrome/Edge 判定"英文页" → 自动翻译 → 浏览器替换 DOM → Streamlit 重渲染按旧节点 `removeChild` → 面板失灵。页面里那点 `lang=zh-CN` + `notranslate` 提示来得太晚，救不了已经点过翻译的场景。
+
+改法（`scripts/open_browser.py` 重写）：
+- 不再 `webbrowser.open`，改为**优先用 Chrome / Edge 起 app 窗口**：`--app=<url> --lang=zh-CN`；
+- 显式关掉翻译与首启弹窗：`--disable-features=Translate,TranslateUI,msEdgeTranslate,EdgeTranslate,msEdgeSyncPromoUI,msEdgeFirstRunExperience`，加 `--disable-sync --no-first-run --no-default-browser-check`；
+- 独立配置目录 `data/browser-profile`（随包搬走、不污染用户浏览器）；
+- 找不到 Chromium 浏览器或启动失败时，退回 `webbrowser.open`，并由 README 告知"选『不翻译此网站』"。
+
+实测：`python scripts/open_browser.py 8501` → 进程命令行含全部上述开关；用 `--remote-debugging-port=9223` 复核该窗口标题为「CreatorFlow · AI 传播工作台」、URL 为 `http://127.0.0.1:8501/`。
+
+测试：`tests/test_open_browser.py` 5 条（app 窗口 + 关翻译 + 独立配置 + 配置目录在包内 + 两种回退路径）。全量 **302 passed**。
+
+教训（第 14 条）：**"能打开"和"打开得对"是两件事**。默认浏览器不是我们能控制的执行环境——要么显式指定带参数的启动方式，要么接受它随时会改你的页面。

@@ -8,6 +8,16 @@
 
 ---
 
+
+### 双击 start.bat 之后发生什么
+
+1. 选一个空闲端口（8501，被占用就顺延到 8510）；
+2. 用**独立的浏览器窗口**打开页面（Chrome / Edge 的 app 模式，独立的 `data/browser-profile` 配置）；
+3. 这个窗口**关掉了网页翻译**、同步与首启弹窗，所以不会出现「翻译 英语 页面?」把页面 DOM 换掉的问题
+   （那是 Streamlit 骨架 `lang="en"` + 浏览器自动翻译导致的 `removeChild` 报错）。
+
+如果机器上没有 Chrome/Edge，会退回系统默认浏览器；此时若弹出翻译提示，请选择「不翻译此网站 / Never translate」。
+
 ## 1. 三步启动
 
 ```powershell

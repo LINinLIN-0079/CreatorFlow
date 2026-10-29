@@ -1,4 +1,4 @@
-"""等 Streamlit 真的起来了，再打开浏览器（start.bat 拉起的后台小工具）。
+"""等 Streamlit 真的起来了，再用**独立浏览器窗口**打开页面（start.bat 拉起的后台小工具）。
 
 为什么需要它：
 - `streamlit run` 在**没有 credentials 文件**的机器上会先问邮箱（Welcome to Streamlit!），
@@ -7,21 +7,79 @@
 - 一启动就 `start http://localhost:8501` 常常打开"无法访问"，因为服务还没 listen；
   这里轮询 /_stcore/health，最多等 40 秒，等到 200 才打开。
 
+为什么不能直接 `webbrowser.open`：
+- Streamlit 的页面骨架是 `<html lang="en">`，Edge/Chrome 会判定这是英文页面，
+  自动弹出「翻译 英语 页面?」。用户一点翻译，浏览器就把 DOM 换成译文，
+  Streamlit 再重渲染时按旧引用删除节点 → `NotFoundError: removeChild`，
+  连接面板与生成按钮随之失灵。
+- 所以这里优先用 Chrome/Edge 起一个**独立配置的 app 窗口**，并显式关掉翻译功能：
+  既不弹翻译气泡，也不污染用户自己的浏览器配置。没有可用的 Chromium 浏览器时，
+  才退回系统默认浏览器（此时靠页面里的 lang=zh-CN + notranslate 兜底）。
+
 用法（由 start.bat 调用，失败也不影响主流程）：
     python scripts/open_browser.py 8501
 """
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import time
 import urllib.request
 import webbrowser
+from pathlib import Path
 
 HEALTH = "http://127.0.0.1:{port}/_stcore/health"
-PAGE = "http://localhost:{port}"
+PAGE = "http://127.0.0.1:{port}"
 TIMEOUT_S = 40.0
 INTERVAL_S = 0.5
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILE_DIR = ROOT / "data" / "browser-profile"
+
+# 关掉一切会"改页面"的东西：翻译、同步首启弹窗。Edge 与 Chrome 的开关名不同，全都带上。
+DISABLE_FEATURES = (
+    "Translate",
+    "TranslateUI",
+    "msEdgeTranslate",
+    "EdgeTranslate",
+    "msEdgeSyncPromoUI",
+    "msEdgeFirstRunExperience",
+)
+
+
+def find_browser() -> str | None:
+    """按顺序找 Chrome / Edge 的可执行文件；找不到返回 None。"""
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(pf86) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(local) / "Google" / "Chrome" / "Application" / "chrome.exe",
+        Path(pf86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def build_command(exe: str, url: str, profile_dir: Path) -> list[str]:
+    """给 Chromium 系浏览器用的启动参数：app 窗口 + 中文 + 关翻译 + 独立配置。"""
+    return [
+        exe,
+        f"--app={url}",
+        "--lang=zh-CN",
+        f"--disable-features={','.join(DISABLE_FEATURES)}",
+        "--disable-sync",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--window-size=1440,960",
+        f"--user-data-dir={profile_dir}",
+    ]
 
 
 def wait_ready(port: int, timeout_s: float = TIMEOUT_S) -> bool:
@@ -37,6 +95,26 @@ def wait_ready(port: int, timeout_s: float = TIMEOUT_S) -> bool:
     return False
 
 
+def open_page(port: int) -> str:
+    """打开页面，返回用的是什么方式（打印出来便于排查）。"""
+    url = PAGE.format(port=port)
+    exe = find_browser()
+    if exe:
+        try:
+            PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            subprocess.Popen(
+                build_command(exe, url, PROFILE_DIR),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            )
+            return f"app-window:{Path(exe).name}"
+        except OSError:
+            pass
+    webbrowser.open(url)
+    return "default-browser"
+
+
 def main(argv: list[str]) -> int:
     port = 8501
     if len(argv) > 1:
@@ -45,9 +123,9 @@ def main(argv: list[str]) -> int:
         except ValueError:
             return 2
     if not wait_ready(port):
-        # 没起来就悄悄退出：主窗口（start.bat）里会有 Streamlit 自己的报错
         return 1
-    webbrowser.open(PAGE.format(port=port))
+    mode = open_page(port)
+    print(f"[*] opened via {mode}")
     return 0
 
 
