@@ -2,7 +2,7 @@
 data/
 exports/
 logs/
-build/eval/
+build/
 *.db
 *.db-wal
 *.db-shm

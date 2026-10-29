@@ -23,5 +23,7 @@ package = false
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-addopts = "-q --strict-markers"
+# 只放"不该每次手打"的开关。不要再放 -q：它叠加命令行的 -q 会变成 -qq，
+# 连 "57 passed" 汇总行都不打印，等于给自己埋一条"看不出跑了多少条"的路。
+addopts = "--strict-markers"
 filterwarnings = ["ignore::DeprecationWarning"]

@@ -1,9 +1,0 @@
-P0: 仓库骨架与可启动环境（G0 通过）
-
-- pyproject.toml + uv.lock + requirements(-dev).txt：确定性依赖，Python 3.12
-- config/settings.py：冻结配置、.env 兜底、3.12 版本闸门、live 无 key 自动降级
-- config/logging_conf.py：JSONL 落盘 + 三处密钥脱敏 + GBK 控制台降级
-- app.py + 四页骨架：项目与资料 / 策略工作台 / 内容编辑与审核 / 导出与历史
-- tests：19 条通过（配置、分层 AST、无密钥启动、AppTest 真渲染冒烟）
-- scripts/phase_check.ps1：测试 + 无 .env 启动冒烟，一条命令收口
-- docs/build-log.md：P0 真实记录（含两个实际踩到的 bug）

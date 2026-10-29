@@ -30,3 +30,22 @@ def settings(clean_env: pytest.MonkeyPatch, tmp_path):
     clean_env.setenv("CREATORFLOW_EXPORT_DIR", str(tmp_path / "exports"))
     clean_env.setenv("CREATORFLOW_LOG_DIR", str(tmp_path / "logs"))
     return load_settings(dotenv="")
+
+
+@pytest.fixture()
+def repo(settings):
+    """建好表、指向 tmp_path 的 Repository。"""
+    from storage.repository import Repository
+
+    repository = Repository(settings.db_path)
+    repository.init()
+    return repository
+
+
+@pytest.fixture()
+def db_path(settings):
+    """裸库路径，供需要绕过仓库直写 SQL 的用例使用。"""
+    from storage import database
+
+    database.init_db(settings.db_path)
+    return settings.db_path

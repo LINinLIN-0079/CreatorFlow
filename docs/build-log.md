@@ -52,3 +52,57 @@
 | 解释器为 3.12.x | `3.12.13` | ✅ |
 
 **G0 通过（2026-10-29）**。下一阶段 P1：`storage/schema.sql`（10 表）+ `scripts/init_db.py`。
+
+---
+
+## P1 · 数据模型与数据访问层（2026-10-29）
+
+目标（06 §5 的 10-31~11-02 段）：10 张表落地、领域模型可校验、数据访问层可读写、
+示例数据可灌入，达 **G1**。
+
+### 命令与结果（真实执行）
+
+| 命令 | 结果 |
+|---|---|
+| `uv run python scripts/init_db.py --db build/p1_check.db` | `schema_version=1 表数量=10`，表名齐全 |
+| `uv run pytest -q` | **57 passed**（P0 的 19 条 + SCH 26 条 + STOR 12 条） |
+| `uv run pytest -q --cov=. --cov-report=term-missing` | TOTAL **86.8%**（schemas 99.2% / database 100% / repository 75.2%） |
+
+### 交付物
+
+| 文件 | 行数 | 说明 |
+|---|---|---|
+| `storage/schema.sql` | 180 | 10 表 + 10 索引；`PRAGMA journal_mode=WAL`、`foreign_keys=ON`、`user_version=1` |
+| `storage/database.py` | 87 | 连接工厂（`isolation_level=None`、Row、FK/WAL/busy_timeout）、`write_tx()` = `BEGIN IMMEDIATE`、幂等 `init_db()` |
+| `storage/repository.py` | 764 | 全部读写方法；`add_content_bundle()` 单事务写 内容+主张+来源链接+校验问题；`pending_claims()` 即 01 §5.2 的验收 SQL |
+| `core/enums.py` | 155 | 13 个 `StrEnum`；8 类 LLM 错误 + 01 的 14 类映射表；中文提示语 |
+| `core/ids.py` | 52 | `prj_/src_/stg_/cnt_/clm_/rev_/prm_/exp_/iss_` + 16 位 hex；UTC ↔ SQLite 文本时间 |
+| `core/schemas.py` | 323 | 10 个实体 Pydantic 模型（`extra="forbid"` + `frozen=True`），约束与 SQL 的 CHECK 一一对应 |
+| `scripts/init_db.py` | 42 | 手动建库工具，打印版本与表名 |
+| `tests/factories.py` | 198 | 造数工厂，默认值全部合法，便于用例聚焦单一约束 |
+| `tests/test_schemas.py` | 297 | SCH-01…SCH-26（含"枚举取值必须出现在 schema.sql 里"的交叉核对） |
+| `tests/test_storage.py` | 214 | STOR-01…STOR-12（CHECK/FK/UNIQUE/级联/迁移幂等） |
+
+### 三个坑
+
+1. **`min_length=1` 挡不住 `"  "`**：`Claim.text = "  "` 照样通过校验，而 SQL 侧
+   `length(trim(text)) > 0` 会拒绝。模型与库两套规则不一致时，症状会是"跑测试全绿、
+   一落库就 500"。补了 `_text_not_blank` 校验器，让模型层先拒绝。
+2. **`addopts = "-q ..."` 叠命令行 `-q` = `-qq`**：pytest 会连 `57 passed` 汇总行都不打
+   印，只剩一排点。看起来正常，实际是在给"虚报测试通过"留门。已把 `-q` 从 `addopts`
+   移除，命令行的 `-q` 保留。
+3. **读模型字段不能落库**：`Claim.candidate_source_ids / validated_source_ids` 由
+   `claim_source` 推导，库里没有这两列——写测试时若直接 `INSERT` 这两个字段会撞到
+   `no such column`。`_claim_from_row()` 负责回填，这也是"一个事实只有一处存储"的体现。
+
+### G1 判定
+
+| 判据 | 实测 | 结论 |
+|---|---|---|
+| 10 张表可创建，重复执行幂等 | `init_db` 两次调用均返回 1；表名集合相等 | ✅ |
+| 库层能自己拦住脏数据 | CHECK/FK/UNIQUE 三类各有用例触发 `IntegrityError` | ✅ |
+| 领域模型与 SQL 约束一致 | 枚举交叉核对 + 逐条 CHECK 对应用例 57 passed | ✅ |
+| 一张内容草稿一次原子写入 | `add_content_bundle` 单事务，STOR-08 验证 3 条主张 + 链接 + 问题同时可见 | ✅ |
+
+**G1 通过（2026-10-29）**。下一阶段 P2：`services/llm_client.py` 三模式
+（live/mock/replay）+ 提示词模块 + 生成流水线。
