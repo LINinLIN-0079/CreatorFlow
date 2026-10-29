@@ -86,8 +86,15 @@ def render(settings: Settings) -> None:
     sources = repo.list_sources(project_id)
     st.caption(f"当前项目：**{project.name}** · 资料 {len(sources)} 条")
 
-    latest = repo.latest_strategy(project_id)
-    left, right = st.columns([1, 3])
+    flash = st.session_state.pop("cf_strategy_flash", None)
+    if flash:
+        st.success(flash["text"])
+        st.caption(flash["detail"])
+
+    versions = repo.list_strategies(project_id)  # version DESC
+    latest = versions[0] if versions else None
+
+    left, right = st.columns([1, 2])
     with left:
         clicked = st.button(
             "生成新版本策略" if latest else "生成传播策略",
@@ -97,7 +104,7 @@ def render(settings: Settings) -> None:
         )
     with right:
         if latest:
-            st.caption(f"当前最新：v{latest.version} · 生成于 {latest.created_at:%m-%d %H:%M}")
+            st.caption(f"最新：v{latest.version} · 生成于 {latest.created_at:%m-%d %H:%M} · 共 {len(versions)} 版")
         else:
             st.caption("还没有策略。点左边生成第一版。")
 
@@ -110,23 +117,50 @@ def render(settings: Settings) -> None:
                 if exc.error_class:
                     st.caption(f"错误类型：`{exc.error_class}`")
                 st.stop()
-        st.success(f"已生成策略 v{run.strategy.version}")
-        st.caption(
-            f"模式 `{run.llm.mode}` · 提示词 `{run.llm.prompt_version}` · "
-            f"耗时 {run.llm.elapsed_ms} ms · 尝试 {len(run.llm.attempts)} 次"
-        )
-        latest = run.strategy
+        st.session_state["cf_strategy_flash"] = {
+            "text": f"已生成策略 v{run.strategy.version}",
+            "detail": (
+                f"模式 `{run.llm.mode}` · 提示词 `{run.llm.prompt_version}` · "
+                f"耗时 {run.llm.elapsed_ms} ms · 尝试 {len(run.llm.attempts)} 次"
+            ),
+        }
+        st.rerun()
 
     st.divider()
-    if latest is None:
+    if not versions:
         st.info("生成后会在这里看到目标、洞察、核心信息、内容支柱、渠道计划与执行清单。")
-    else:
-        _render_strategy(latest)
-        with st.expander("版本历史"):
-            for draft in repo.list_strategies(project_id):
-                st.markdown(
-                    f"- v{draft.version} · {draft.created_at:%Y-%m-%d %H:%M} · "
-                    f"{(draft.objective or '')[:40]}"
-                )
+        footer(settings, VERSION)
+        return
+
+    # 版本切换：只读旧版本，不覆盖、不删除。key 里带上版本数量，
+    # 新生成一版后自动回到最新版，而不是停在旧的选择上。
+    labels = [
+        f"v{d.version} · {d.created_at:%m-%d %H:%M}"
+        + ("（最新）" if d.version == latest.version else "")
+        for d in versions
+    ]
+    picked = st.selectbox(
+        "查看哪一版策略",
+        labels,
+        index=0,
+        key=f"cf_strategy_version_{project_id}_{len(versions)}",
+        help="历史版本只读；要改内容请用「生成新版本策略」再对比。",
+    )
+    shown = versions[labels.index(picked)]
+
+    if shown.version != latest.version:
+        st.caption(
+            f"正在查看历史版本 v{shown.version}（最新为 v{latest.version}）。"
+            "另外两个页面的「生成内容」默认引用最新一版策略。"
+        )
+    _render_strategy(shown)
+
+    with st.expander("版本历史（含目标首句，用于比对）"):
+        for draft in versions:
+            mark = " ← 正在查看" if draft.version == shown.version else ""
+            st.markdown(
+                f"- v{draft.version} · {draft.created_at:%Y-%m-%d %H:%M} · "
+                f"{(draft.objective or '')[:40]}{mark}"
+            )
 
     footer(settings, VERSION)

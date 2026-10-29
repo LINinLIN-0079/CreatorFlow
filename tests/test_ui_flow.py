@@ -15,6 +15,7 @@ from streamlit.testing.v1 import AppTest
 from config.settings import load_settings
 from core.enums import ContentType, ReviewStatus
 from services.content_service import generate_content
+from services.strategy_service import generate_strategy
 from services.example_service import load_example, load_into_repo
 from services.llm_factory import build_llm
 from storage.repository import Repository
@@ -120,3 +121,34 @@ def test_导出页点一下就能拿到文件(seeded, tmp_path):
     assert "待核实清单" in text
     assert repo.list_exports(project.id), "应写入导出记录"
 
+
+
+def test_策略页可以切换查看历史版本(seeded):
+    """用户反馈：生成过多版之后，页面上只能看到最新一版，没法回看旧版。"""
+    repo, project = seeded
+    settings = load_settings(dotenv="")
+    llm = build_llm(settings)
+    generate_strategy(project.id, repo=repo, llm=llm)
+    generate_strategy(project.id, repo=repo, llm=llm)
+    assert len(repo.list_strategies(project.id)) == 2
+
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    app.session_state["creatorflow_project_id"] = project.id
+    app.run()
+    app.sidebar.radio[0].set_value("② 策略工作台").run()
+
+    assert not app.exception, [e.value for e in app.exception]
+    selectors = [s for s in app.selectbox if "策略" in s.label]
+    assert selectors, "策略页应有版本选择器"
+    assert len(selectors[0].options) == 2, selectors[0].options
+    assert "最新" in selectors[0].options[0]
+
+    # 选旧的一版：页面要明确说"你在看历史版本"，而不是假装它就是最新的
+    selectors[0].set_value(selectors[0].options[1]).run()
+
+    assert not app.exception, [e.value for e in app.exception]
+    # 那句提示是 st.caption（说明性文字不占正文），所以要在 caption 里找
+    shown = " ".join(m.value for m in app.markdown) + " " + " ".join(c.value for c in app.caption)
+    assert "正在查看历史版本 v1" in shown, shown[:400]
+    assert "← 正在查看" in shown, "版本历史里应标出当前正在看的版本"

@@ -131,3 +131,73 @@ def test_缓存键里放的是指纹而不是密钥() -> None:
     assert key_fingerprint(API_KEY) == fp
     assert key_fingerprint(API_KEY + "x") != fp
     assert key_fingerprint("") == ""
+
+
+def test_填了密钥直接点测试连接时密钥真的提交到了后端(monkeypatch, tmp_path):
+    """用户反馈的原 bug：填了 key 点「测试连接」，界面却说「还没填密钥」。
+
+    根因是 `st.text_input` 的值只在回车/失焦时提交，普通按钮点下去时服务端
+    拿到的还是上一次的值。改成表单提交后，这条用例盯的就是「后端收到了 key」。
+    """
+    from services.llm_probe import ProbeResult
+
+    seen: dict[str, str] = {}
+
+    def fake_probe(settings, **_kwargs):
+        seen["api_key"] = settings.api_key
+        return ProbeResult(ok=True, mode="live", message_zh="连接成功：这是测试替身")
+
+    monkeypatch.setattr("ui.connection.probe_connection", fake_probe)
+
+    app = _fresh_app(monkeypatch, tmp_path)
+    _key_input(app).set_value(API_KEY)
+    _button(app, "测试连接").click().run()
+
+    assert not app.exception, [e.value for e in app.exception]
+    assert seen.get("api_key") == API_KEY, "测试连接必须拿到刚填的密钥"
+    success = " ".join(s.value for s in app.success)
+    assert "连接成功" in success, success
+
+
+def test_应用与测试连接都在表单里提交(monkeypatch, tmp_path):
+    """两个动作都必须是 form_submit_button —— 否则又回到「点按钮拿到旧值」的老 bug。"""
+    app = _fresh_app(monkeypatch, tmp_path)
+
+    labels = [b.label for b in app.sidebar.button]
+    assert "应用" in labels and "测试连接" in labels
+    # 普通 st.button 的 proto 是 baseButton；form 提交按钮也是 button，但不在 st.form 外可用，
+    # 这里用行为断言：填值后直接点（不按回车）也能生效。
+    _key_input(app).set_value(API_KEY)
+    _button(app, "应用").click().run()
+
+    assert not app.exception, [e.value for e in app.exception]
+    assert "live" in _sidebar_text(app)
+
+
+def test_应用之后输入框被清空也能用会话密钥测试连接(monkeypatch, tmp_path):
+    """回归：面板收起会让 Streamlit 清掉输入框的 widget state。
+
+    清掉之后如果 `_candidate_settings` 只读 widget，就会退回"没填密钥"——
+    这正是用户看到的现象。这里模拟 widget 被清空，要求仍用会话里的密钥。
+    """
+    from services.llm_probe import ProbeResult
+
+    seen: dict[str, str] = {}
+    monkeypatch.setattr(
+        "ui.connection.probe_connection",
+        lambda settings, **_kw: (
+            seen.setdefault("api_key", settings.api_key),
+            ProbeResult(ok=True, mode="live", message_zh="连接成功：替身"),
+        )[1],
+    )
+
+    app = _fresh_app(monkeypatch, tmp_path)
+    _key_input(app).set_value(API_KEY)
+    _button(app, "应用").click().run()
+
+    # 模拟 widget state 被清空（用户收起面板 / 切页后 Streamlit 回收 widget 都会这样）
+    app.session_state["cf_key_input"] = ""
+    _button(app, "测试连接").click().run()
+
+    assert not app.exception, [e.value for e in app.exception]
+    assert seen.get("api_key") == API_KEY, "widget 被清空时应回退到会话密钥"

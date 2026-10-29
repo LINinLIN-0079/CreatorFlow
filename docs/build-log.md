@@ -465,3 +465,38 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 
 边界：面板不写任何文件；测试用的是假 key（`sk-demo-fake-key-…`），**真实联网探测仍未做过**——
 机器上没有可用密钥，这一点在 `docs/deliverables/ai-usage.md` §6 已如实写明。
+
+
+## P5 补记二 · 用户实测三条反馈的处置（2026-10-29 下午）
+
+用户原话（保留）：「1：在 项目与资料处，我希望能够导入图片，由ai分析输出、也可以输入基本内容，让ai使用联网功能搜索资料并由用户选择 2：策略工作台处无法切换之前生成的策略 3：模型连接处明明已经填写apikey，但是会显示：还没填密钥…… 不过api是可以正常使用的」
+
+### 第 3 条：填了 key 却说没填 —— 三个根因叠在一起
+
+| # | 根因 | 证据 | 修法 |
+|---|---|---|---|
+| 1 | `st.text_input` 的值只在**回车/失焦**时才提交给服务端；普通 `st.button` 点下去，服务端拿到的还是上一轮的值 | CDP 实测：输入后直接点「测试连接」，后端读到的 key 是空串 | 三个动作改成 `st.form` + `st.form_submit_button`，一次性提交表单里的所有值 |
+| 2 | `_candidate_settings()`（测试连接用）只换 `api_key`，没换 `llm_mode`；env 里默认是 `mock`，于是 `effective_mode` 仍是 `mock`，走进"还没填密钥"分支 | AppTest 复现：`st.session_state["cf_key_input"]` 里明明有 key，却仍然提示没填 | 有 key 时一并把 `llm_mode` 切成 `live` |
+| 3 | 面板放在 `st.expander` 里；expander 收起时里面的 widget 不参与本轮渲染，Streamlit 会**回收它们的 widget state**，`cf_key_input` 随之消失 | 点「应用」后面板自动收起，再点「测试连接」→ widget 已空 | 面板移出 expander（始终可见）；`_candidate_settings` 额外回退到会话里的 `cf_session_api_key` |
+
+修完在真实浏览器里走了一遍（CDP 真鼠标 + 真键盘，**不按回车**）：输入 → 点「应用」→ 侧栏 `模式：live（密钥来自本次会话）` → 点「测试连接」→ 真实打到 `api.deepseek.com`，用假 key 拿到 `HTTP 401`，界面显示"密钥无效或无权限（HTTP 401）。请到模型控制台确认密钥是否可用、是否欠费。"截图 `build/ui-test/12-connection-probe-result.png`。
+
+### 第 2 条：策略无法回看历史版本
+
+- 原来 ② 页只渲染 `repo.latest_strategy()`，旧版本在库里但界面上摸不到。
+- 现在：`st.selectbox("查看哪一版策略", ...)`（v4（最新）/ v3 / v2 / v1），选中非最新时明确写「正在查看历史版本 v{n}（最新为 v{m}）。另外两个页面的『生成内容』默认引用最新一版策略。」；版本历史 expander 里给当前查看项标「← 正在查看」。
+- 生成完不再就地渲染，而是写 flash + `st.rerun()`，保证新版本立即出现在选择器第一位。
+- 浏览器实测：库里 4 版，选 v1 → 正文确实换成 v1 的内容，提示同步出现（截图 `build/ui-test/13-strategy-old-version.png`）。
+
+### 第 1 条：图片分析与联网检索 —— 未做，先要定两个外部依赖
+
+- 图片分析需要一个**视觉模型**（DeepSeek 的 `deepseek-chat` 不支持图片；要么换 Qwen-VL / GLM-4V / GPT-4o 系，要么接本地模型）。
+- 联网检索需要一个**搜索 API**（Bing / Tavily / 博查 / 自建爬虫），并且要处理"检索结果是外部数据、需要人挑"的交互与留痕。
+- 这两项都会改动"资料从哪来"的链路，牵到 `source_document` 的 `is_demo_data` / 来源类型口径，所以先问清依赖再动手。
+
+### 教训（已能复用到下一次）
+
+1. **普通按钮 + `text_input` 是陷阱**：要读用户刚输入的值，就必须走 form 提交（或 `on_change` 回调）。
+2. **widget 只在被渲染的那一轮活着**：放进 expander / 条件分支里，收起就没了；关键状态要另存一份在 session_state。
+3. **CDP 点长侧栏先 `scrollIntoView`**：按钮在折叠线以下时，坐标点击会落到别处（本次曾误点到桌面）。
+4. **AppTest 能复现"提交时机"类 bug**：把假 probe 塞进去，断言"后端收到的 key"，比截图可靠。
