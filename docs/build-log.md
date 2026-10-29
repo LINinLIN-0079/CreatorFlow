@@ -291,8 +291,8 @@ $ uv run pytest -q tests/test_ui_flow.py
 | `uv run pytest -q` | **148 passed in 15.87s** |
 | `uv run pytest -q --cov=. --cov-report=term-missing` | TOTAL **87.2%**（export_service 94.2%、strategy_page 91.0%） |
 | `uv run python scripts/eval_run.py` | 三示例各 6 条主张、来源支持率 100%、待核实 6、总耗时 750 ms（mock） |
-| `uv run python scripts/make_package.py` | 源码包 76 文件 / 254.6 KB |
-| `uv run python scripts/make_package.py --portable ...` | 免安装包 99.5 MB（内嵌 CPython 3.12.10） |
+| `uv run python scripts/make_package.py` | 源码包 **82 文件 / 271.3 KB** |
+| `uv run python scripts/make_package.py --portable ...` | 免安装包 **97.2 MB / 6844 条目**（内嵌 CPython 3.12.10） |
 
 ### 交付物
 
@@ -328,6 +328,12 @@ $ uv run pytest -q tests/test_ui_flow.py
 | 待核实项不被隐藏 | 开头横幅 + 第 5 节清单 + `pending_claim_count` 落库 | ✅ |
 | 导出可追溯 | `export_record`（sha256/版本/计数）+ `exported` 事件 | ✅ |
 | 别人电脑能跑（源码包） | 解压后 health ok、AppTest 无异常 | ✅ |
-| 别人电脑能跑（免安装包） | 自带 runtime 跑 AppTest：四页齐全、自动建 data/logs | ✅ |
+| 别人电脑能跑（免安装包） | 用包内 `runtime\python.exe` 跑 AppTest：`exceptions=[]`、四页 radio 齐全、自动建 data/logs、`3.12.10` | ✅ |
+
+### 真实导出抽样（数据来自 data/creatorflow.db 的演示项目）
+
+`exports/prj_99072112ed214417_20261029-124756_s1-v1-p1.md`：5413 字符、无 CRLF、
+7 个一级小节齐全，第 5 节开头是「**本版仍有 6 条主张未经人工确认**」，
+6 行主张全部带已关联来源——这正是"不隐藏待核实项"的可验证据。
 
 **G4 通过（2026-10-29）**。P5：材料、彩排、11-27 冻结、11-28~30 提交。
