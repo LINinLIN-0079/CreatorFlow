@@ -193,11 +193,19 @@ $user_note
 
 请按 JSON 输出内容草稿，字段：title, body, structured_sections, claims。
 $shape_hint
+
+claims 的字段名必须**严格**是这四个（不要改名、不要加别的字段）：
+{"text": "一句话事实主张", "evidence_text": "资料里对应的原文片段", "candidate_source_ids": ["S1"], "claim_kind": "factual"}
+claim_kind 只能取 factual / inference / missing_info 三者之一。
 """
 
 _REPAIR_USER = """上面的输出无法被解析或字段不合规。校验错误：$errors
 
 请只输出修正后的完整 JSON 对象，不要 Markdown 代码块。
+
+特别注意 claims：每条只能是
+{"text": "…", "evidence_text": "…", "candidate_source_ids": ["S1"], "claim_kind": "factual"}
+字段名不接受 claim / content / source_ids 这类别名，claim_kind 只能取 factual / inference / missing_info。
 """
 
 
@@ -303,10 +311,10 @@ def strategy_block(strategy: StrategyDraft) -> str:
 
 _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("strategy", "strategy_v1", STRATEGY_SYSTEM, _STRATEGY_USER),
-    PromptSpec("video_script", "video_script_v3", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
-    PromptSpec("social_post", "social_post_v2", CONTENT_SYSTEM, _CONTENT_USER),
-    PromptSpec("video_copy", "video_copy_v4", CONTENT_SYSTEM, _CONTENT_USER),
-    PromptSpec("claim_repair", "claim_repair_v1", REPAIR_SYSTEM, _REPAIR_USER),
+    PromptSpec("video_script", "video_script_v4", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
+    PromptSpec("social_post", "social_post_v3", CONTENT_SYSTEM, _CONTENT_USER),
+    PromptSpec("video_copy", "video_copy_v5", CONTENT_SYSTEM, _CONTENT_USER),
+    PromptSpec("claim_repair", "claim_repair_v2", REPAIR_SYSTEM, _REPAIR_USER),
     PromptSpec("research_plan", "research_plan_v1", _RESEARCH_PLAN_SYSTEM, _RESEARCH_PLAN_USER),
     PromptSpec(
         "research_summary", "research_summary_v1", _RESEARCH_SUMMARY_SYSTEM, _RESEARCH_SUMMARY_USER

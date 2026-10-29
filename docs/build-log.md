@@ -847,3 +847,35 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 证据：`tests/test_truncation.py` 3 条——截断后自动放宽上限并成功（断言第一次用 `settings.max_tokens`、第二次是它的两倍）、始终截断时报的是 `max_tokens` 而不是"太单薄"、普通 JSON 错误不会被说成内容问题。全量 **267 passed**。真机（mock）重生成 → v11、12 镜、无异常。
 
 教训（第 12 条）：**错误分类要按"异常从哪来"分，不能按"它是不是某个基类"分**。`ValueError` 太宽，一个子类就把两条完全不同的处置路径合并了；再叠上一个不报错的服务端截断，就成了"每次都失败、原因还是错的"。
+
+### P5 补记十八 · 真实模型的 claims 字段名不规范（SCHEMA_MISMATCH 52 条）（2026-10-29 19:1x）
+
+用户（m04078）：「这是什么原因？仅告诉我原因」，截图 `生成失败：模型输出格式异常，已重试修复仍失败 · SCHEMA_MISMATCH`。上一轮刚修掉"截断被误报成太单薄"，这一轮才是真正的格式问题。
+
+证据来自我们自己的调试留档 `logs/debug/video_script-20261029-190619.txt`（22857 字节），开头就是 `52 validation errors for ContentOut`。模型写的是：
+
+```json
+"claims": [{"claim": "帆布包主体为12安棉帆布。", "source_ids": ["S1"], "claim_kind": "fact"}]
+```
+
+我们的契约是 `{"text", "evidence_text", "candidate_source_ids", "claim_kind"}`、`claim_kind ∈ factual/inference/missing_info`。因为 `_Out` 是 `extra="forbid"`，每条 claim 至少四类错（缺 text、多 claim、多 source_ids、枚举不符），13 条 claim 就是 52 条。
+
+更关键的是**修复重试为什么没救回来**：我们喂回去的是 pydantic 的英文报错（`Extra inputs are not permitted` 之类），模型不知道自己该把 `claim` 改名叫 `text`，于是两次重试写出一模一样的东西。
+
+处置分两层：
+
+| 层 | 做法 | 理由 |
+| --- | --- | --- |
+| 解析层 | `ClaimOut` 加 `mode="before"` 归一化：`claim/content/text_/claim_text/statement → text`、`source_ids/sources/source_id/supported_by → candidate_source_ids`、`claim_kind` 收敛（fact/facts/事实 → factual，infer/推断/推测 → inference，missing/待补/缺信息 → missing_info）；别名键从 dict 里 pop 掉，避免再被 `extra="forbid"` 判成多余字段 | 这些别名**语义上毫无歧义**，让整份内容因为叫法不同而作废是拿用户体验换教条 |
+| 契约层 | `_CONTENT_USER` 明确列出 claims 四字段 + 示例 JSON + 三值枚举；`_REPAIR_USER` 追加「不接受 claim/content/source_ids 这类别名」 | 光靠英文校验错，模型学不会；得用人话点名 |
+
+**红线没有被放宽**：`review_status` / `reviewer_note` 不在别名表里，模型仍然无法自己写审核状态——`test_模型仍不能自己写审核状态` 与新加的复现脚本都验了这一点（`review_status` 被拒，报错里含字段名）。
+
+模板变了 → 版本抬级：`video_script_v4` / `video_copy_v5` / `social_post_v3` / `claim_repair_v2`（旧记录的产出必须能和新契约区分开）。
+
+证据：
+- 新增 `tests/test_llm_io_aliases.py` **11 passed**（别名归一、单个 source_id 收成列表、6 组枚举同义值收敛、review_status 仍被拒、整份 ContentOut 两条别名 claim 一并归一、缺正文仍报错）。
+- 用日志里模型真实吐出的形状直接喂 `ContentOut.model_validate(...)` → **校验通过**，两条 claim 都归到 `factual` 且来源正确；同一份数据加 `review_status` 仍被拒。
+- 全量 `pytest -q` → **278 passed**（上一轮 267）。
+
+教训（第 12 条）：**"严格"要放对位置**。对事实与审核状态必须一寸不让；对模型把 `claim` 写成 `text` 这种纯叫法问题，宽容比严格更能保住"可交互验证"——用户要的是能跑通且可核查的结果，不是一场关于字段名的考试。

@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from core.enums import ClaimKind
 
@@ -55,11 +55,72 @@ class StrategyOut(_Out):
     missing_information: list[str] = Field(default_factory=list, max_length=10)
 
 
+# 真实模型（DeepSeek 等）写 claims 时经常用自己的一套名字：claim / source_ids，
+# 枚举值也会缩写成 "fact"。这些偏差不该让整份内容作废——它们在语义上毫无歧义，
+# 所以在这一层做归一化；但 review_status / reviewer_note 这类"审核状态"字段
+# 依然禁止出现（extra="forbid" 兜底），那是作品的红线，不能靠宽容处理。
+_CLAIM_TEXT_ALIASES = ("claim", "content", "text_", "claim_text", "statement")
+_CLAIM_SOURCE_ALIASES = ("source_ids", "sources", "source_id", "supported_by")
+_CLAIM_KIND_ALIASES = {
+    "fact": "factual",
+    "facts": "factual",
+    "factual": "factual",
+    "事实": "factual",
+    "inference": "inference",
+    "infer": "inference",
+    "推断": "inference",
+    "推测": "inference",
+    "missing_info": "missing_info",
+    "missinginfo": "missing_info",
+    "missing": "missing_info",
+    "待补": "missing_info",
+    "缺信息": "missing_info",
+}
+
+
 class ClaimOut(_Out):
     text: str = Field(min_length=1, max_length=300)
     evidence_text: str = Field(default="", max_length=300)
     candidate_source_ids: list[str] = Field(default_factory=list, max_length=6)
     claim_kind: ClaimKind = ClaimKind.factual
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_model_aliases(cls, data: object) -> object:
+        """把模型常见的同义字段名与枚举缩写收敛到我们的契约上。"""
+        if not isinstance(data, dict):
+            return data
+        raw = dict(data)
+
+        if "text" not in raw:
+            for alias in _CLAIM_TEXT_ALIASES:
+                value = raw.get(alias)
+                if isinstance(value, str) and value.strip():
+                    raw["text"] = value
+                    break
+
+        if "candidate_source_ids" not in raw:
+            for alias in _CLAIM_SOURCE_ALIASES:
+                value = raw.get(alias)
+                if isinstance(value, str):
+                    raw["candidate_source_ids"] = [value]
+                    break
+                if isinstance(value, list) and all(isinstance(v, str) for v in value):
+                    raw["candidate_source_ids"] = value
+                    break
+
+        # 别名键本身要从 dict 里清掉，否则会被 extra="forbid" 判成多余字段；
+        # 注意这里只清已知别名，review_status 之类仍然会被拒。
+        for alias in _CLAIM_TEXT_ALIASES + _CLAIM_SOURCE_ALIASES:
+            raw.pop(alias, None)
+
+        kind = raw.get("claim_kind")
+        if isinstance(kind, str):
+            mapped = _CLAIM_KIND_ALIASES.get(kind.strip().lower())
+            if mapped is not None:
+                raw["claim_kind"] = mapped
+
+        return raw
 
 
 # 五级景别：预设文档明确禁止"中近景偏特"这类混合表述，所以做成枚举式校验。
