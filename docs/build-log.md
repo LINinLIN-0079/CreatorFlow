@@ -665,3 +665,21 @@ uv run python build/cdp_panel.py          # CDP 实跑：RESULT live: True maske
 证据：`uv run pytest -q` → **224 passed in 22.80s**。
 教训（第 5 条，进材料口述版）：**"控件在不在"和"按下去会不会炸"是两件事**；凡是按钮背后有分叉逻辑的，
 测试必须把按钮按一次，否则覆盖率数字好看、路却是断的。
+
+### P5 补记九 · 双击 `start.bat` 没反应：三个叠在一起的原因（2026-10-29 16:5x）
+
+用户原话：「`D:\DSH\work output\CreatorFlow\start.bat` 无法通过此文件启动」。
+
+三个原因全是真的，而且都不在 Python 代码里，所以 233 条用例一条都拦不住：
+
+| # | 原因 | 证据 | 修法 |
+| --- | --- | --- | --- |
+| 1 | **`start.bat` 是 LF-only**（之前那次"行尾归一化"把它变成了 LF） | 读字节：`LF=49 · CRLF=0` | 重写为 CRLF；`make_package.py` 增加 `add_file()`，`.bat/.cmd/.ps1` 进包前强制 `to_crlf()` |
+| 2 | **Streamlit 首次运行问邮箱**，评审机第一次双击就卡在 `Email:` 那一行 | 包内实测日志出现 `Welcome to Streamlit! … Email:` | 启动加 `--server.headless true`（跳过提问），浏览器改由 `scripts/open_browser.py` 等 `/_stcore/health` 200 后再开 |
+| 3 | **`pick_port.py` 在 Windows 上判断失真**：先 `SO_REUSEADDR` 再 bind，Windows 允许抢占已占端口 → 8501 被占还返回 8501，Streamlit 随即报端口占用退出 | 8501 有实例在跑时仍 `pick_port → 8501` | 去掉 REUSEADDR，改成"先 connect 探活，再 bind 确认"；实测有占用时返回 8502 |
+
+新增回归用例（`tests/test_packaging.py`，9 条）：脚本一律 CRLF（含 `.ps1`）、`start.bat` 无 BOM 且含 `streamlit run app.py`、`.bat` 打包进 zip 后仍是 CRLF、包里没有 `.env`/数据库、`pick_port` 会跳过已占用端口、`start.bat` 必须带 `--server.headless true` 与 `open_browser.py`、`wait_ready` 对关着的端口必须返回 False。
+
+包内真机验证（解压后用自带 `runtime\python.exe` 跑）：`--server.headless true --server.port 8595` → `/_stcore/health` **1.6s 返回 200**，不再出现邮箱提问。
+
+教训（第 6 条）：**"Python 层面全绿"和"双击能不能用"是两层事**。交付包的门禁必须有一条"从包里真跑一次启动脚本"，否则坏的是外壳，测试永远看不见。

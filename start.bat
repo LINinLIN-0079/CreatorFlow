@@ -1,49 +1,60 @@
 @echo off
-chcp 65001 >nul
+chcp 65001 >nul 2>nul
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
+title CreatorFlow
 
 echo ============================================
 echo   CreatorFlow - AI chuanbo gongzuotai
-echo   (offline demo mode, no API key needed)
+echo   offline demo mode / no API key needed
 echo ============================================
 echo.
 
-rem 1) 找 Python：优先随包运行时，其次本机 .venv，最后系统 python
+rem 1) find python: bundled runtime first, then local .venv, then system python
 set "PY="
 if exist "runtime\python.exe" set "PY=%CD%\runtime\python.exe"
 if not defined PY if exist ".venv\Scripts\python.exe" set "PY=%CD%\.venv\Scripts\python.exe"
 if not defined PY set "PY=python"
 
 "%PY%" -c "import sys" >nul 2>nul
-if errorlevel 1 (
-  echo [x] 找不到 Python 3.12。请先安装 Python 3.12，或用「源码包」按 README 建环境。
-  echo     官网：https://www.python.org/downloads/
-  pause
-  exit /b 1
-)
+if errorlevel 1 goto no_python
 
-rem 2) 检查依赖，缺了就装（只装一次）
+rem 2) deps: install once if missing
 "%PY%" -c "import streamlit, pydantic, httpx" >nul 2>nul
-if errorlevel 1 (
-  echo [*] 首次运行，正在安装依赖（约 1-3 分钟，需要联网）...
-  "%PY%" -m pip install --disable-pip-version-check -q -r requirements.txt
-  if errorlevel 1 (
-    echo [x] 依赖安装失败。查看上面的报错，或手动执行：
-    echo     "%PY%" -m pip install -r requirements.txt
-    pause
-    exit /b 1
-  )
-  echo [*] 依赖安装完成。
-)
+if not errorlevel 1 goto deps_ok
+echo [*] First run: installing dependencies (1-3 min, needs network) ...
+"%PY%" -m pip install --disable-pip-version-check -q -r requirements.txt
+if errorlevel 1 goto pip_failed
+echo [*] Dependencies installed.
 
-rem 3) 挑一个空闲端口，避免 8501 被占用时直接打不开
+:deps_ok
+rem 3) pick a free port (8501, else 8502..8510)
+set "PORT="
 for /f "usebackq delims=" %%p in (`"%PY%" scripts\pick_port.py`) do set "PORT=%%p"
 if not defined PORT set "PORT=8501"
 
-echo [*] 启动中... 浏览器会自动打开 http://localhost:!PORT!
-echo     关闭本窗口即可停止程序。
+echo [*] Starting on http://localhost:!PORT!
+echo     A browser tab will open in a few seconds.
+echo     Close this window to stop CreatorFlow.
 echo.
-"%PY%" -m streamlit run app.py --server.port !PORT! --browser.gatherUsageStats false
+rem 4) 后台等健康检查通过再开浏览器（headless=true 不会自己开，见 scripts/open_browser.py）
+start "" /b "%PY%" scripts\open_browser.py !PORT!
 
+rem headless=true: 跳过 Streamlit 首次运行的"输入邮箱"提问，否则评审机第一次双击会卡住
+"%PY%" -m streamlit run app.py --server.port !PORT! --server.headless true --browser.gatherUsageStats false
+echo.
+echo [*] CreatorFlow stopped.
 pause
+exit /b 0
+
+:no_python
+echo [x] Python not found. Install Python 3.12, or use the source package per README.
+echo     https://www.python.org/downloads/
+pause
+exit /b 1
+
+:pip_failed
+echo [x] Dependency install failed. Run this manually to see the error:
+echo     "%PY%" -m pip install -r requirements.txt
+pause
+exit /b 1

@@ -36,6 +36,29 @@ EXCLUDE_SUFFIXES = (".pyc", ".db", ".db-wal", ".db-shm", ".coverage")
 REQUIRED = ("app.py", "start.bat", "requirements.txt", "requirements-dev.txt", ".env.example", "README.md")
 
 
+# Windows 的 cmd.exe 对 LF-only 的 .bat 会直接解析失败（用户双击没反应），
+# PowerShell 也偏爱 CRLF，所以这两类脚本进包前一律统一成 CRLF。
+CRLF_SUFFIXES = (".bat", ".cmd", ".ps1")
+
+
+def to_crlf(data: bytes) -> bytes:
+    """把任意换行统一成 CRLF（先归一到 LF 再加 \\r，避免 CR CR LF）。"""
+    return data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+
+def add_file(zf: zipfile.ZipFile, path: Path, arcname: str) -> None:
+    """写包：文本类脚本按 CRLF 写入，其余按原字节原样打包。"""
+    if path.suffix.lower() in CRLF_SUFFIXES:
+        zf.writestr(
+            arcname,
+            to_crlf(path.read_bytes()),
+            compress_type=zipfile.ZIP_DEFLATED,
+            compresslevel=9,
+        )
+        return
+    zf.write(path, arcname)
+
+
 def tracked_files() -> list[str]:
     result = subprocess.run(
         ["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True
@@ -80,12 +103,12 @@ def main() -> int:
     files = tracked_files()
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for name in files:
-            zf.write(ROOT / name, f"{top}/{name}")
+            add_file(zf, ROOT / name, f"{top}/{name}")
         # 未入库但必须随包走的文件
         for extra in ("start.bat", "scripts/pick_port.py"):
             path = ROOT / extra
             if path.is_file() and extra not in files:
-                zf.write(path, f"{top}/{extra}")
+                add_file(zf, path, f"{top}/{extra}")
 
         # 免安装包：把 Python 运行时一起塞进去（跳过缓存与 pip 自身缓存）
         if portable is not None:
