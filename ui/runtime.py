@@ -11,6 +11,7 @@ Streamlit 每次交互都会重跑整个脚本，所以这里用 `st.cache_resou
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 
 import streamlit as st
 
@@ -91,6 +92,42 @@ def require_project(repo: Repository):
     if project is None:
         return None, None
     return project_id, project
+
+
+FLOW_TOTAL = 4
+
+
+@dataclass(frozen=True)
+class Journey:
+    """「走到第几步」：只描述事实，不预设用户该做什么。
+
+    done 是已经走完的步数（0–4）；next_label 是下一句该干什么的话，
+    由页面自己决定放在哪（侧栏 / 页脚上方），这里不碰渲染。
+    """
+
+    done: int
+    next_label: str
+    next_hint: str = ""
+
+
+def journey(repo: Repository) -> Journey:
+    """数一遍库里现在有什么，换算成进度。
+
+    只看「有没有」不看「好不好」：没有资料就别谈策略，这条顺序是数据本身
+    决定的，不是我们编的流程。只读，不改任何状态。
+    """
+    project_id = selected_project_id(repo)
+    if not project_id:
+        return Journey(0, "先建一个项目", "① 页上半截：填名字 + 一句背景")
+    if not repo.list_sources(project_id):
+        return Journey(0, "加一条资料", "① 页下半截：粘贴正文、读一张图，或联网检索")
+    if not repo.list_strategies(project_id):
+        return Journey(1, "去 ② 生成第一版策略", "资料已经在了，策略台会按资料写")
+    if not repo.list_contents(project_id):
+        return Journey(2, "去 ③ 生成一版内容", "策略有了，下一步是把它写成能发的东西")
+    if not repo.list_exports(project_id):
+        return Journey(3, "去 ④ 导出", "导出会把待核实清单一起写进文件")
+    return Journey(FLOW_TOTAL, "四步都走完了", "「④ 历史与审核记录」里能回看每次导出了什么")
 
 
 def examples() -> list[ExampleSpec]:

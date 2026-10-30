@@ -311,7 +311,11 @@ def render_panel(base: Settings, effective: Settings) -> None:
     st.session_state.setdefault(_WIDGET_SEARCH_ENDPOINT, effective.search_endpoint)
 
     st.divider()
-    st.markdown("**⚙️ 模型连接（本次会话）**")
+    st.markdown(
+        '<div style="font-size:11px;letter-spacing:.02em;color:var(--cf-muted);'
+        'margin:.85rem 0 .4rem">模型连接 · 本次会话</div>',
+        unsafe_allow_html=True,
+    )
     st.caption(mode_caption(base, effective))
     st.caption(
         "填入密钥即可在本机试真实模型：**只存在内存里**，不写 `.env`、不写数据库、不写日志；"
@@ -340,7 +344,10 @@ def render_panel(base: Settings, effective: Settings) -> None:
         on_change=_pick_vision,
         help="导入图片时用这个模型识别；不确定就选「跟随主模型」。",
     )
-    st.caption("联网检索（可选；关闭时用「粘贴资料」照样能跑完整流程）")
+    st.markdown(
+        '<div class="cf-flabel">联网检索（可选） · 关闭时用「粘贴资料」照样能跑完整流程</div>',
+        unsafe_allow_html=True,
+    )
     st.selectbox(
         "检索服务",
         [SEARCH_LABELS[key] for key in ("none", *[p for p in SEARCH_PROVIDERS if p != "none"])],

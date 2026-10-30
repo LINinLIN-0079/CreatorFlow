@@ -1,16 +1,9 @@
 """页面 ④ 导出与历史。
 
-导出这件事的设计取向：**不美化、不隐藏**。文件开头就报待核实条数，
-正文里每条主张带状态与来源，末尾附清单与审核记录。审核没做完也能导出（交初稿），
-但风险必须跟着文件一起走。
-
-本轮新增三件事（用户反馈）：
-1. 能选**导出哪些部分**（策略 / 脚本 / 口播 / 社交 / 来源 / 待核实 / 审核记录）；
-2. 能改**导出到哪个文件夹**（默认 `exports/`，可填绝对路径）；
-3. 导出成功后弹一个**「导出完成」窗口**，里面能一键打开文件所在文件夹。
-
-本轮再补一件：**每一块都能按版本导出**（策略 / 脚本 / 口播 / 文案各自选 v1、v2…，
-默认「最新」）。文案改坏了要拿回上一版去发，这是真实需求，所以版本必须可选。
+这轮只改界面：把「导出先去哪儿、这次带多少风险、每一块用哪一版」三件事提到一屏内，
+用 §01 导出内容 / §02 导出设置 / §03 预览三块纸面排版，页面顶上一条读数带直接报
+待核实条数、勾了几个部件、导出过几次。导出逻辑、五个必留件（七部件勾选、每块按版本、
+目录可改、完成弹窗、待核实清单跟文件走）一律原样保留。
 """
 
 from __future__ import annotations
@@ -24,7 +17,8 @@ from config.settings import Settings
 from services import export_service
 from services.errors import ServiceError
 from services.review_service import review_summary
-from ui.common import footer, page_header, mode_banner
+from ui import components as c
+from ui.common import footer, mode_banner
 from ui.runtime import get_repo, require_project
 
 VERSION = "0.1.0"
@@ -39,34 +33,43 @@ TYPE_ZH = {
 
 
 def _open_in_explorer(path: Path) -> None:
-    """在资源管理器里定位到文件（Windows）。失败时退化为打开父目录。"""
+    """在资源管理器里定位到文件（Windows）。失败时明说，不静默。"""
     try:
         if path.exists():
             subprocess.Popen(["explorer", "/select,", str(path)])
         else:
-            subprocess.Popen(["explorer", str(path.parent if path.parent.exists() else Path.cwd())])
-    except OSError:  # pragma: no cover - 只影响"打开文件夹"这一个便利按钮
-        pass
+            subprocess.Popen(
+                ["explorer", str(path.parent if path.parent.exists() else Path.cwd())]
+            )
+    except OSError as exc:  # 只影响"打开文件夹"这个便利按钮，但要说出来
+        st.warning(f"没能唤起资源管理器（{exc}）。文件其实已经写好了，路径见上方。")
 
 
 @st.dialog("导出完成")
 def _export_done_dialog(info: dict[str, object]) -> None:
     path = Path(str(info["path"]))
     st.success(f"已生成：{info['filename']}")
-    st.caption(
-        f"待核实 {info['pending']} 条 · 共 {info['total']} 条主张 · "
-        f"包含 {info['parts']}"
+    # 窄栏 + 长列表：标签窄、值宽，让「包含」自己换行，不要挤成竖排单字
+    st.markdown(
+        '<div class="cf-dlg-facts">'
+        f'<div class="k">待核实</div><div class="v alert">{c.esc(info["pending"])} 条</div>'
+        f'<div class="k">总主张</div><div class="v">{c.esc(info["total"])} 条</div>'
+        f'<div class="k">各块版本</div><div class="v">{c.esc(info["versions"])}</div>'
+        f'<div class="k">包含</div><div class="v">{c.esc(info["parts"])}</div>'
+        "</div>",
+        unsafe_allow_html=True,
     )
-    st.markdown("**文件位置**")
+    st.markdown('<div class="cf-flabel">文件位置</div>', unsafe_allow_html=True)
     st.code(str(path), language="text")
 
     left, right = st.columns(2)
-    if left.button("📂 打开所在文件夹", key="cf_dlg_open_folder"):
+    if left.button("📂 打开所在文件夹", key="cf_dlg_open_folder", width="stretch"):
         _open_in_explorer(path)
     try:
         data = path.read_bytes()
-    except OSError:
+    except OSError as exc:
         data = b""
+        st.warning(f"读不回这个文件（{exc}），下载按钮先不显示。文件夹里那份是真的。")
     if data:
         right.download_button(
             "⬇️ 下载这份 Markdown",
@@ -74,33 +77,44 @@ def _export_done_dialog(info: dict[str, object]) -> None:
             file_name=path.name,
             mime="text/markdown",
             key="cf_dlg_download",
+            width="stretch",
         )
-    if st.button("关闭", key="cf_dlg_close"):
+    if st.button("关闭", key="cf_dlg_close", width="stretch"):
         st.rerun()
 
 
-def _summary_table(repo, project_id: str) -> int:
+def _summary_block(repo, project_id: str) -> int:
+    """§01：内容一览 + 待核实合计。返回待核实总数。"""
     rows = review_summary(repo, project_id)
-    if not rows:
-        st.info("这个项目还没有任何内容可审核。")
-        return 0
-    st.dataframe(
-        [
-            {
-                "内容": f"{TYPE_ZH.get(r.content_type, r.content_type)} v{r.version}",
-                "标题": r.title,
-                "待核实": r.pending,
-                "已确认": r.confirmed,
-                "已驳回": r.rejected,
-                "总主张": r.total,
-                "状态": "✅ 全部过审" if r.all_reviewed else "🟡 仍有待核实",
-            }
-            for r in rows
-        ],
-        width="stretch",
-        hide_index=True,
-    )
-    return sum(r.pending for r in rows)
+    with c.plate("01", "导出内容", f"{len(rows)} 份内容"):
+        if not rows:
+            c.note("这个项目还没有任何内容可导出。先在 ③ 页生成一版，再回来。")
+            return 0
+        pending_total = sum(r.pending for r in rows)
+        c.table(
+            ["内容", "标题", "待核实", "已确认", "已驳回", "总主张", "状态"],
+            [
+                [
+                    f"{TYPE_ZH.get(r.content_type, r.content_type)} v{r.version}",
+                    r.title,
+                    str(r.pending),
+                    str(r.confirmed),
+                    str(r.rejected),
+                    str(r.total),
+                    "仍有待核实" if not r.all_reviewed else "全部过审",
+                ]
+                for r in rows
+            ],
+        )
+        if pending_total:
+            c.note(
+                f"还有 {pending_total} 条待核实主张。它们会原样出现在导出文件的"
+                "「待核实清单」里——系统不会替你把它标成已确认，这是刻意设计。",
+                bold="待核实",
+            )
+        else:
+            c.hint("全部主张均已人工处理，导出文件里不会出现待核实项。")
+    return pending_total
 
 
 def _version_options(repo, project_id: str) -> tuple[list[int], dict[str, list[int]]]:
@@ -119,7 +133,7 @@ def _version_picker(label: str, part: str, parts: list[str], versions: list[int]
     if part not in parts:
         return None
     if not versions:
-        st.caption(f"{label}：还没生成过")
+        c.hint(f"{label}：还没生成过")
         return None
     return st.selectbox(
         label,
@@ -132,204 +146,230 @@ def _version_picker(label: str, part: str, parts: list[str], versions: list[int]
 
 
 def _export_tab(repo, project_id: str, settings: Settings) -> None:
-    pending_total = _summary_table(repo, project_id)
-    if pending_total:
-        st.warning(
-            f"还有 **{pending_total} 条**待核实主张。它们会原样出现在导出文件的「待核实清单」里——"
-            "系统不会替你把它标成已确认，这是刻意设计。"
-        )
-    else:
-        st.success("全部主张均已人工处理，导出文件里不会出现待核实项。")
+    pending_total = _summary_block(repo, project_id)
 
-    st.divider()
-    st.markdown("#### 导出设置")
-    parts = st.multiselect(
-        "导出哪些部分",
-        options=list(export_service.PARTS),
-        default=list(export_service.PARTS),
-        format_func=lambda part: export_service.PARTS_ZH.get(part, part),
-        key="cf_export_parts",
-        help="章节号是固定的（2 脚本 / 3 口播 / 4 社交 / 5 来源 / 6 待核实 / 7 审核 / 8 说明），"
-        "少勾一类就空着，方便不同项目横向比对。",
-    )
-    st.markdown("##### 每一块用哪一版")
     strategy_versions, content_versions = _version_options(repo, project_id)
-    col1, col2, col3, col4 = st.columns(4)
-    with col1:
-        strategy_version = _version_picker(
-            "传播策略", export_service.PART_STRATEGY, parts, strategy_versions, "strategy"
-        )
-    with col2:
-        video_version = _version_picker(
-            "短视频脚本",
-            export_service.PART_VIDEO,
-            parts,
-            content_versions.get("short_video_script", []),
-            "video",
-        )
-    with col3:
-        copy_version = _version_picker(
-            "视频文案（口播稿）",
-            export_service.PART_COPY,
-            parts,
-            content_versions.get("video_copy", []),
-            "copy",
-        )
-    with col4:
-        post_version = _version_picker(
-            "社交文案",
-            export_service.PART_POST,
-            parts,
-            content_versions.get("social_post", []),
-            "post",
-        )
 
-    if not any(
-        v is not None
-        for v in (strategy_version, video_version, copy_version, post_version)
-    ) and not parts:
-        st.caption("先勾选至少一部分，才会有版本可选。")
+    with c.plate("02", "导出设置", "七块可选 · 每块按版本"):
+        # 部件勾选与版本下拉留在表单外：选完立刻生效，预览能马上跟着变。
+        # 只有"导出到哪个文件夹"这种文本输入必须放进 st.form（约束 8）。
+        st.markdown('<div class="cf-flabel">导出哪些部件</div>', unsafe_allow_html=True)
+        parts = st.multiselect(
+            "导出哪些部分",
+            options=list(export_service.PARTS),
+            default=list(export_service.PARTS),
+            format_func=lambda part: export_service.PARTS_ZH.get(part, part),
+            key="cf_export_parts",
+            help="章节号是固定的（2 脚本 / 3 口播 / 4 社交 / 5 来源 / 6 待核实 / 7 审核 / 8 说明），"
+            "少勾一类就空着，方便不同项目横向比对。",
+        )
+        st.markdown('<div class="cf-flabel">每一块用哪一版</div>', unsafe_allow_html=True)
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            strategy_version = _version_picker(
+                "传播策略",
+                export_service.PART_STRATEGY,
+                parts,
+                strategy_versions,
+                "strategy",
+            )
+        with col2:
+            video_version = _version_picker(
+                "短视频脚本",
+                export_service.PART_VIDEO,
+                parts,
+                content_versions.get("short_video_script", []),
+                "video",
+            )
+        with col3:
+            copy_version = _version_picker(
+                "视频文案（口播稿）",
+                export_service.PART_COPY,
+                parts,
+                content_versions.get("video_copy", []),
+                "copy",
+            )
+        with col4:
+            post_version = _version_picker(
+                "社交文案",
+                export_service.PART_POST,
+                parts,
+                content_versions.get("social_post", []),
+                "post",
+            )
 
-    export_dir_text = st.text_input(
-        "导出到哪个文件夹",
-        value=str(settings.export_dir),
-        key="cf_export_dir",
-        help="可以填绝对路径（例如 D:\\交付\\CreatorFlow）。文件夹不存在会自动创建。",
-    )
-
-    left, right = st.columns([1, 3])
-    with left:
-        clicked = st.button("生成 Markdown 导出", type="primary", disabled=not parts)
-    with right:
-        st.caption(
-            "不复选任何部分时按钮不可用——空文件没有意义。"
+        with st.form("cf_export_form", clear_on_submit=False, border=False):
+            st.markdown(
+                '<div class="cf-flabel">导出到哪个文件夹</div>', unsafe_allow_html=True
+            )
+            export_dir_text = st.text_input(
+                "导出到哪个文件夹",
+                value=str(settings.export_dir),
+                key="cf_export_dir",
+                help="可以填绝对路径（例如 D:\\交付\\CreatorFlow）。文件夹不存在会自动创建。",
+            )
+            clicked = st.form_submit_button(
+                "生成 Markdown 导出", type="primary", width="stretch"
+            )
+        c.hint(
+            "不复选任何部件会直接拒绝——空文件没有意义。"
             "文件名形如 `prj_xxx_20261029-1233_s1-v1-p1.md`。"
         )
 
     if clicked:
-        try:
-            result = export_service.export_markdown(
-                project_id,
-                repo=repo,
-                export_dir=Path(export_dir_text.strip() or str(settings.export_dir)),
-                parts=frozenset(parts),
-                strategy_version=strategy_version,
-                video_version=video_version,
-                copy_version=copy_version,
-                post_version=post_version,
-            )
-        except ServiceError as exc:
-            st.error(f"导出失败：{exc.message_zh}")
-        except OSError as exc:
-            st.error(f"导出失败：写文件出错（{exc}）。检查这个路径是否可写。")
+        if not parts:
+            st.warning("一个部件都没勾，先勾至少一块再导出。")
         else:
-            st.session_state[SESSION_EXPORT_DONE] = {
-                "path": str(result.path),
-                "filename": result.filename,
-                "pending": result.doc.pending_count,
-                "total": result.doc.total_claim_count,
-                "versions": (
-                    f"策略 v{result.doc.strategy_version or '-'} · "
-                    f"脚本 v{result.doc.video_version or '-'} · "
-                    f"口播 v{result.doc.copy_version or '-'} · "
-                    f"文案 v{result.doc.post_version or '-'}"
-                ),
-                "parts": "、".join(
-                    export_service.PARTS_ZH.get(p, p) for p in result.doc.parts
+            try:
+                result = export_service.export_markdown(
+                    project_id,
+                    repo=repo,
+                    export_dir=Path(export_dir_text.strip() or str(settings.export_dir)),
+                    parts=frozenset(parts),
+                    strategy_version=strategy_version,
+                    video_version=video_version,
+                    copy_version=copy_version,
+                    post_version=post_version,
                 )
-                or "（空）",
-            }
-            st.rerun()
+            except ServiceError as exc:
+                st.error(f"导出失败：{exc.message_zh}")
+            except OSError as exc:
+                st.error(f"导出失败：写文件出错（{exc}）。检查这个路径是否可写。")
+            else:
+                st.session_state[SESSION_EXPORT_DONE] = {
+                    "path": str(result.path),
+                    "filename": result.filename,
+                    "pending": result.doc.pending_count,
+                    "total": result.doc.total_claim_count,
+                    "versions": " · ".join(
+                        f"{name} {('v' + str(ver)) if ver else '未生成'}"
+                        for name, ver in (
+                            ("策略", result.doc.strategy_version),
+                            ("脚本", result.doc.video_version),
+                            ("口播", result.doc.copy_version),
+                            ("文案", result.doc.post_version),
+                        )
+                    ),
+                    "parts": "、".join(
+                        export_service.PARTS_ZH.get(p, p) for p in result.doc.parts
+                    )
+                    or "（空）",
+                }
+                st.rerun()
 
-    with st.expander("导出内容预览（导出前就能看，跟着上面的勾选变）", expanded=False):
-        try:
-            doc = export_service.build_markdown(
-                project_id,
-                repo=repo,
-                parts=frozenset(parts),
-                strategy_version=strategy_version,
-                video_version=video_version,
-                copy_version=copy_version,
-                post_version=post_version,
-            )
-        except ServiceError as exc:
-            st.error(f"预览失败：{exc.message_zh}")
-        else:
-            st.caption(
-                f"约 {len(doc.markdown)} 字符 · 待核实 {doc.pending_count} 条 / "
-                f"共 {doc.total_claim_count} 条主张"
-            )
-            st.code(doc.markdown, language="markdown")
+    with c.plate("03", "导出前先看一眼", "跟着上面的勾选变"):
+        with st.expander("展开预览（约等于最终文件）", expanded=False):
+            try:
+                doc = export_service.build_markdown(
+                    project_id,
+                    repo=repo,
+                    parts=frozenset(parts),
+                    strategy_version=strategy_version,
+                    video_version=video_version,
+                    copy_version=copy_version,
+                    post_version=post_version,
+                )
+            except ServiceError as exc:
+                st.error(f"预览失败：{exc.message_zh}")
+            else:
+                c.hint(
+                    f"约 {len(doc.markdown)} 字符 · 待核实 {doc.pending_count} 条 / "
+                    f"共 {doc.total_claim_count} 条主张"
+                )
+                st.code(doc.markdown, language="markdown")
+        if not pending_total:
+            c.hint("这一份导出不带任何待核实标记：所有主张都有人处理过了。")
 
 
 def _history_tab(repo, project_id: str) -> None:
     records = repo.list_exports(project_id)
-    if not records:
-        st.info("还没有导出记录。")
-    else:
-        st.dataframe(
-            [
-                {
-                    "导出时间": f"{r.created_at:%Y-%m-%d %H:%M}",
-                    "文件": r.file_path.rsplit("\\", 1)[-1].rsplit("/", 1)[-1],
-                    "版本": (
-                        f"s{r.strategy_version or '-'}/v{r.video_version or '-'}"
-                        f"/c{r.copy_version or '-'}/p{r.post_version or '-'}"
-                    ),
-                    "待核实": r.pending_claim_count,
-                    "总主张": r.total_claim_count,
-                    "sha256": r.file_sha256[:12],
-                }
-                for r in records
-            ],
-            width="stretch",
-            hide_index=True,
-        )
-        if st.button("📂 打开最近一次导出的文件夹", key="cf_open_last_export"):
-            _open_in_explorer(Path(records[0].file_path))
+    with c.plate("04", "导出记录", f"{len(records)} 次"):
+        if not records:
+            c.note("还没有导出记录。第一次导出后，这里会留下文件名与 sha256 前 12 位。")
+        else:
+            c.table(
+                ["时间", "文件", "各块版本", "待核实", "总主张", "sha256"],
+                [
+                    [
+                        f"{r.created_at:%m-%d %H:%M}",
+                        r.file_path.rsplit("\\", 1)[-1].rsplit("/", 1)[-1],
+                        (
+                            f"s{r.strategy_version or '-'}/v{r.video_version or '-'}"
+                            f"/c{r.copy_version or '-'}/p{r.post_version or '-'}"
+                        ),
+                        str(r.pending_claim_count),
+                        str(r.total_claim_count),
+                        r.file_sha256[:12],
+                    ]
+                    for r in records
+                ],
+            )
+            if st.button("📂 打开最近一次导出的文件夹", key="cf_open_last_export", width="stretch"):
+                _open_in_explorer(Path(records[0].file_path))
 
-    st.divider()
-    st.markdown("### 操作时间线")
     events = repo.list_events(project_id, limit=100)
-    if not events:
-        st.caption("还没有操作记录。")
-        return
-    st.dataframe(
-        [
-            {
-                "时间": f"{e.created_at:%m-%d %H:%M}",
-                "动作": e.action,
-                "对象": f"{e.target_type} v{e.target_version or '-'}",
-                "状态变化": (f"{e.before_status} → {e.after_status}" if e.after_status else ""),
-                "操作者": f"{e.actor_type}（{e.actor_label}）",
-                "备注": e.note,
-            }
-            for e in events
-        ],
-        width="stretch",
-        hide_index=True,
-    )
+    with c.plate("05", "操作时间线", f"最近 {len(events)} 条"):
+        if not events:
+            c.note("还没有操作记录。确认或驳回一条主张、导出一次，都会记在这里。")
+            return
+        c.table(
+            ["时间", "动作", "对象", "状态变化", "操作者", "备注"],
+            [
+                [
+                    f"{e.created_at:%m-%d %H:%M}",
+                    e.action,
+                    f"{e.target_type} v{e.target_version or '-'}",
+                    (f"{e.before_status} → {e.after_status}" if e.after_status else "—"),
+                    f"{e.actor_type}（{e.actor_label}）",
+                    e.note,
+                ]
+                for e in events
+            ],
+        )
 
 
 def render(settings: Settings) -> None:
-    page_header("导出与历史", "带风险的导出：正文 + 待核实清单 + 审核记录", icon="④")
-    mode_banner(settings)
     repo = get_repo(settings)
-
     project_id, project = require_project(repo)
+    records = repo.list_exports(project_id) if project_id else []
+    rows = review_summary(repo, project_id) if project_id else []
+    pending_total = sum(r.pending for r in rows)
+
+    c.page_header(
+        "导出与历史",
+        "带风险的导出：正文 + 待核实清单 + 审核记录。审核没做完也能导出，但风险跟着文件走。",
+        eyebrow=f"CREATORFLOW · ④ 导出与历史 · V{VERSION}",
+        readout=[
+            ("待核实", f"!{pending_total}"),
+            ("内容", f"{len(rows)} 份"),
+            ("导出记录", f"{len(records)} 次"),
+        ],
+        page_key="export",
+    )
+    mode_banner(settings)
+
     if not project:
-        st.info("请先在「① 项目与资料」里新建项目或载入一个演示示例。")
-        footer(settings, VERSION)
+        c.empty(
+            "还没有可以导出的项目",
+            "先去「① 项目与资料」新建项目或载入一个演示示例，再回来导出。",
+        )
+        c.next_step("回 ① 项目与资料 建项目、加资料", "有了内容才有东西可导出")
+        footer(settings, VERSION, page="EXPORT")
         return
 
-    st.caption(f"当前项目：**{project.name}**")
-    export_tab, history_tab = st.tabs(["📤 导出", "🕒 历史与审核记录"])
+    c.hint(f"当前项目：{project.name}")
+
+    export_tab, history_tab = st.tabs(["导出", "历史与审核记录"])
     with export_tab:
         _export_tab(repo, project_id, settings)
     with history_tab:
         _history_tab(repo, project_id)
 
-    footer(settings, VERSION)
+    if records:
+        c.next_step("这一步走完了；改完内容再回来导一版", "每次导出都会记进上面的历史表")
+    else:
+        c.next_step("勾部件、选版本，按下「生成 Markdown 导出」", "待核实清单会跟着文件一起走，不会消失")
+    footer(settings, VERSION, page="EXPORT")
 
     done = st.session_state.pop(SESSION_EXPORT_DONE, None)
     if isinstance(done, dict):

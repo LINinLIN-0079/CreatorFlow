@@ -13,8 +13,8 @@ import streamlit as st
 
 from config.logging_conf import get_logger, setup_logging
 from config.settings import Settings, SettingsError, load_settings
-from ui import connection
-from ui.html_hints import apply_language_hints
+from ui import components, connection, runtime, theme
+from ui.html_hints import apply_live_motion
 
 APP_VERSION = "0.1.0"
 
@@ -48,17 +48,29 @@ def _bootstrap() -> Settings:
     return settings
 
 
-def _sidebar(settings: Settings, base: Settings) -> str:
+def _sidebar(settings: Settings, base: Settings, step: runtime.Journey) -> str:
+    # 支持 ?page=② 策略工作台 这种深链：验收截图、给评委直接指某一页时省一次点击。
+    # 认不出来就回第一页，不报错。
+    wanted = st.query_params.get("page", "")
+    start = list(PAGES).index(wanted) if wanted in PAGES else 0
     with st.sidebar:
-        st.title("🧭 CreatorFlow")
+        st.title("CreatorFlow")
         st.caption("AI 传播工作台 · 本地运行 · 无需联网")
-        choice = st.radio("页面", list(PAGES), label_visibility="collapsed")
+        st.markdown(
+            f'<div class="cf-eyebrow" style="margin:.9rem 0 .3rem"><i></i>卷宗索引 · '
+            f"{len(PAGES):02d}</div>",
+            unsafe_allow_html=True,
+        )
+        choice = st.radio("页面", list(PAGES), index=start, label_visibility="collapsed")
+        # 一行进度：走了几步、下一步做什么。侧栏只放文字，不放控件。
+        components.sidebar_journey(step.done, runtime.FLOW_TOTAL, step.next_label)
         st.divider()
+        # 下面三行是「当前这一卷是谁签的」：模式、模型、版本，测试也按它们断言
         st.caption(connection.mode_caption(base, settings))
         st.caption(f"模型：`{settings.model}`")
         st.caption(f"版本：v{APP_VERSION}")
         if settings.effective_mode == "mock":
-            st.caption("🧪 离线演示模式：配好 `.env` 里的密钥即可切换真实模型。")
+            st.caption("离线演示模式：配好 `.env` 里的密钥即可切换真实模型。")
         connection.render_panel(base, settings)
     return choice
 
@@ -68,15 +80,20 @@ def main() -> None:
         page_title="CreatorFlow · AI 传播工作台",
         page_icon="🧭",
         layout="wide",
-        initial_sidebar_state="expanded",
+        initial_sidebar_state="auto",
     )
-    # Streamlit 自带 index.html 是 lang="en"，浏览器会因此建议"翻译英文页面"，
-    # 一旦翻译，DOM 被替换后 Streamlit 重渲染会抛 removeChild（用户实测过）。
-    # 这里尽力把父页面标成中文并禁止整页翻译（同源 iframe 内联脚本）。
-    apply_language_hints()
+    # 全局皮肤（纸、墨、发丝线、动效）必须在任何页面渲染之前注入
+    theme.apply_theme()
     base = _bootstrap()
     settings = connection.effective_settings(base)
-    choice = _sidebar(settings, base)
+    # 进度取自库里现有的事实（有没有资料/策略/内容/导出），只读，不改状态。
+    step = runtime.journey(runtime.get_repo(settings))
+    choice = _sidebar(settings, base, step)
+    # 同源注入（每次 rerun 一次）：把父页面标成中文、禁掉整页翻译，并把「方块小鱼」
+    # 挂到页面右下那片水里。Streamlit 的 index.html 是 lang="en"，浏览器会建议"翻译
+    # 英文页面"，一旦翻译，DOM 被替换后重渲染会抛 removeChild（用户实测过）。
+    # 心情由页面写入 session_state，这里取一次就清掉——只当表情信号，不参与业务判断。
+    apply_live_motion(st.session_state.pop("cf_mood", "idle"))
     module = __import__(PAGES[choice], fromlist=["render"])
     module.render(settings)
 

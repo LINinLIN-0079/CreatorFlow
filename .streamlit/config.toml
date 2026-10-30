@@ -5,3 +5,15 @@ toolbarMode = "minimal"
 [server]
 # 关掉使用统计上报，本地也不外连
 enableStaticServing = false
+
+# 主题：暖纸 + 墨 + 单色氧化红。只设颜色与字体族，不引入外部字体文件（离线可跑）。
+# 具体排版、发丝线、动效在 ui/theme.py 的 CSS 里，这里只对齐 Streamlit 自己的控件色。
+# primaryColor 取墨色而不是氧化红：选中的多选标签、滑块、勾选框会被它整片染色，
+# 氧化红一染就是一排红块，把"待确认"那点红色稀释掉了；红只留给 CSS 里的提示与角标。
+[theme]
+base = "light"
+primaryColor = "#17140D"
+backgroundColor = "#E8E1D2"
+secondaryBackgroundColor = "#DDD4C0"
+textColor = "#17140D"
+font = "sans serif"

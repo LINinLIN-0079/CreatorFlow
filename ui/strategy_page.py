@@ -1,7 +1,7 @@
-"""页面 ② 策略工作台。
-
-输入是项目的资料，输出是「可执行」的传播策略：目标、受众洞察（明确标为假设）、
-核心信息、内容支柱、渠道计划、执行清单、还缺什么信息。
+"""② 策略工作台 —— 方向 D「案卷」重写。
+本次改动：① 页头换成眉标 + 标题 + 读数带（当前版本 / 假设待验证 / 用到的资料）；
+          ② 生成失败不再 with st.spinner + st.stop（会永远停在"正在生成"），改 st.status 收口；
+          ③ 正文按 目标 → 洞察 → 核心信息 → 支柱 → 渠道 → 清单 排成字段表 + 双列面板。
 """
 
 from __future__ import annotations
@@ -13,209 +13,332 @@ from core.schemas import as_dict
 from services.errors import ServiceError
 from services.export_service import export_strategy
 from services.strategy_service import generate_strategy
-from ui.common import footer, page_header, mode_banner
+from ui import components as c
+from ui.common import footer, mode_banner
 from ui.runtime import get_llm, get_repo, require_project
 
 VERSION = "0.1.0"
 
 
-def _render_strategy(strategy) -> None:
-    st.markdown(f"#### 传播目标\n{strategy.objective or '—'}")
+def _flag(value) -> str:
+    return str(getattr(value, "value", value))
 
-    st.markdown("#### 受众洞察")
-    for item in strategy.audience_insights:
-        data = as_dict(item)
-        text = data.get("text", "")
-        is_assumption = data.get("is_assumption", True)
-        tag = "**〔假设，待验证〕** " if is_assumption else ""
-        st.markdown(f"- {tag}{text}")
 
-    st.markdown("#### 核心信息")
-    for item in strategy.key_messages:
-        data = as_dict(item)
-        text = data.get("text", "")
-        priority = data.get("priority", "")
-        st.markdown(f"- {text}" + (f"  `优先级 {priority}`" if priority else ""))
+def _assumptions(draft) -> int:
+    """这一版里有几处被模型自己标成「假设」。"""
+    return sum(1 for item in draft.audience_insights if as_dict(item).get("is_assumption", True))
 
-    cols = st.columns(2)
-    with cols[0]:
-        st.markdown("#### 内容支柱")
-        for item in strategy.content_pillars:
-            data = as_dict(item)
-            name = data.get("name", "")
-            angle = data.get("angle", "")
-            st.markdown(f"- **{name}**：{angle}")
-    with cols[1]:
-        st.markdown("#### 渠道计划")
-        for item in strategy.channel_plan:
-            data = as_dict(item)
-            st.markdown(
-                f"- **{data.get('platform', '')}** · {data.get('cadence', '')}"
-                f"  \n{data.get('note', '')}"
-            )
 
-    st.markdown("#### 执行清单")
-    for i, item in enumerate(strategy.execution_checklist, start=1):
-        data = as_dict(item)
-        st.markdown(
-            f"{i}. {data.get('step', '')} — 责任：{data.get('owner', '')}；"
-            f"时间：{data.get('due_hint', '')}"
+def _receipt(repo, draft) -> None:
+    """生成凭据：用哪版提示词、哪个模型、多久、试了几次——都在库里，不是猜的。"""
+    run = repo.get_prompt_run(draft.prompt_run_id) if draft.prompt_run_id else None
+    if run is None:
+        c.receipt([("模型", "—"), ("提示词", "—"), ("耗时", "—"), ("尝试", "—"), ("模式", "—")])
+        return
+    c.receipt(
+        [
+            ("模型", run.model_name or "—"),
+            ("提示词", run.prompt_version),
+            ("耗时", f"{run.latency_ms} ms"),
+            ("尝试", f"{run.attempt} 次"),
+            ("模式", _flag(run.llm_mode)),
+        ]
+    )
+
+
+def _render_body(draft) -> None:
+    """策略正文：能扫读、能念出来、不美化。"""
+    c.fields([("目标 OBJECTIVE", draft.objective or "—")])
+
+    insights = [as_dict(item) for item in draft.audience_insights]
+    if insights:
+        c.fields(
+            [
+                (
+                    f"受众洞察 {i}",
+                    item.get("text", ""),
+                    bool(item.get("is_assumption", True)),
+                )
+                for i, item in enumerate(insights, start=1)
+            ]
+        )
+    else:
+        c.hint("模型没有给出受众洞察——这条策略在「对谁说话」上是空的。")
+
+    messages = [as_dict(item) for item in draft.key_messages]
+    if messages:
+        c.fields(
+            [
+                (f"核心信息 {i} · 优先级 {item.get('priority', '—')}", item.get("text", ""))
+                for i, item in enumerate(messages, start=1)
+            ]
         )
 
-    if strategy.missing_information:
-        st.warning("**还缺这些信息**（模型主动说明，不是它编的）：")
-        for item in strategy.missing_information:
-            st.markdown(f"- {item}")
+    left, right = st.columns(2)
+    with left:
+        st.markdown('<div class="cf-flabel">内容支柱 PILLARS</div>', unsafe_allow_html=True)
+        for item in draft.content_pillars:
+            data = as_dict(item)
+            st.markdown(f"**{c.esc(data.get('name', ''))}**　{data.get('angle', '')}")
+    with right:
+        st.markdown('<div class="cf-flabel">渠道计划 CHANNELS</div>', unsafe_allow_html=True)
+        for item in draft.channel_plan:
+            data = as_dict(item)
+            st.markdown(
+                f"**{c.esc(data.get('platform', ''))}**　{data.get('cadence', '')}",
+                unsafe_allow_html=True,
+            )
+            if data.get("note"):
+                st.caption(data["note"])
+
+    if draft.execution_checklist:
+        st.markdown('<div class="cf-flabel">执行清单 CHECKLIST</div>', unsafe_allow_html=True)
+        for i, item in enumerate(draft.execution_checklist, start=1):
+            data = as_dict(item)
+            st.markdown(
+                f'<div class="cf-step"><span class="no">{i:02d}</span>'
+                f'<span class="t">{c.esc(data.get("step", ""))}</span>'
+                f'<span class="m">{c.esc(data.get("owner", "") or "未指定")} · '
+                f'{c.esc(data.get("due_hint", "") or "未指定")}</span></div>',
+                unsafe_allow_html=True,
+            )
+
+    if draft.missing_information:
+        c.note(
+            "；".join(draft.missing_information),
+            bold="还缺这些信息（模型主动说明，不是它编的）：",
+        )
 
 
 def render(settings: Settings) -> None:
-    page_header(
+    repo = get_repo(settings)
+    project_id, project = require_project(repo)
+
+    sources = repo.list_sources(project_id) if project else []
+    versions = repo.list_strategies(project_id) if project else []  # version DESC
+    latest = versions[0] if versions else None
+    pending_assumptions = _assumptions(latest) if latest else 0
+
+    c.page_header(
         "策略工作台",
-        "从资料到可执行方案：目标 → 洞察（标为假设）→ 核心信息 → 支柱 → 渠道 → 清单",
-        icon="②",
+        "把资料变成一份能照着执行的策略。每一版都留底，能回看、能比对。",
+        eyebrow=f"CREATORFLOW · ② 策略工作台 · V{VERSION}",
+        readout=[
+            ("当前版本", f"v{latest.version}" if latest else "—"),
+            ("假设待验证", f"!{pending_assumptions}" if pending_assumptions else "0"),
+            ("资料", f"{len(sources)} 条"),
+        ],
+        page_key="strategy",
     )
     mode_banner(settings)
-    repo = get_repo(settings)
-    llm = get_llm(settings)
 
-    project_id, project = require_project(repo)
     if not project:
-        st.info("请先在「① 项目与资料」里新建项目或载入一个演示示例。")
+        c.empty("还没有项目", "请先在「① 项目与资料」里新建项目，或载入一个演示示例。")
+        c.next_step("回 ① 项目与资料 建项目、加资料", "策略是按资料写的，没有资料只能写空话")
         footer(settings, VERSION)
         return
 
-    sources = repo.list_sources(project_id)
-    st.caption(f"当前项目：**{project.name}** · 资料 {len(sources)} 条")
-
-    # 选资料：默认全选（多数情况就是全用），但允许这次只用其中几条——
-    # 比如新拿到的两三条资料要单独试一版，不想让旧资料把方向带偏。
-    by_id = {item.source_id: item for item in sources}
-    chosen: list[str] = []
-    if sources:
-        labels = {
-            item.source_id: f"{item.source_id} · {item.title}"
-            + ("（演示）" if item.is_demo_data else "")
-            for item in sources
-        }
-        chosen = st.multiselect(
-            "这次用哪些资料",
-            options=[item.source_id for item in sources],
-            default=[item.source_id for item in sources],
-            format_func=lambda sid: labels.get(sid, sid),
-            key=f"cf_strategy_sources_{project_id}",
-            help="只喂给模型的资料会被当成「本次的事实边界」；没选的资料它看不到，也就不会引用。",
+    if latest and pending_assumptions:
+        c.note(
+            f"这条策略里有 {pending_assumptions} 处假设——生成时没有资料能支撑，执行前需要你自己确认。"
+            "标了「假设」的地方，别当成已经查证过的事实。",
+            bold="待确认",
         )
-        if not chosen:
+
+    # ── 01 资料与版本 ────────────────────────────────────────────────
+    by_id = {item.source_id: item for item in sources}
+    labels = {
+        item.source_id: f"{item.source_id} · {item.title}" + ("（演示）" if item.is_demo_data else "")
+        for item in sources
+    }
+    version_labels = [
+        f"v{draft.version} · {draft.created_at:%m-%d %H:%M}"
+        + ("（最新）" if latest and draft.version == latest.version else "")
+        for draft in versions
+    ]
+
+    with c.plate(
+        "01",
+        "资料与版本",
+        f"{len(sources)} 条资料 · {len(versions)} 个版本" if versions else f"{len(sources)} 条资料",
+    ):
+        cols = st.columns([3, 2], vertical_alignment="bottom")
+        with cols[0]:
+            chosen = st.multiselect(
+                "这次用哪些资料",
+                options=[item.source_id for item in sources],
+                default=[item.source_id for item in sources],
+                format_func=lambda sid: labels.get(sid, sid),
+                key=f"cf_strategy_sources_{project_id}",
+                help="只喂给模型的资料会被当成「本次的事实边界」；没选的资料它看不到，也就不会引用。",
+                disabled=not sources,
+            )
+        with cols[1]:
+            if versions:
+                picked = st.selectbox(
+                    "查看哪一版策略",
+                    version_labels,
+                    index=0,
+                    key=f"cf_strategy_version_{project_id}_{len(versions)}",
+                    help="历史版本只读；要改内容请用「生成新版本策略」再对比。",
+                )
+                shown = versions[version_labels.index(picked)]
+            else:
+                shown = None
+
+        if sources and not chosen:
             st.warning("至少要选一条资料。")
-        elif len(chosen) < len(sources):
-            st.caption(
+        elif sources and len(chosen) < len(sources):
+            c.hint(
                 f"本次只用 {len(chosen)}/{len(sources)} 条资料："
                 + "、".join(chosen)
                 + "。没选的资料模型看不到。"
             )
 
-    flash = st.session_state.pop("cf_strategy_flash", None)
-    if flash:
-        st.success(flash["text"])
-        st.caption(flash["detail"])
-
-    versions = repo.list_strategies(project_id)  # version DESC
-    latest = versions[0] if versions else None
-
-    left, right = st.columns([1, 2])
-    with left:
-        clicked = st.button(
+        action, meta = st.columns([1, 2], vertical_alignment="center")
+        clicked = action.button(
             "生成新版本策略" if latest else "生成传播策略",
             type="primary",
             disabled=not chosen,
             help=None if chosen else "至少需要一条资料才能生成",
         )
-    with right:
         if latest:
-            st.caption(f"最新：v{latest.version} · 生成于 {latest.created_at:%m-%d %H:%M} · 共 {len(versions)} 版")
+            meta.markdown(
+                f'<div class="cf-hint">最新 v{latest.version} · 生成于 '
+                f'{latest.created_at:%m-%d %H:%M} · 失败会自动重试，最多 5 次，不会覆盖旧版本</div>',
+                unsafe_allow_html=True,
+            )
         else:
-            st.caption("还没有策略。点左边生成第一版。")
+            meta.markdown(
+                '<div class="cf-hint">还没有策略。点左边生成第一版，会写进库、留版本号。</div>',
+                unsafe_allow_html=True,
+            )
+
+    flash = st.session_state.pop("cf_strategy_flash", None)
+    if flash:
+        # 生成成功：墨线从左扫到底（M3），只演一次，不像进度条那样循环
+        c.note(flash["text"], tone="ok", wipe=True, bold="已完成")
+        c.hint(flash["detail"])
 
     if clicked:
-        with st.spinner("正在生成策略……（失败会自动重试，最多 5 次）"):
+        # 不能用 with st.spinner(...): st.stop()——页面会永远停在"正在生成"。
+        # st.status 自己收尾：成功变 complete、失败变 error，错误信息留在页面上。
+        run = None
+        failure = None
+        with st.status("正在生成策略……（失败会自动重试，最多 5 次）", expanded=False) as status:
             try:
-                run = generate_strategy(
-                    project_id, repo=repo, llm=llm, source_ids=chosen
-                )
+                run = generate_strategy(project_id, repo=repo, llm=get_llm(settings), source_ids=chosen)
             except ServiceError as exc:
-                st.error(f"生成失败：{exc.message_zh}")
-                if exc.error_class:
-                    st.caption(f"错误类型：`{exc.error_class}`")
-                st.stop()
-        st.session_state["cf_strategy_flash"] = {
-            "text": f"已生成策略 v{run.strategy.version}",
-            "detail": (
-                f"模式 `{run.llm.mode}` · 提示词 `{run.llm.prompt_version}` · "
-                f"耗时 {run.llm.elapsed_ms} ms · 尝试 {len(run.llm.attempts)} 次 · "
-                f"用资料 {len(chosen)}/{len(sources)} 条"
-            ),
-        }
-        st.rerun()
+                failure = exc
+                status.update(label=f"生成失败：{exc.message_zh}", state="error")
+            else:
+                status.update(label=f"已生成策略 v{run.strategy.version}", state="complete")
 
-    st.divider()
-    if not versions:
-        st.info("生成后会在这里看到目标、洞察、核心信息、内容支柱、渠道计划与执行清单。")
+        if failure is not None:
+            st.session_state["cf_mood"] = "sad"
+            st.error(f"生成失败：{failure.message_zh}")
+            if failure.error_class:
+                st.caption(f"错误类型：`{failure.error_class}`")
+        else:
+            st.session_state["cf_mood"] = "happy"
+            st.session_state["cf_strategy_flash"] = {
+                "text": f"已生成策略 v{run.strategy.version}",
+                "detail": (
+                    f"模式 {run.llm.mode} · 提示词 {run.llm.prompt_version} · "
+                    f"耗时 {run.llm.elapsed_ms} ms · 尝试 {len(run.llm.attempts)} 次 · "
+                    f"用资料 {len(chosen)}/{len(sources)} 条"
+                ),
+            }
+            st.rerun()
+
+    if not latest:
+        c.empty(
+            "这一版还没有内容",
+            "选好资料、点上面的「生成传播策略」，这里会出现目标、洞察、核心信息、内容支柱、渠道计划与执行清单。",
+        )
+        if sources:
+            c.next_step("点「生成传播策略」写第一版", "生成前可以勾选这次用哪些资料")
+        else:
+            c.next_step("回 ① 项目与资料 加一条资料", "没有资料时生成出来的每句话都会标成「假设」")
         footer(settings, VERSION)
         return
 
-    # 版本切换：只读旧版本，不覆盖、不删除。key 里带上版本数量，
-    # 新生成一版后自动回到最新版，而不是停在旧的选择上。
-    labels = [
-        f"v{d.version} · {d.created_at:%m-%d %H:%M}"
-        + ("（最新）" if d.version == latest.version else "")
-        for d in versions
-    ]
-    picked = st.selectbox(
-        "查看哪一版策略",
-        labels,
-        index=0,
-        key=f"cf_strategy_version_{project_id}_{len(versions)}",
-        help="历史版本只读；要改内容请用「生成新版本策略」再对比。",
-    )
-    shown = versions[labels.index(picked)]
-
-    if shown.version != latest.version:
-        st.caption(
+    # ── 历史版本：说清你在看哪一版 ──────────────────────────────────
+    if shown is not None and shown.version != latest.version:
+        c.note(
             f"正在查看历史版本 v{shown.version}（最新为 v{latest.version}）。"
-            "另外两个页面的「生成内容」默认引用最新一版策略。"
+            "另外两个页面的「生成内容」默认引用最新一版策略。",
+            wipe=True,
+            wipe_on=True,
+            bold="旧版本",
         )
-    _render_strategy(shown)
 
-    # 策略也要能单独带走：教练/队友看的是这一版策略，不该逼他们导整份方案。
-    export_col, note_col = st.columns([1, 3])
-    if export_col.button(
-        "导出这一版策略（Markdown）",
-        key=f"cf_export_strategy_{shown.id}",
-        help="只导策略本体；正文与待核实清单在「④ 导出与历史」里导完整方案。",
-    ):
-        try:
-            result = export_strategy(
-                project_id, repo=repo, export_dir=settings.export_dir, strategy_id=shown.id
-            )
-        except ServiceError as exc:
-            st.error(exc.message_zh)
-        else:
-            st.success(f"已导出：{result.filename}")
-            st.download_button(
-                "下载这份策略 Markdown",
-                data=result.doc.markdown,
-                file_name=result.filename,
-                mime="text/markdown",
-                key=f"cf_dl_strategy_{result.record.id}",
-            )
-    note_col.caption("导出会记进「④ 导出与历史」的历史表里，同时写一条导出事件。")
+    # ── 02 策略正文 ──────────────────────────────────────────────────
+    with c.plate("02", "策略正文", f"v{shown.version} · 只读"):
+        _receipt(repo, shown)
+        _render_body(shown)
 
-    with st.expander("版本历史（含目标首句，用于比对）"):
-        for draft in versions:
-            mark = " ← 正在查看" if draft.version == shown.version else ""
-            st.markdown(
-                f"- v{draft.version} · {draft.created_at:%Y-%m-%d %H:%M} · "
-                f"{(draft.objective or '')[:40]}{mark}"
+    # ── 03 版本留底 ──────────────────────────────────────────────────
+    with c.plate("03", "版本留底", f"{len(versions)} 个版本 · 只增不减"):
+        index = next(i for i, draft in enumerate(versions) if draft.id == shown.id)
+        rows = []
+        for i, draft in enumerate(versions):
+            if draft.version == latest.version:
+                state = "当前 · 最新"
+            elif i == index:
+                state = "← 正在查看"
+            else:
+                state = "历史"
+            rows.append(
+                [
+                    f"v{draft.version}",
+                    f"{draft.created_at:%m-%d %H:%M}",
+                    (draft.objective or "—")[:28],
+                    f"{_assumptions(draft)} 处",
+                    state,
+                ]
             )
+        c.table(["版本", "生成时间", "目标（首句）", "假设", "状态"], rows, current=index)
 
+        export_col, note_col = st.columns([1, 2], vertical_alignment="center")
+        if export_col.button(
+            "导出这一版策略（Markdown）",
+            key=f"cf_export_strategy_{shown.id}",
+            help="只导策略本体；正文与待核实清单在「④ 导出与历史」里导完整方案。",
+        ):
+            try:
+                result = export_strategy(
+                    project_id, repo=repo, export_dir=settings.export_dir, strategy_id=shown.id
+                )
+            except ServiceError as exc:
+                st.error(exc.message_zh)
+            else:
+                st.success(f"已导出：{result.filename}")
+                st.download_button(
+                    "下载这份策略 Markdown",
+                    data=result.doc.markdown,
+                    file_name=result.filename,
+                    mime="text/markdown",
+                    key=f"cf_dl_strategy_{result.record.id}",
+                )
+        note_col.markdown(
+            '<div class="cf-hint">导出会记进「④ 导出与历史」的历史表，并写一条导出事件。</div>',
+            unsafe_allow_html=True,
+        )
+
+        with st.expander("版本历史（含目标首句，用于比对）"):
+            for draft in versions:
+                mark = " ← 正在查看" if draft.version == shown.version else ""
+                st.markdown(
+                    f"- v{draft.version} · {draft.created_at:%Y-%m-%d %H:%M} · "
+                    f"{(draft.objective or '')[:40]}{mark}"
+                )
+
+    if versions:
+        c.next_step(
+            "去 ③ 内容编辑与审核，把这一版写成能发的东西",
+            "短视频脚本、口播稿、社交文案都在那一页生成",
+        )
+    else:
+        c.next_step("先在上面生成第一版策略", "生成前可以勾选这次用哪些资料")
     footer(settings, VERSION)

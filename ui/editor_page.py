@@ -1,19 +1,19 @@
-"""页面 ③ 内容编辑与审核（本项目的核心页）。
-
-左边改正文，右边逐条过事实性主张。
-关键规矩：**只有人能把一条主张标成「已人工确认」**——模型做不到，
-因为这个字段根本不在模型能看到的 JSON schema 里；就算它硬塞，Pydantic 也会拒。
+"""③ 内容编辑与审核 —— 方向 D「案卷」重写。
+本次改动：① 页头带读数带（待核实条数 / 主张总数 / 当前版本），待核实的数字用氧化红；
+          ② 生成设置从折叠区提到面板 01（资料 / 策略 / 我的想法），生成按钮与类型选择同一行；
+          ③ 主张卡改成「序号 + 正文 + 状态章 + 来源章」，逐条审、印章动效只在真改动时播一次。
 """
 
 from __future__ import annotations
 
 import streamlit as st
 
+from config.logging_conf import get_logger
 from config.settings import Settings
+from core.enums import ContentType, ReviewStatus
 from core.llm_io import SHOT_SIZES
 from core.schemas import as_dict
 from core.workflow import _TC_RE
-from core.enums import ContentType, ReviewStatus
 from services.content_service import generate_content
 from services.errors import ServiceError
 from services.review_service import (
@@ -22,7 +22,8 @@ from services.review_service import (
     edit_content,
     mark_claim,
 )
-from ui.common import footer, page_header, mode_banner
+from ui import components as c
+from ui.common import footer, mode_banner
 from ui.runtime import get_llm, get_repo, require_project
 
 VERSION = "0.1.0"
@@ -39,10 +40,15 @@ STATUS_LABEL = {
     ReviewStatus.rejected: "已驳回",
 }
 
-STATUS_ICON = {
-    ReviewStatus.needs_review: "🟡",
-    ReviewStatus.human_confirmed: "🟢",
-    ReviewStatus.rejected: "🔴",
+STATUS_CHIP = {
+    ReviewStatus.needs_review: ("warn", "待核实"),
+    ReviewStatus.human_confirmed: ("ok", "已人工确认"),
+    ReviewStatus.rejected: ("bad", "已驳回"),
+}
+
+MARK_KIND = {
+    ReviewStatus.human_confirmed: "ok",
+    ReviewStatus.rejected: "no",
 }
 
 
@@ -76,15 +82,21 @@ def _generate(
                 user_note=user_note,
             )
         except ServiceError as exc:
+            st.session_state["cf_mood"] = "sad"
             status.update(label=f"生成失败：{exc.message_zh}", state="error")
+            # 失败也要有动效：st.error 那条框自己会抖一下（CSS 里按 stAlertContentError 挂的）
             st.error(f"生成失败：{exc.message_zh}")
             if exc.error_class:
                 st.caption(f"错误类型：`{exc.error_class}`")
             return None, exc
-        except Exception as exc:  # noqa: BLE001 - 兜底也要把状态改掉
+        except Exception as exc:  # noqa: BLE001 - 兜底也要把状态改掉，并留下日志
+            # 不是静默吞：异常原文同时进页面和日志，方便复现。
+            get_logger().exception("生成内容时出现未预期异常")
+            st.session_state["cf_mood"] = "sad"
             status.update(label=f"生成失败：{type(exc).__name__}: {exc}", state="error")
             st.error(f"生成失败：{type(exc).__name__}: {exc}")
             return None, exc
+        st.session_state["cf_mood"] = "happy"
         status.update(
             label=f"已生成 v{run.content.version}（{len(run.claims)} 条主张待核实）",
             state="complete",
@@ -161,7 +173,7 @@ def _shots_table(repo, content) -> None:
     if content.content_type is not ContentType.short_video_script or not shots:
         return
 
-    st.markdown("**分镜（可直接改，改完保存为新版本）**")
+    st.markdown('<div class="cf-flabel">分镜 SHOTS　可直接改，改完存成新版本</div>', unsafe_allow_html=True)
     edited = st.data_editor(
         _shots_to_rows(content),
         num_rows="dynamic",
@@ -176,7 +188,7 @@ def _shots_table(repo, content) -> None:
             "口播": st.column_config.TextColumn(width="medium"),
         },
     )
-    col_note, col_save = st.columns([3, 1])
+    col_note, col_save = st.columns([3, 1], vertical_alignment="bottom")
     note = col_note.text_input(
         "这次改了什么（分镜）",
         key=f"cf_shot_note_{content.id}",
@@ -204,21 +216,31 @@ def _shots_table(repo, content) -> None:
 
 
 def _claim_row(repo, claim) -> None:
+    """一条主张：左边是它说了什么、凭什么；右边只能由人按下确认或驳回。"""
     status = claim.review_status
+    kind, label = STATUS_CHIP[status]
     with st.container(border=True):
-        head, actions = st.columns([3, 2])
+        head, actions = st.columns([3, 2], vertical_alignment="top")
         with head:
-            st.markdown(f"{STATUS_ICON[status]} **{claim.seq}. {claim.text}**")
-            bits = [f"`{STATUS_LABEL[status]}`"]
+            # 刚被改过的那一条，播一次盖章或划掉；其余时候什么都不播。
+            mark = c.take_mark(claim.id)
+            text_cls = "cf-cl-text" + (" cf-strike on" if mark == "no" else "")
+            stamp = '<span class="cf-stamp on ok">已确认</span>' if mark == "ok" else ""
+            st.markdown(
+                f'<div class="cf-cl"><span class="no">{claim.seq:02d}</span>'
+                f'<span class="{text_cls}">{c.esc(claim.text)}</span>{stamp}</div>',
+                unsafe_allow_html=True,
+            )
+            chips = [c.chip(label, kind)]
             if claim.claim_kind != "factual":
-                bits.append(f"类型 `{claim.claim_kind}`")
+                chips.append(c.chip(str(claim.claim_kind)))
             if claim.validated_source_ids:
-                bits.append("来源 " + "、".join(f"`{s}`" for s in claim.validated_source_ids))
+                chips.append(c.chip("来源 " + "、".join(claim.validated_source_ids)))
             else:
-                bits.append("**无有效来源**")
-            st.caption(" · ".join(bits))
+                chips.append(c.chip("无有效来源", "bad"))
+            st.markdown(f'<div class="cf-chips">{"".join(chips)}</div>', unsafe_allow_html=True)
             if claim.candidate_source_ids and not claim.validated_source_ids:
-                st.caption("候选来源（未通过校验）：" + "、".join(claim.candidate_source_ids))
+                st.caption("候选来源（未通过校验，不能当依据）：" + "、".join(claim.candidate_source_ids))
             if claim.evidence_text:
                 st.caption(f"依据：{claim.evidence_text}")
             if claim.reviewer_note:
@@ -226,7 +248,10 @@ def _claim_row(repo, claim) -> None:
 
         with actions:
             note = st.text_input(
-                "审核备注", key=f"note_{claim.id}", placeholder="为什么这样判断", label_visibility="collapsed"
+                "审核备注",
+                key=f"note_{claim.id}",
+                placeholder="为什么这样判断",
+                label_visibility="collapsed",
             )
             col_ok, col_no = st.columns(2)
             if col_ok.button("✅ 确认无误", key=f"ok_{claim.id}"):
@@ -244,27 +269,34 @@ def _mark(repo, claim_id: str, status: ReviewStatus, note: str) -> None:
     except ReviewError as exc:
         st.warning(exc.message_zh)
         return
+    c.mark_put(claim_id, MARK_KIND[status])
     st.rerun()
 
 
 def _render_content(repo, llm, project_id: str, content) -> None:
-    st.markdown(f"#### {content.title}")
-    st.caption(
-        f"v{content.version} · {TYPE_LABEL.get(content.content_type, content.content_type)} · "
-        f"{content.created_at:%Y-%m-%d %H:%M}"
-    )
+    counts = {"待核实": 0, "已人工确认": 0, "已驳回": 0}
+    claims = repo.claims_for_content(content.id)
+    for claim in claims:
+        counts[STATUS_LABEL[claim.review_status]] += 1
 
-    issues = repo.list_issues(content.id)
-    if issues:
-        st.warning(
-            "校验发现的问题（正文未被自动改写，请你决定怎么改）："
-        )
-        for issue in issues:
-            target = issue.claim_id or "全文"
-            st.markdown(f"- `{issue.code}` · {target}：{issue.detail or '—'}")
+    # ── 正文 ────────────────────────────────────────────────────────
+    with c.plate(
+        "02",
+        "正文",
+        f"v{content.version} · {TYPE_LABEL.get(content.content_type, content.content_type)}",
+    ):
+        st.markdown(f'<div class="cf-doc-title">{c.esc(content.title)}</div>', unsafe_allow_html=True)
+        c.hint(f"v{content.version} · 生成于 {content.created_at:%Y-%m-%d %H:%M} · 改完保存会生成新版本，旧版仍可回看")
 
-    left, right = st.columns([3, 2])
-    with left:
+        issues = repo.list_issues(content.id)
+        if issues:
+            c.note(
+                "；".join(
+                    f"{issue.claim_id or '全文'}：{issue.detail or '—'}" for issue in issues
+                ),
+                bold="校验发现的问题（正文没有被自动改写，请你决定怎么改）：",
+            )
+
         with st.form(f"edit_{content.id}"):
             body = st.text_area("正文（改完点保存，会产生新版本）", value=content.body, height=320)
             note = st.text_input("这次改了什么", placeholder="例如：删掉没有来源的那句")
@@ -277,6 +309,7 @@ def _render_content(repo, llm, project_id: str, content) -> None:
             else:
                 st.success(f"已保存为 v{result.content.version}")
                 st.rerun()
+
         _shots_table(repo, content)
 
         if content.content_type is ContentType.short_video_script:
@@ -287,11 +320,12 @@ def _render_content(repo, llm, project_id: str, content) -> None:
                 for item in repo.list_contents(project_id)
                 if item.content_type is ContentType.video_copy
             ]
-            st.divider()
-            st.markdown("**配套口播文案**")
+            st.markdown('<div class="cf-flabel">配套口播文案 VOICEOVER</div>', unsafe_allow_html=True)
             if copies:
                 latest_copy = max(copies, key=lambda item: item.version)
-                st.caption(f"已生成口播文案 v{latest_copy.version}（切到「视频文案（口播稿）」逐条审核）")
+                c.hint(
+                    f"已生成口播文案 v{latest_copy.version}（切到「视频文案（口播稿）」逐条审核）"
+                )
             label = "按这一版分镜重新生成口播文案" if copies else "按这一版分镜生成口播文案"
             if st.button(label, key=f"cf_copy_from_{content.id}", type="primary"):
                 run, error = _generate(
@@ -305,18 +339,33 @@ def _render_content(repo, llm, project_id: str, content) -> None:
                     )
                     st.rerun()
 
-    with right:
-        claims = repo.claims_for_content(content.id)
-        counts = {"待核实": 0, "已人工确认": 0, "已驳回": 0}
-        for claim in claims:
-            counts[STATUS_LABEL[claim.review_status]] += 1
-        st.markdown(
-            f"#### 事实性主张（{len(claims)}）\n"
-            f"🟡 待核实 {counts['待核实']} · 🟢 已确认 {counts['已人工确认']} · "
-            f"🔴 已驳回 {counts['已驳回']}"
+    # ── 主张审核 ────────────────────────────────────────────────────
+    with c.plate(
+        "03",
+        "主张审核",
+        f"{len(claims)} 条 · 待核实 {counts['待核实']}",
+    ):
+        band = [
+            ("待核实", f"!{counts['待核实']}" if counts["待核实"] else "0"),
+            ("已确认", str(counts["已人工确认"])),
+            ("已驳回", str(counts["已驳回"])),
+            ("合计", str(len(claims))),
+        ]
+        cells = "".join(
+            f'<div><div class="v{" alert" if v.startswith("!") else ""}">'
+            f'{c.esc(v[1:] if v.startswith("!") else v)}</div>'
+            f'<div class="k">{c.esc(k)}</div></div>'
+            for k, v in band
         )
-        if counts["待核实"] == 0 and claims:
-            st.success("本篇所有主张都已人工过一遍。导出时可标注为已全部审核。")
+        st.markdown(f'<div class="cf-readout">{cells}</div>', unsafe_allow_html=True)
+
+        if not claims:
+            c.empty("这篇没有抽到事实性主张", "模型认为这段没有需要逐条核实的事实陈述——仍请你通读一遍。")
+        elif counts["待核实"] == 0:
+            st.success("本篇所有主张都已人工处理过。导出时待核实清单会写明这一情况。")
+        else:
+            c.hint("每条都要你亲手点一下：确认，或者驳回。模型不能替你把它们标成已确认。")
+
         for claim in claims:
             _claim_row(repo, claim)
 
@@ -334,65 +383,40 @@ def _render_content(repo, llm, project_id: str, content) -> None:
 
 
 def render(settings: Settings) -> None:
-    page_header(
-        "内容编辑与审核",
-        "三类内容：短视频脚本、配套口播文案、社交文案。正文可改；每条事实性主张都要能指回一条资料",
-        icon="③",
-    )
-    mode_banner(settings)
     repo = get_repo(settings)
     llm = get_llm(settings)
-
     project_id, project = require_project(repo)
+
+    contents = repo.list_contents(project_id) if project else []
+    pending_total = sum(
+        1
+        for item in contents
+        for claim in repo.claims_for_content(item.id)
+        if claim.review_status is ReviewStatus.needs_review
+    )
+    newest = max((item.version for item in contents), default=0)
+
+    c.page_header(
+        "内容编辑与审核",
+        "正文可改；每条事实性主张都要能指回一条资料。确认与驳回只能由人按下。",
+        eyebrow=f"CREATORFLOW · ③ 内容编辑与审核 · V{VERSION}",
+        readout=[
+            ("待核实", f"!{pending_total}" if pending_total else "0"),
+            ("内容版本", f"v{newest}" if newest else "—"),
+            ("资料", f"{len(repo.list_sources(project_id)) if project else 0} 条"),
+        ],
+        page_key="editor",
+    )
+    mode_banner(settings)
+
     if not project:
-        st.info("请先在「① 项目与资料」里新建项目或载入一个演示示例。")
+        c.empty("还没有项目", "请先在「① 项目与资料」里新建项目，或载入一个演示示例。")
+        c.next_step("回 ① 项目与资料 建项目、加资料", "有了资料和策略，这一页才能写出有出处的内容")
         footer(settings, VERSION)
         return
 
-    st.caption(f"当前项目：**{project.name}**")
-
     sources_all = repo.list_sources(project_id)
     strategies = repo.list_strategies(project_id)
-    with st.expander("⚙️ 生成设置（参考哪些资料、哪一版策略、你自己的想法）", expanded=False):
-        st.caption(
-            "不选资料等于全部；模型只会看到你勾选的资料，也只会引用它们。"
-            "「我的想法」会原样进提示词，优先级高于策略，但不能违反资料里的事实。"
-        )
-        picked_sources: list[str] = []
-        if sources_all:
-            picked_sources = st.multiselect(
-                "这次参考哪些资料",
-                options=[item.source_id for item in sources_all],
-                default=[item.source_id for item in sources_all],
-                format_func=lambda sid: next(
-                    (f"{sid} · {item.title[:24]}" for item in sources_all if item.source_id == sid), sid
-                ),
-                key=f"cf_gen_sources_{project_id}",
-            )
-        else:
-            st.warning("这个项目还没有资料，生成出来的内容会全部标为待核实。")
-
-        strategy_choice: str | None = None
-        if strategies:
-            options = [item.version for item in strategies]
-            picked = st.selectbox(
-                "参考哪一版策略",
-                options,
-                index=0,
-                format_func=lambda v: f"v{v}（最新）" if v == options[0] else f"v{v}",
-                key=f"cf_gen_strategy_{project_id}",
-            )
-            strategy_choice = next(item.id for item in strategies if item.version == picked)
-        else:
-            st.caption("还没有策略：先到「② 策略工作台」生成一版，生成内容时会自动参考最新策略。")
-
-        user_note = st.text_area(
-            "我的想法 / 要求（可留空）",
-            key=f"cf_gen_note_{project_id}",
-            height=90,
-            placeholder="例如：开头要提到价格；不要用「宝子们」这种称呼；结尾引导到店体验。",
-        )
-
     content_type = st.radio(
         "内容类型",
         list(ContentType),
@@ -401,38 +425,66 @@ def render(settings: Settings) -> None:
         key=f"cf_content_type_{project_id}",
     )
 
+    # ── 01 生成设置 ──────────────────────────────────────────────────
+    with c.plate(
+        "01",
+        "生成设置",
+        f"{len(sources_all)} 条资料 · {len(strategies)} 版策略",
+    ):
+        cols = st.columns([3, 2], vertical_alignment="bottom")
+        with cols[0]:
+            picked_sources: list[str] = []
+            if sources_all:
+                picked_sources = st.multiselect(
+                    "这次参考哪些资料",
+                    options=[item.source_id for item in sources_all],
+                    default=[item.source_id for item in sources_all],
+                    format_func=lambda sid: next(
+                        (f"{sid} · {item.title[:24]}" for item in sources_all if item.source_id == sid),
+                        sid,
+                    ),
+                    key=f"cf_gen_sources_{project_id}",
+                    help="模型只会看到你勾选的资料，也只会引用它们。",
+                )
+            else:
+                st.warning("这个项目还没有资料，生成出来的内容会全部标为待核实。")
+        with cols[1]:
+            strategy_choice: str | None = None
+            if strategies:
+                options = [item.version for item in strategies]
+                picked = st.selectbox(
+                    "参考哪一版策略",
+                    options,
+                    index=0,
+                    format_func=lambda v: f"v{v}（最新）" if v == options[0] else f"v{v}",
+                    key=f"cf_gen_strategy_{project_id}",
+                )
+                strategy_choice = next(item.id for item in strategies if item.version == picked)
+            else:
+                c.hint("还没有策略：先到「② 策略工作台」生成一版，这里会自动参考最新那版。")
 
-    contents = [c for c in repo.list_contents(project_id) if c.content_type == content_type]
-
-    if not contents:
-        st.info(
-            f"这个项目还没有{TYPE_LABEL[content_type]}。生成一版开始审核——"
-            "生成的内容里每条事实性主张都会默认是「待核实」。"
+        user_note = st.text_area(
+            "我的想法 / 要求（可留空）",
+            key=f"cf_gen_note_{project_id}",
+            height=76,
+            placeholder="例如：开头要提到价格；不要用「宝子们」这种称呼；结尾引导到店体验。",
         )
-        if st.button("生成内容", type="primary"):
-            run, error = _generate(
-                repo,
-                llm,
-                project_id,
-                content_type,
-                source_ids=picked_sources or None,
-                strategy_id=strategy_choice,
-                user_note=user_note,
-            )
-            if run is not None:
-                st.rerun()
-        footer(settings, VERSION)
-        return
 
-    versions = {c.version: c for c in contents}
-    latest = max(versions)
-    chosen = st.selectbox(
-        "版本", sorted(versions, reverse=True), index=0, format_func=lambda v: f"v{v} · {versions[v].title}"
-    )
-    content = versions[chosen]
+        filtered = [item for item in contents if item.content_type == content_type]
+        action, meta = st.columns([1, 2], vertical_alignment="center")
+        generate_clicked = action.button(
+            "再生成一版" if filtered else "生成内容",
+            type="primary",
+            help="新版本会重新走一遍生成与校验",
+        )
+        meta.markdown(
+            f'<div class="cf-hint">{c.esc(TYPE_LABEL[content_type])} · '
+            f'{"已有 " + str(len(filtered)) + " 个版本" if filtered else "还没有生成过"} · '
+            "每条事实性主张生成后默认是「待核实」</div>",
+            unsafe_allow_html=True,
+        )
 
-    col_gen, col_note = st.columns([1, 3])
-    if col_gen.button("再生成一版", help="新版本会重新走一遍生成与校验"):
+    if generate_clicked:
         run, error = _generate(
             repo,
             llm,
@@ -444,10 +496,38 @@ def render(settings: Settings) -> None:
         )
         if run is not None:
             st.rerun()
-    col_note.caption(
-        "提醒：模型给的 JSON 里没有「审核状态」这个字段，所以它无法把自己写的标成已确认。"
-    )
 
-    st.divider()
+    if not filtered:
+        c.empty(
+            f"还没有{TYPE_LABEL[content_type]}",
+            "点上面的按钮生成一版，就能在这里改正文、改分镜、逐条过主张。"
+            "生成的内容里每条事实性主张都会默认是「待核实」。",
+        )
+        c.next_step(f"点上面生成一版{TYPE_LABEL[content_type]}", "生成后这里会出现正文、分镜表和主张清单")
+        footer(settings, VERSION)
+        return
+
+    versions = {item.version: item for item in filtered}
+    chosen = st.selectbox(
+        "版本",
+        sorted(versions, reverse=True),
+        index=0,
+        format_func=lambda v: f"v{v} · {versions[v].title}",
+        key=f"cf_content_version_{project_id}_{content_type.value}",
+    )
+    content = versions[chosen]
+
     _render_content(repo, llm, project_id, content)
+    pending_left = sum(
+        1
+        for claim in repo.claims_for_content(content.id)
+        if claim.review_status is ReviewStatus.needs_review
+    )
+    if pending_left:
+        c.next_step(
+            f"还有 {pending_left} 条待核实，逐条确认或驳回后再导出",
+            "导出的文件会把它们原样列进「待核实清单」，不会替你标成已确认",
+        )
+    else:
+        c.next_step("这条内容已经全部过审，可以去 ④ 导出", "导出会带上正文、待核实清单和审核记录")
     footer(settings, VERSION)
