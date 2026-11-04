@@ -31,12 +31,16 @@ def repo_for(db_path: str) -> Repository:
 
 
 @st.cache_resource(show_spinner=False)
-def llm_for(mode: str, base_url: str, model: str, key_fp: str, _settings: Settings):
-    """模式/地址/模型/key 指纹任一变化都会重建客户端。
+def llm_for(mode: str, base_url: str, model: str, key_fp: str, flags: str, _settings: Settings):
+    """模式/地址/模型/key 指纹/本地开关 任一变化都会重建客户端。
 
     缓存键里只放 **key 的指纹**（sha256 前 12 位），不放 key 本身；
     参数带前导下划线的 `_settings` 不参与哈希，用来把真正要用的设置传进去
     —— 否则「换了一个 key」会被判成同一个缓存条目，继续用旧客户端。
+
+    `flags` 是本地模型的三个开关（关思考/schema/挂来源）拼成的短指纹：
+    它们不改变地址与模型名，但换一组开关就必须换成新客户端，否则点了
+    「一键切到本机」之后真正跑的仍是带旧开关的那个实例。
     """
     return build_llm(_settings)
 
@@ -52,12 +56,20 @@ def get_repo(settings: Settings) -> Repository:
     return repo_for(str(settings.db_path))
 
 
+def flag_fingerprint(settings: Settings) -> str:
+    """本地模型三个开关的短指纹；进了缓存键，换开关就换客户端。"""
+    return "".join(
+        "1" if on else "0" for on in (settings.no_think, settings.json_schema, settings.attach_sources)
+    )
+
+
 def get_llm(settings: Settings):
     return llm_for(
         settings.effective_mode,
         settings.base_url,
         settings.model,
         key_fingerprint(settings.api_key),
+        flag_fingerprint(settings),
         settings,
     )
 

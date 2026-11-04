@@ -20,10 +20,153 @@ from config.logging_conf import redact
 from config.settings import Settings
 from core.enums import ERROR_HINTS_ZH, LlmErrorClass
 
-__all__ = ["ProbeResult", "list_models", "mask_key", "probe_connection"]
+__all__ = [
+    "LOCAL_DEFAULT_BASE_URL",
+    "LOCAL_DEFAULT_MODELS",
+    "LocalEngineProbe",
+    "ProbeResult",
+    "engine_root",
+    "list_models",
+    "mask_key",
+    "probe_connection",
+    "probe_local_engine",
+]
 
 PROBE_TIMEOUT_S = 10.0
 PROBE_MAX_TOKENS = 8
+
+# 本机推理引擎（Ollama）的默认入口与常用模型名。放在这里而不是 UI 里，
+# 是因为「探测引擎」属于连接自检的一部分，与「探测服务商」共用同一套文案规范。
+LOCAL_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
+LOCAL_DEFAULT_MODELS = ("qwen3-8b-local", "qwen3:8b", "qwen3:4b")
+LOCAL_PROBE_TIMEOUT_S = 2.5
+
+
+@dataclass(frozen=True, slots=True)
+class LocalEngineProbe:
+    """本机推理引擎的探测结果。
+
+    与 `ProbeResult` 分开：那一个是"密钥能不能用"，这一个是"本机有没有装、装了什么"，
+    两者失败时该说的话完全不同（前者要人去控制台，后者要人去双击一个 `.bat`）。
+    """
+
+    running: bool
+    engine_root: str
+    models: tuple[str, ...] = ()
+    message_zh: str = ""
+    latency_ms: int = 0
+    error_class: str | None = None
+
+
+def engine_root(base_url: str) -> str:
+    """把 OpenAI 兼容地址还原成引擎根地址：`…:11434/v1` → `…:11434`。
+
+    探的是引擎自己的 `/api/tags`（Ollama 的模型清单），不是 OpenAI 的 `/v1/models`；
+    写完 base_url 的人只记得带 `/v1` 的那一串，所以这里替他去掉。
+    """
+    root = (base_url or "").strip().rstrip("/")
+    if root.endswith("/v1"):
+        root = root[: -len("/v1")]
+    return root
+
+
+def probe_local_engine(
+    base_url: str = LOCAL_DEFAULT_BASE_URL,
+    *,
+    timeout_s: float = LOCAL_PROBE_TIMEOUT_S,
+    transport: httpx.BaseTransport | None = None,
+) -> LocalEngineProbe:
+    """问一次本机引擎"你在不在、装了哪些模型"。
+
+    刻意不做重试：没启动的引擎 2 秒内就该给答案，晚了反而让人以为界面卡住。
+    `transport` 只为测试注入。
+    """
+    root = engine_root(base_url)
+    if not root:
+        return LocalEngineProbe(
+            running=False,
+            engine_root="",
+            message_zh="接口地址是空的：先填 http://127.0.0.1:11434/v1。",
+        )
+    url = root + "/api/tags"
+    started = time.perf_counter()
+    try:
+        with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
+            resp = client.get(url)
+    except httpx.TimeoutException:
+        return LocalEngineProbe(
+            running=False,
+            engine_root=root,
+            message_zh=(
+                "本机模型服务没有响应：要么没启动，要么地址不对。"
+                "先双击仓库根目录的 `start_local.bat`（或命令行跑 `ollama serve`），再点一次检测。"
+            ),
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            error_class=LlmErrorClass.TIMEOUT.value,
+        )
+    except httpx.HTTPError as exc:
+        return LocalEngineProbe(
+            running=False,
+            engine_root=root,
+            message_zh=(
+                f"连不上 {root}（{type(exc).__name__}）。"
+                "还没装的话先装 Ollama，装好后它会常驻在本机 11434 端口。"
+            ),
+            latency_ms=int((time.perf_counter() - started) * 1000),
+            error_class=LlmErrorClass.TIMEOUT.value,
+        )
+
+    latency = int((time.perf_counter() - started) * 1000)
+    if resp.status_code != 200:
+        return LocalEngineProbe(
+            running=False,
+            engine_root=root,
+            message_zh=f"{root} 端口能通，但返回 HTTP {resp.status_code}：这多半不是 Ollama。",
+            latency_ms=latency,
+            error_class=LlmErrorClass.UNKNOWN.value,
+        )
+
+    try:
+        payload = resp.json()
+    except ValueError:
+        return LocalEngineProbe(
+            running=False,
+            engine_root=root,
+            message_zh=f"{root} 返回的不是 JSON：这个地址上跑的不是 Ollama。",
+            latency_ms=latency,
+            error_class=LlmErrorClass.UNKNOWN.value,
+        )
+
+    names: list[str] = []
+    items = payload.get("models") if isinstance(payload, dict) else None
+    if isinstance(items, list):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            value = item.get("name") or item.get("model")
+            if isinstance(value, str) and value.strip():
+                names.append(value.strip())
+    seen: set[str] = set()
+    unique = tuple(x for x in names if not (x in seen or seen.add(x)))
+
+    if not unique:
+        return LocalEngineProbe(
+            running=True,
+            engine_root=root,
+            models=(),
+            message_zh=(
+                "引擎跑起来了，但还没有模型：先在命令行执行 `ollama pull qwen3:8b`，"
+                "或按 `docs/local-model.md` 用仓库里的 GGUF 导入（断网也能导入）。"
+            ),
+            latency_ms=latency,
+        )
+    return LocalEngineProbe(
+        running=True,
+        engine_root=root,
+        models=unique,
+        message_zh=f"本机引擎在跑：已装 {len(unique)} 个模型（{'、'.join(unique[:4])}）。",
+        latency_ms=latency,
+    )
 
 
 @dataclass(frozen=True, slots=True)

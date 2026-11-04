@@ -29,11 +29,25 @@ import streamlit as st
 
 from config.settings import SEARCH_PROVIDERS, Settings
 from services.llm_factory import build_llm
-from services.llm_probe import ProbeResult, list_models, mask_key, probe_connection
+from services.llm_probe import (
+    LOCAL_DEFAULT_BASE_URL,
+    LOCAL_DEFAULT_MODELS,
+    LocalEngineProbe,
+    ProbeResult,
+    list_models,
+    mask_key,
+    probe_connection,
+    probe_local_engine,
+)
 
 __all__ = [
+    "LOCAL_BASE_URL",
+    "LOCAL_KEY",
+    "LOCAL_MODEL",
     "SESSION_KEY",
+    "apply_local_preset",
     "clear_session",
+    "detect_local_engine",
     "effective_settings",
     "mode_caption",
     "render_panel",
@@ -49,6 +63,22 @@ SESSION_SEARCH_ENDPOINT = "cf_session_search_endpoint"
 SESSION_PROBE = "cf_session_probe"
 SESSION_MODEL_OPTIONS = "cf_session_model_options"
 SESSION_MODEL_NOTE = "cf_session_model_note"
+# 本地模型的三个开关：与 `start_local.bat` 里写进环境变量的是同一组，
+# 只是这里只作用于本次会话（评委现场点一下就能试，不用改文件、不用重启）。
+SESSION_NO_THINK = "cf_session_no_think"
+SESSION_JSON_SCHEMA = "cf_session_json_schema"
+SESSION_ATTACH_SOURCES = "cf_session_attach_sources"
+SESSION_LOCAL_PROBE = "cf_session_local_probe"
+_FLAG_FIELDS = {
+    SESSION_NO_THINK: "no_think",
+    SESSION_JSON_SCHEMA: "json_schema",
+    SESSION_ATTACH_SOURCES: "attach_sources",
+}
+
+# 一键切到本机：地址、模型名与 `start_local.bat` 保持同一套口径。
+LOCAL_BASE_URL = LOCAL_DEFAULT_BASE_URL
+LOCAL_KEY = "ollama"  # Ollama 不校验密钥，但本项目要求非空才进 live
+LOCAL_MODEL = LOCAL_DEFAULT_MODELS[0]
 
 _WIDGET_KEY = "cf_key_input"
 _WIDGET_BASE = "cf_base_input"
@@ -58,9 +88,10 @@ _WIDGET_VISION_PICK = "cf_vision_pick"
 _WIDGET_SEARCH_PROVIDER = "cf_search_provider"
 _WIDGET_SEARCH_ENDPOINT = "cf_search_endpoint"
 
-# 拉不到清单时的兜底选项：DeepSeek 官方这两代名字几乎不会变（V4 系列再加手填）。
-# 预设只是"拉不到 /models 时的兜底"；清单优先来自服务商。`deepseek-flash` 是实测拉到的 id。
-PRESET_MODELS = ("deepseek-chat", "deepseek-reasoner", "deepseek-flash")
+# 拉不到清单时的兜底选项：DeepSeek 官方这两代名字几乎不会变（V4 系列再加手填），
+# 本机 Ollama 的常用模型名也放在这里——它永远不该依赖「拉清单」才出现，
+# 因为用它的时候网络可能根本不通。`deepseek-flash` 是实测拉到的 id。
+PRESET_MODELS = ("deepseek-chat", "deepseek-reasoner", "deepseek-flash", *LOCAL_DEFAULT_MODELS)
 CUSTOM_OPTION = "自定义…"
 FOLLOW_MODEL = "跟随主模型"
 SEARCH_LABELS = {
@@ -74,6 +105,16 @@ _SEARCH_BY_LABEL = {label: key for key, label in SEARCH_LABELS.items()}
 
 # ---------------------------------------------------------------- 设置合成
 
+def _flag_overrides() -> dict[str, bool]:
+    """会话里的三个本地模型开关覆盖项（没设过的不参与 replace）。"""
+    overrides: dict[str, bool] = {}
+    for session_key, field in _FLAG_FIELDS.items():
+        value = st.session_state.get(session_key)
+        if value is not None:
+            overrides[field] = bool(value)
+    return overrides
+
+
 def effective_settings(base: Settings) -> Settings:
     """把会话里的覆盖项叠到 env 设置上；没有覆盖就原样返回（不复制）。
 
@@ -86,6 +127,7 @@ def effective_settings(base: Settings) -> Settings:
     vision_model = (st.session_state.get(SESSION_VISION_MODEL) or "").strip()
     provider = (st.session_state.get(SESSION_SEARCH_PROVIDER) or base.search_provider).strip()
     endpoint = (st.session_state.get(SESSION_SEARCH_ENDPOINT) or base.search_endpoint).strip()
+    flags = _flag_overrides()
     unchanged = (
         not key
         and base_url == base.base_url
@@ -93,6 +135,7 @@ def effective_settings(base: Settings) -> Settings:
         and not vision_model
         and provider == base.search_provider
         and endpoint == base.search_endpoint
+        and not flags
     )
     if unchanged:
         return base
@@ -107,6 +150,7 @@ def effective_settings(base: Settings) -> Settings:
         search_provider=provider,
         search_endpoint=endpoint,
         search_api_key=base.search_api_key or key,
+        **flags,
     )
 
 
@@ -143,6 +187,8 @@ def clear_session() -> None:
         SESSION_PROBE,
         SESSION_MODEL_OPTIONS,
         SESSION_MODEL_NOTE,
+        SESSION_LOCAL_PROBE,
+        *_FLAG_FIELDS,
     ):
         st.session_state.pop(key, None)
     for key in (
@@ -155,6 +201,42 @@ def clear_session() -> None:
         _WIDGET_SEARCH_ENDPOINT,
     ):
         st.session_state.pop(key, None)
+
+
+def apply_local_preset() -> None:
+    """一键切到本机 Ollama（填地址、填模型、打开三个本地开关）。
+
+    必须是**回调**：这里改的都是 widget 的 key，而在脚本正文里改已经实例化过的
+    widget 会抛 StreamlitAPIException；回调在下一轮渲染之前跑，正好安全。
+    """
+    st.session_state[SESSION_KEY] = LOCAL_KEY
+    st.session_state[SESSION_BASE_URL] = LOCAL_BASE_URL
+    st.session_state[SESSION_MODEL] = LOCAL_MODEL
+    for session_key in _FLAG_FIELDS:
+        st.session_state[session_key] = True
+    st.session_state[_WIDGET_KEY] = LOCAL_KEY
+    st.session_state[_WIDGET_BASE] = LOCAL_BASE_URL
+    st.session_state[_WIDGET_MODEL] = LOCAL_MODEL
+    st.session_state[_WIDGET_MODEL_PICK] = LOCAL_MODEL
+    st.session_state[SESSION_LOCAL_PROBE] = None
+    st.session_state.pop(SESSION_PROBE, None)  # 换了地址，旧的自检结果作废
+
+
+def detect_local_engine() -> None:
+    """问一次本机 11434：装没装、装了哪些模型；拉到的模型名进主模型下拉。"""
+    base_url = (
+        st.session_state.get(_WIDGET_BASE)
+        or st.session_state.get(SESSION_BASE_URL)
+        or LOCAL_BASE_URL
+    )
+    result: LocalEngineProbe = probe_local_engine(base_url)
+    st.session_state[SESSION_LOCAL_PROBE] = result
+    if result.models:
+        known = list(st.session_state.get(SESSION_MODEL_OPTIONS) or ())
+        for name in result.models:
+            if name not in known:
+                known.append(name)
+        st.session_state[SESSION_MODEL_OPTIONS] = known
 
 
 def _apply() -> None:
@@ -219,6 +301,7 @@ def _candidate_settings(base: Settings) -> Settings:
         search_provider=provider,
         search_endpoint=endpoint,
         search_api_key=(base.search_api_key or st.session_state.get(SESSION_SEARCH_KEY_FALLBACK) or key),
+        **_flag_overrides(),
     )
 
 
@@ -248,6 +331,14 @@ def _show_probe(result: ProbeResult) -> None:
         st.warning(result.message_zh)
         if result.error_class:
             st.caption(f"错误类型：`{result.error_class}`" + (f" · HTTP {result.http_status}" if result.http_status else ""))
+
+
+def _show_local(result: LocalEngineProbe) -> None:
+    """本机引擎的探测结果：跑起来且有模型才算成功；"跑起来但没模型"也只给提示。"""
+    if result.running and result.models:
+        st.success(result.message_zh)
+    else:
+        st.warning(result.message_zh)
 
 
 def _pick_model() -> None:
@@ -287,7 +378,26 @@ def _status_line(base: Settings) -> str:
         if live.search_enabled
         else "关闭"
     )
-    return f"当前生效 · 模式 {mode} · 生成用 `{live.model}` · 读图用 `{vision}` · 检索 {search}"
+    where = " · 本机模型" if _is_local_url(live.base_url) else ""
+    flags = " · ".join(
+        name
+        for name, on in (
+            ("关思考", live.no_think),
+            ("schema", live.json_schema),
+            ("挂来源", live.attach_sources),
+        )
+        if on
+    )
+    tail = f" · 本地开关 {flags}" if flags else ""
+    return (
+        f"当前生效 · 模式 {mode} · 生成用 `{live.model}` · 读图用 `{vision}` · 检索 {search}{where}{tail}"
+    )
+
+
+def _is_local_url(base_url: str) -> bool:
+    """只有指向本机回环地址才算"本机模型"——`api.deepseek.com` 走代理也可能叫 127.0.0.1。"""
+    lowered = (base_url or "").lower()
+    return any(host in lowered for host in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]"))
 
 
 def render_panel(base: Settings, effective: Settings) -> None:
@@ -355,6 +465,39 @@ def render_panel(base: Settings, effective: Settings) -> None:
         on_change=_pick_provider,
         help="选完立刻生效；端点留空会用服务商默认地址。",
     )
+
+    st.markdown(
+        '<div class="cf-flabel">本机模型（Ollama） · 装一次，以后断网也能用</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption("资料不出这台机器。点「切到本机」会填好地址与模型，并打开本地必需的三个开关。")
+    # 侧栏只有 ~300px：两个按钮并排时中文标签会被截成「一键切到…」，
+    # 所以标签压到 4 个字（含义放进 help），保持与表单里那两行按钮同样的体量。
+    col_local, col_detect = st.columns(2)
+    col_local.button(
+        "切到本机",
+        width="stretch",
+        on_click=apply_local_preset,
+        help="填入 127.0.0.1:11434/v1 与 qwen3-8b-local，并打开关思考 / schema / 挂来源三个开关；改完点「测试连接」验证。",
+    )
+    col_detect.button(
+        "检测本机",
+        width="stretch",
+        on_click=detect_local_engine,
+        help="问一次本机 11434 端口：装没装、装了哪些模型。只读，不动任何设置。",
+    )
+    _local = st.session_state.get(SESSION_LOCAL_PROBE)
+    if _local is not None:
+        _show_local(_local)
+    # 只放静态文字（本项目的约定：expander 里不放 widget，否则值会被 Streamlit 清掉）
+    with st.expander("本地模型怎么装（三步）", expanded=False):
+        st.caption("① 装 Ollama（只需一次）：`winget install Ollama.Ollama`，或双击安装包；装完它常驻 11434 端口。")
+        st.caption("② 拿模型：`ollama pull qwen3:8b`；断网时可以按 `docs/local-model.md` 用仓库里的 GGUF 导入。")
+        st.caption("③ 点「一键切到本机」→「测试连接」；想连界面一起起，双击仓库根目录的 `start_local.bat`。")
+        st.caption(
+            "要说清的话：本机 8B 给的是草稿，不是引证——主张仍要人逐条确认，"
+            "「必须绑定已校验资料、默认待核实」这条红线和云端完全一样。"
+        )
 
     with st.form("cf_connection_form", clear_on_submit=False, border=False):
         st.text_input(
@@ -436,12 +579,21 @@ def render_panel(base: Settings, effective: Settings) -> None:
         _show_probe(result)
 
     if effective.api_key:
-        st.caption(f"当前生效密钥：`{mask_key(effective.api_key)}`")
+        if _is_local_url(effective.base_url):
+            st.caption("本机模型不需要密钥：留着的 `ollama` 只是占位，Ollama 不校验它。")
+        else:
+            st.caption(f"当前生效密钥：`{mask_key(effective.api_key)}`")
     if effective.effective_mode == "live":
-        st.caption(
-            f"生成用 `{effective.model}` · 读图用 `{effective.effective_vision_model}`；"
-            "真实调用会计费，失败按超时/限流自动重试。"
-        )
+        if _is_local_url(effective.base_url):
+            st.caption(
+                f"生成用 `{effective.model}` · 读图用 `{effective.effective_vision_model}`；"
+                "本机推理不产生费用，但比云端慢，且 8B 给的是草稿——主张仍要人逐条确认。"
+            )
+        else:
+            st.caption(
+                f"生成用 `{effective.model}` · 读图用 `{effective.effective_vision_model}`；"
+                "真实调用会计费，失败按超时/限流自动重试。"
+            )
     else:
         st.caption("离线演示模式：生成的是固定样例，用来看清流程与校验闸门。")
 
