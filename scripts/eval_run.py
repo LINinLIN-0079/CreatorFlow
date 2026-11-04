@@ -32,6 +32,13 @@ from services.llm_factory import build_llm  # noqa: E402
 from storage.repository import Repository  # noqa: E402
 
 
+class _Loaded:
+    """库里已存在项目的轻量句柄：只要 id，其余信息从库读。"""
+
+    def __init__(self, project_id: str) -> None:
+        self.id = project_id
+
+
 def _content_metrics(run) -> dict:
     stats = run.stats
     return {
@@ -50,6 +57,12 @@ def _content_metrics(run) -> dict:
 
 def run_project(key: str, repo: Repository, llm, out_dir: Path) -> dict:
     spec = load_into_repo(next(item for item in list_examples() if item.key == key), repo)
+    return run_loaded(key, spec.id, repo, llm, out_dir, project_type=spec.project_type.value)
+
+
+def run_loaded(key: str, project_id: str, repo: Repository, llm, out_dir: Path, *, project_type: str) -> dict:
+    """对库里已存在的项目跑一遍（IT 案例走这里：样例先灌库，再按库内 id 评）。"""
+    spec = _Loaded(project_id)
     started = time.perf_counter()
 
     strategy = strategy_service.generate_strategy(spec.id, repo=repo, llm=llm)
@@ -80,7 +93,7 @@ def run_project(key: str, repo: Repository, llm, out_dir: Path) -> dict:
     return {
         "key": key,
         "project_id": spec.id,
-        "project_type": spec.project_type.value,
+        "project_type": project_type,
         "strategy_version": strategy.strategy.version,
         "strategy_attempts": len(strategy.llm.attempts),
         "strategy_elapsed_ms": strategy.llm.elapsed_ms,
@@ -101,12 +114,18 @@ def main() -> int:
     parser.add_argument("--keys", nargs="*", default=None, help="只跑指定示例")
     parser.add_argument("--out", default=None, help="JSON 输出路径")
     parser.add_argument("--db", default=str(ROOT / "build" / "eval" / "eval.db"))
+    parser.add_argument(
+        "--it-cases",
+        action="store_true",
+        help="改评 IT 客户案例（examples/it_cases/*.json，三种材料状态）",
+    )
     args = parser.parse_args()
 
     settings = load_settings()
     keys = args.keys or [item.key for item in list_examples()]
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_path = Path(args.out) if args.out else ROOT / "build" / "eval" / f"eval_{stamp}.json"
+    default_name = "eval_it_" if args.it_cases else "eval_"
+    out_path = Path(args.out) if args.out else ROOT / "build" / "eval" / f"{default_name}{stamp}.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     db_path = Path(args.db)
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -116,8 +135,30 @@ def main() -> int:
     repo = Repository(db_path)
     repo.init()
     llm = build_llm(settings)
+    exports_dir = out_path.parent / "exports"
 
-    rows = [run_project(key, repo, llm, out_path.parent / "exports") for key in keys]
+    if args.it_cases:
+        import seed_it_cases  # 同目录脚本，随 eval_run 一起运行
+
+        case_keys = args.keys or seed_it_cases.case_keys()
+        rows = []
+        for key in case_keys:
+            project, sources = seed_it_cases.load_case(key)
+            repo.create_project(project)
+            for source in sources:
+                repo.add_source(source)
+            rows.append(
+                run_loaded(
+                    key,
+                    project.id,
+                    repo,
+                    llm,
+                    exports_dir,
+                    project_type=project.project_type.value,
+                )
+            )
+    else:
+        rows = [run_project(key, repo, llm, exports_dir) for key in keys]
 
     total_claims = sum(row["total_claims"] for row in rows)
     supported = sum(row["supported_claims"] for row in rows)

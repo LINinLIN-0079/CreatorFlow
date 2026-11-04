@@ -173,11 +173,82 @@ _STAGE_BY_MODULE: dict[str, Stage] = {
     "social_post": Stage.content,
     "video_copy": Stage.content,
     "claim_repair": Stage.claim_check,
+    "claim_sources": Stage.claim_check,
     # 检索研究属于"用模型加工外部资料"，归到 content 阶段（prompt_run.stage 的 CHECK 只有三值）
     "research_plan": Stage.content,
     "research_summary": Stage.content,
 }
 
+
+_SCHEMA_KEEP = {
+    "type", "properties", "required", "items", "enum", "const",
+    "anyOf", "oneOf", "allOf", "description", "minimum", "maximum",
+    "minLength", "maxLength", "minItems", "maxItems", "pattern",
+}
+
+
+def _strip_schema(schema: dict[str, Any], _root: dict[str, Any] | None = None) -> dict[str, Any]:
+    """把 pydantic 的 schema 压成结构化输出服务端能吃的最小形状。
+
+    pydantic 会带 title / default / examples / defs / ref 这些东西，
+    小模型约束解码的转换器对它们并不都认（Ollama 走的是 llama.cpp 的
+    json-schema 到 grammar 的转换）。这里只留类型与结构信息，并把 ref
+    就地展开，让服务端拿到一张自包含的 schema。
+    """
+    root = _root if _root is not None else schema
+    if not isinstance(schema, dict):
+        return schema
+
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/"):
+        target: Any = root
+        for part in ref[2:].split("/"):
+            if not isinstance(target, dict):
+                break
+            target = target.get(part)
+        if isinstance(target, dict):
+            return _strip_schema(target, root)
+
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key not in _SCHEMA_KEEP:
+            continue
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {name: _strip_schema(sub, root) for name, sub in value.items()}
+        elif key == "items" and isinstance(value, (dict, list)):
+            if isinstance(value, list):
+                out[key] = [_strip_schema(item, root) for item in value]
+            else:
+                out[key] = _strip_schema(value, root)
+        elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+            out[key] = [_strip_schema(item, root) for item in value]
+        else:
+            out[key] = value
+
+    if out.get("type") == "object" and "properties" in out and "required" not in out:
+        out["required"] = list(out["properties"].keys())
+    return out
+
+
+def _apply_no_think(messages: list[Message]) -> list[Message]:
+    """给最后一条 user 消息前置 `/no_think`。
+
+    为什么需要：Qwen3 这类混合思考模型默认先"想"再答，开着思考去要
+    `response_format=json_object` 时会只产出思考过程、`content` 变成空串，
+    上层看到的就是"模型返回空内容"。本机实测：同一模型，不加 /no_think 时
+    JSON 服从 0/3，加了之后 3/3、8k 上下文正常、26.8 tok/s。
+
+    为什么动 user 而不是 system：system 里写着"只输出 JSON"这类硬约束，
+    改它风险更大；`/no_think` 是 Qwen3 的软开关，出现在任一消息里都生效。
+    """
+    patched = [dict(message) for message in messages]
+    for message in reversed(patched):
+        if message.get("role") == "user":
+            content = str(message.get("content") or "")
+            if "/no_think" not in content:
+                message["content"] = f"/no_think\n{content}"
+            return patched
+    return patched
 
 class LLMClient:
     def __init__(
@@ -258,6 +329,7 @@ class LLMClient:
                 call = self._call(
                     mode,
                     module=module,
+                    schema=out_model.model_json_schema() if self.settings.json_schema else None,
                     project=project,
                     sources=list(sources),
                     content_type=content_type,
@@ -454,6 +526,7 @@ class LLMClient:
                         error_class=error_class,
                         attempt=retry_count,
                         limit=MAX_REPAIR_ATTEMPTS,
+                        thin=thin,
                     )
                     log.warning("llm repair module=%s attempt=%s error=%s", module, number, error_class)
                     continue
@@ -508,6 +581,7 @@ class LLMClient:
         mode: str,
         *,
         module: str,
+        schema: dict[str, Any] | None = None,
         project: Project,
         sources: list[SourceDocument],
         content_type: ContentType | None,
@@ -519,7 +593,7 @@ class LLMClient:
     ) -> _CallResult:
         if mode == "live":
             return self._call_live(
-                messages, request_hash=request_hash, max_tokens=max_tokens
+                messages, request_hash=request_hash, max_tokens=max_tokens, schema=schema
             )
         if mode == "replay":
             return self._call_replay(request_hash)
@@ -580,20 +654,34 @@ class LLMClient:
             ) from exc
 
     def _call_live(
-        self, messages: list[Message], *, request_hash: str, max_tokens: int | None = None
+        self,
+        messages: list[Message],
+        *,
+        request_hash: str,
+        max_tokens: int | None = None,
+        schema: dict[str, Any] | None = None,
     ) -> _CallResult:
         if not self.settings.api_key:
             raise _BackendError(
                 LlmErrorClass.CONFIG_MISSING, "未配置模型密钥，已切换离线演示模式"
             )
         url = f"{self.settings.base_url.rstrip('/')}/chat/completions"
+        if self.settings.no_think:
+            messages = _apply_no_think(messages)
         body: dict[str, Any] = {
             "model": self.settings.model,
             "messages": messages,
             "temperature": self.settings.temperature,
             "max_tokens": max_tokens or self.settings.max_tokens,
         }
-        if self.settings.json_mode:
+        if schema is not None:
+            # 结构化输出：把 schema 直接交给服务端约束解码（Ollama 支持）。
+            # 小模型靠提示词约束不住 key 名，交给语法约束才稳。
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "CreatorFlowOut", "schema": _strip_schema(schema)},
+            }
+        elif self.settings.json_mode:
             body["response_format"] = {"type": "json_object"}
         headers = {"Authorization": f"Bearer {self.settings.api_key}"}
         try:
@@ -698,6 +786,7 @@ class LLMClient:
         error_class: LlmErrorClass,
         attempt: int,
         limit: int,
+        thin: bool = False,
     ) -> list[Message]:
         """把"上一次为什么没过"整理成可操作的摘要，随修复指令一起回喂给模型。
 
@@ -710,16 +799,31 @@ class LLMClient:
             LlmErrorClass.INVALID_JSON: "整份输出必须是单个合法 JSON 对象，不要有解释文字、不要用 ```json 包裹。",
             LlmErrorClass.SCHEMA_MISMATCH: "字段名、字段类型、枚举取值必须与契约一致；不要自造字段名（如 claim/source_ids）。",
         }
-        summary = "\n".join(
-            [
-                f"【上一次输出未通过校验】第 {attempt}/{limit} 次自动修复",
+        lines = [f"【上一次输出未通过校验】第 {attempt}/{limit} 次自动修复"]
+        if thin:
+            # 字段全对、就是写得太短：这时候再说"严格按契约输出"没用（格式本来就对），
+            # 要说清"往哪儿加字"，否则 8B 会把同一份短稿原样再写一遍。
+            lines += [
+                "【失败类型】内容太单薄（格式没问题，是写少了）",
+                "【修正要求】保留已经写对的结构与事实，把被点名的那几处写满——不是换个说法，是把缺的信息补进去。",
+                "【怎么补】",
+                "- 分镜/镜头类：每镜补齐画面、口播、屏幕文字，口播要能直接念；",
+                "- 四条块/清单类：逐条写结论，每条至少一句完整的话，不许写「通过」两个字就完；",
+                "- 时间分配类：写清每一段的秒数与这一段的具体动作；",
+                "- 没有资料支撑的地方写「（待补：XX 未提供）」，不要因为缺数据就整段省略。",
+                "【必须保持】业务目标、项目资料、事实与来源约束一律不改，不要新增字段。",
+                "【具体问题】",
+                str(exc)[:1200],
+            ]
+        else:
+            lines += [
                 f"【失败类型】{error_class}（{kind}）",
                 f"【修正要求】{hints.get(error_class, '严格按契约输出。')}",
                 "【必须保持】业务目标、项目资料、事实与来源约束一律不改；只修正被点名的字段或句子，其余内容原样保留。",
                 "【具体问题】",
                 str(exc)[:1200],
             ]
-        )
+        summary = "\n".join(lines)
         repair = self.registry.render_repair(errors=summary)
         return [
             *original,

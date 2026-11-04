@@ -6,12 +6,14 @@
 
 from __future__ import annotations
 
+import logging
+
 from dataclasses import dataclass
 from uuid import uuid4
 
 from core.enums import ActorType, ContentType, EventAction, LlmErrorClass, TargetType
 from core.ids import new_id, utcnow
-from core.llm_io import ContentOut
+from core.llm_io import ContentGenOut, ContentOut
 from core.schemas import Claim, ClaimSource, ContentDraft, PromptRun, ReviewEvent, ValidationIssue
 from core.workflow import (
     PipelineStats,
@@ -20,8 +22,11 @@ from core.workflow import (
     script_block_of,
 )
 from services import prompt_runs
+from services import claim_source_service
 from services.llm_client import LLMClient, LlmError, LlmResult
 from services.strategy_service import ServiceError, preflight
+
+log = logging.getLogger(__name__)
 
 MODULE_BY_TYPE: dict[ContentType, str] = {
     ContentType.short_video_script: "video_script",
@@ -102,14 +107,19 @@ def generate_content(
     try:
         result = llm.generate_json(
             MODULE_BY_TYPE[content_type],
-            out_model=ContentOut,
+            out_model=ContentGenOut,
             project=project,
             sources=sources,
             idempotency_key=idempotency_key,
             # "字段合规但内容空洞"要走修复重试：模型只写一句"这条视频讲清了…"时，
             # 让它带着"太短/分镜太少"的原因重写一次，而不是把空洞稿存进库。
             check=lambda data: check_content_detail(
-                data, content_type, expected_shots=expected_shots
+                data,
+                content_type,
+                expected_shots=expected_shots,
+                # 生成出来的稿子必须自带 claim：0 条 claim 的稿子导出去是「0 条待核实」，
+                # 等于把"没人核对过"这件事藏起来，这里直接判失败让它重写。
+                require_claims=True,
             ),
             strategy=strategy,
             content_type=content_type,
@@ -130,10 +140,30 @@ def generate_content(
         prompt_runs.build_prompt_runs(project_id=project_id, meta=result.meta, attempts=result.attempts),
     )
     assert isinstance(result.data, ContentOut)
+    out: ContentOut = result.data
+    # 本地模型常在长提示里不写来源：单独问一轮「你这条主张是哪份资料支持的」。
+    # 只填候选，不改审核状态；挂不上就照旧待核实。
+    if getattr(llm, "settings", None) is not None and llm.settings.attach_sources:
+        try:
+            attach = claim_source_service.fill_candidate_ids(
+                project=project,
+                sources=sources,
+                claims=result.data.claims,
+                llm=llm,
+            )
+            log.info(
+                "claim_sources attached=%s seen=%s attempts=%s",
+                attach.claims_attached,
+                attach.claims_seen,
+                attach.attempts,
+            )
+            out = out.model_copy(update={"claims": list(attach.claims)})
+        except Exception as exc:  # 挂来源失败不该让整条内容生成失败
+            log.warning("claim_sources failed: %s", exc)
     pipeline = run_content_pipeline(
         project,
         sources,
-        result.data,
+        out,
         content_type=content_type,
         version=version,
         strategy_id=strategy.id if strategy else None,

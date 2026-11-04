@@ -78,11 +78,23 @@ _CLAIM_KIND_ALIASES = {
 }
 
 
+class ClaimMappingOut(_Out):
+    """一条主张 → 一份或多份资料编号（模型只填候选，核查仍由程序+人做）。"""
+
+    claim_seq: int = Field(ge=1, le=60)
+    source_ids: list[str] = Field(default_factory=list, max_length=6)
+
+
+class ClaimSourceMapOut(_Out):
+    mappings: list[ClaimMappingOut] = Field(default_factory=list, max_length=60)
+
+
 class ClaimOut(_Out):
     text: str = Field(min_length=1, max_length=300)
     evidence_text: str = Field(default="", max_length=300)
     candidate_source_ids: list[str] = Field(default_factory=list, max_length=6)
     claim_kind: ClaimKind = ClaimKind.factual
+
 
     @model_validator(mode="before")
     @classmethod
@@ -158,6 +170,18 @@ class ContentOut(_Out):
     body: str = Field(min_length=1, max_length=8000)
     structured_sections: dict[str, object] = Field(default_factory=dict)
     claims: list[ClaimOut] = Field(default_factory=list, max_length=20)
+
+
+class ContentGenOut(ContentOut):
+    """生成档的内容契约：claims 必填且至少 1 条。
+
+    ContentOut 允许空 claims（导历史数据、手工导入要用），但"让模型生成"时
+    必须自带主张——8B 模型会合法地省掉这个可选字段，导出去的稿子就写成
+    「0 条待核实」，等于把"没人核对过"藏起来。这里把字段改成必填，
+    结构化输出（json_schema）会把它钉进 required，模型绕不过去。
+    """
+
+    claims: list[ClaimOut] = Field(min_length=1, max_length=20)
 
 
 class QueryPlanOut(_Out):

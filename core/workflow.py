@@ -321,6 +321,7 @@ def check_content_detail(
     content_type: ContentType,
     *,
     expected_shots: int | None = None,
+    require_claims: bool = False,
 ) -> None:
     """交付门槛：内容够不够详尽。抛 ValueError 供 LLM 客户端当失败重问。
 
@@ -333,6 +334,11 @@ def check_content_detail(
     if content_type is ContentType.short_video_script:
         # 先按句拆好再判：能自动拆的就不该让模型重写（用户实测失败率高的主因）
         out = soften_long_vo(out)
+    if require_claims and not out.claims:
+        raise ValueError(
+            "一条 claim 都没有：正文里出现的事实必须逐条列进 claims（至少 3 条），"
+            "否则导出会显示「0 条待核实」，等于把风险藏起来，请补上"
+        )
     try:
         _check_content_shape(out, content_type, strict=True)
         if content_type is ContentType.video_copy and expected_shots:

@@ -33,6 +33,7 @@ COMMON_RULES = """
 4. 不要输出任何审核状态字段（审核由程序与人工完成）；你的字段集里没有这类字段，多写会被程序判为无效。
 5. 不要承诺或预测播放量、转化率、游客数、销量等结果数字。
 6. 输出必须是**单个 JSON 对象**，不要 Markdown 代码块、不要解释性前后缀。
+7. 字段集严格按本轮任务说明；主张相关字段（evidence_text、candidate_source_ids、claim_kind）只允许出现在 claims 数组里，不要塞进 key_messages、audience_insights、content_pillars 等其他字段。多写的字段会让整份输出被判无效并重写。
 """
 
 SCENARIO_HINTS: dict[ProjectType, str] = {
@@ -58,11 +59,17 @@ CONTENT_TYPE_HINTS: dict[ContentType, str] = {
         "1) 「钩子声明」：写明选用了钩子库里的哪一种、为什么适配这个选题，并另给 1 个备选钩子变体；\n"
         "2) 「四段分配」：按 钩子 [0-3s] → 承接 [3-15s] → 价值输出 [15s–55s] → CTA [55-60s] 给出本片的时间分配；\n"
         "3) 「自检结论」：逐条回答自检清单（8 条，写「通过」或「已修正：…」）；\n"
-        "4) 「拍摄与剪辑注意」：机位、口播语速、BGM、字幕样式、需回避的表述。"
+        "4) 「拍摄与剪辑注意」：机位、口播语速、BGM、字幕样式、需回避的表述。\n"
+        "四块都要写实、不要一句话带过，按这个预算写（这是硬下限，程序会数字数）：\n"
+        "钩子声明 100–150 字；四段分配 120–180 字（每段写清秒数与这一段的画面+口播大意）；\n"
+        "自检结论 8 条、每条 ≥20 字；拍摄与剪辑注意 80–120 字。body 合计 ≥600 字，"
+        "低于 600 字就继续写，不许缩短。"
     ),
     ContentType.social_post: (
         "产出可直接发布的一条社交平台文案：标题 + 正文（150–400 字）+ 话题标签（hashtags）。"
-        "正文要写具体信息（尺寸、材质、价格、流程、时间地点），不要只写形容词。"
+        "正文要写具体信息（尺寸、材质、价格、流程、时间地点），不要只写形容词。\n"
+        "正文写 6–10 句、每句 15–30 字（合计 ≥150 字）：先说清这是什么、再说清具体事实、最后给行动指引；\n"
+        "只写一两句就交差会被判不合格。话题标签 3–6 个，带 # 号。"
     ),
     ContentType.video_copy: (
         "产出上面短视频脚本的配套口播文案（能直接对着分镜念的逐段稿子）。要求：\n"
@@ -106,7 +113,10 @@ CONTENT_SYSTEM = (
   每个分镜、每一段都要落到具体信息（尺寸、材质、价格、流程、时间地点）。
 - 长度是硬要求：短视频脚本 body ≥ 500 字、口播文案 body ≥ 350 字、社交文案 body ≥ 150 字。
   短了程序会判不合格并要求重写。
-- claims 与正文里的事实句一一对应，最多 12 条；正文没写的事实不要列成 claim。
+- 资料缺失不等于可以写短：资料没覆盖的地方，正文里如实标注「（待补：XX 未提供）」，
+  然后把这一镜/这一段的画面、动作、口播写满；因为缺数据就把整篇压成几句，同样算不合格。
+- claims 与正文里的事实句一一对应，**至少要 3 条**（正文里有几处事实就列几条，最多 12 条），空数组会被判不合格；正文没写的事实不要列成 claim。
+- 每条 claim_kind=factual 的主张，**必须**在 candidate_source_ids 里放至少 1 个真实存在的 source_id（S1/S2/S3…）；放不出 source_id 的，就把这条改成 missing_info 并说明缺什么资料——不允许既不动 source_id 又保留 factual。
 """
     + COMMON_RULES
 )
@@ -310,12 +320,34 @@ def strategy_block(strategy: StrategyDraft) -> str:
     )
 
 
+_CLAIM_SOURCES_SYSTEM = """你是传播稿的审稿助手。任务只有一个：判断每条「事实主张」由哪份「资料」直接支持。
+规则：
+1. 只能填资料列表里真实存在的编号（S1、S2…），不要自造编号。
+2. 资料里找不到直接支撑的，source_ids 就给空数组，不要猜、不要用「大概相关」的资料凑。
+3. 不要改写主张本身，不要评价主张对不对，只做「主张 → 资料」的对应。
+4. 只输出单个 JSON 对象，不要 Markdown 代码块、不要解释。
+"""
+
+_CLAIM_SOURCES_USER = """资料（编号即 source_id）：
+
+$sources_block
+
+待判断的主张（括号里是 claim_seq）：
+
+$claims_block
+
+请只输出：
+{"mappings":[{"claim_seq":1,"source_ids":["S1"]}]}
+要求：每条主张都要出现一次；没有直接支撑的写 "source_ids": []。"""
+
+
 _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("strategy", "strategy_v1", STRATEGY_SYSTEM, _STRATEGY_USER),
     PromptSpec("video_script", "video_script_v4", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
     PromptSpec("social_post", "social_post_v3", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("video_copy", "video_copy_v5", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("claim_repair", "claim_repair_v2", REPAIR_SYSTEM, _REPAIR_USER),
+    PromptSpec("claim_sources", "claim_sources_v1", _CLAIM_SOURCES_SYSTEM, _CLAIM_SOURCES_USER),
     PromptSpec("research_plan", "research_plan_v1", _RESEARCH_PLAN_SYSTEM, _RESEARCH_PLAN_USER),
     PromptSpec(
         "research_summary", "research_summary_v1", _RESEARCH_SUMMARY_SYSTEM, _RESEARCH_SUMMARY_USER

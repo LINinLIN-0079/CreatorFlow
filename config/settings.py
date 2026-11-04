@@ -141,6 +141,9 @@ class Settings:
     temperature: float
     max_tokens: int
     json_mode: bool
+    no_think: bool
+    json_schema: bool
+    attach_sources: bool
     cassette_dir: Path
     cassette_mode: str
 
@@ -236,6 +239,14 @@ def load_settings(dotenv: Path | str | None = None) -> Settings:
         temperature=_float("LLM_TEMPERATURE", 0.4),
         max_tokens=_int("LLM_MAX_TOKENS", 4000),
         json_mode=_bool("LLM_JSON_MODE", True),
+        # 思考型模型（Qwen3 等）开思考时 json_object 会返回空 content，必须前置 /no_think
+        no_think=_bool("LLM_NO_THINK", False),
+        # 本地 Ollama 支持 response_format=json_schema：把 pydantic 的 schema 交给它，
+        # 小模型就不会把 key 写错（实测 8B 会把 text 写成 message）。DeepSeek 不支持，默认关。
+        json_schema=_bool("LLM_JSON_SCHEMA", False),
+    # 生成完内容后，再问模型一次"每条主张是哪份资料支持的"（只填候选来源，不等于已核实）。
+    # 本地 8B 在长提示里几乎不写来源，拆成单独一轮才写得出来；云端默认不开，省一次调用。
+    attach_sources=_bool("LLM_ATTACH_SOURCES", False),
         cassette_dir=_path("LLM_CASSETTE_DIR", "tests/fixtures/llm"),
         cassette_mode=_choice("LLM_CASSETTE_MODE", "replay", CASSETTE_MODES),
         db_path=_path("DB_PATH", "data/creatorflow.db"),
