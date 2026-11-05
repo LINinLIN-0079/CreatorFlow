@@ -151,6 +151,7 @@ def generate_content(
     # 本地模型常在长提示里不写来源：单独问一轮「你这条主张是哪份资料支持的」。
     # 只填候选，不改审核状态；挂不上就照旧待核实。
     attach_skipped: tuple[str, ...] = ()
+    attach_error: str = ""
     if getattr(llm, "settings", None) is not None and llm.settings.attach_sources:
         try:
             attach = claim_source_service.fill_candidate_ids(
@@ -169,6 +170,9 @@ def generate_content(
             )
             out = out.model_copy(update={"claims": list(attach.claims)})
         except Exception as exc:  # 挂来源失败不该让整条内容生成失败
+            # 但也不能只进日志（审计 F-27）：用户看到的是"每条都待核实"，
+            # 却不知道是"模型没找到来源"还是"这一步没跑成"。记下来，随校验问题一起展示。
+            attach_error = f"{type(exc).__name__}: {exc}"
             log.warning("claim_sources failed: %s", exc)
     pipeline = run_content_pipeline(
         project,
@@ -195,6 +199,22 @@ def generate_content(
                 "挂来源轮引用了不存在的资料编号："
                 + "、".join(attach_skipped)
                 + "（已忽略，这些主张仍是待核实）"
+            ),
+            created_at=utcnow(),
+        )
+        issues = (*issues, issue)
+    if attach_error:
+        # 挂来源这一轮整体失败（超时、模型返回垃圾、网络断）：不进日志就算了，
+        # 让用户在看校验问题时知道"这一步没跑成"（审计 F-27）。
+        issue = ValidationIssue(
+            id=new_id("issue"),
+            project_id=project_id,
+            content_id=pipeline.content.id,
+            code=IssueCode.claim_without_source,
+            detail=(
+                "挂来源这一步没跑成（"
+                + attach_error[:200]
+                + "）：这些主张暂时没有候选来源，仍是「待核实」；补资料或重新生成可以再试"
             ),
             created_at=utcnow(),
         )

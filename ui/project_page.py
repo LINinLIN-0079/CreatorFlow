@@ -71,6 +71,19 @@ SESSION_RESEARCH = "cf_research_result"
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 
 
+_MD_ESCAPE = re.compile(r"([\\`*_{}\[\]()#+.!|~<>])")
+
+
+def _md(text: str) -> str:
+    """把外部来的文字（检索结果的标题/摘要/链接）转成「只当字面量」的 Markdown。
+
+    审计 S-16：`st.checkbox(label)` 与 `st.caption(text)` 都按 Markdown 渲染，
+    而标题与链接来自第三方检索服务——一条 `[点我](http://evil)` 就会在界面里
+    变成真链接。这里把 Markdown 元字符全转义，它只能显示成文字。
+    """
+    return _MD_ESCAPE.sub(r"\\\1", text)
+
+
 def _widget_stamp() -> str:
     """给"结果 + 可编辑框"面板生成一次性 key 后缀。
 
@@ -576,13 +589,14 @@ def _search_panel(settings: Settings, repo, project_id: str) -> None:
             f"{stored.get('query', '')}|{hit.url}|{index}".encode("utf-8")
         ).hexdigest()[:10]
         checked = st.checkbox(
-            f"{index + 1}. {hit.title or hit.url}",
+            f"{index + 1}. {_md(hit.title or hit.url)}",
             key=f"cf_hit_{project_id}_{stamp}",
         )
         if hit.snippet:
-            st.caption(hit.snippet[:300] + ("…" if len(hit.snippet) > 300 else ""))
+            snippet = hit.snippet[:300] + ("…" if len(hit.snippet) > 300 else "")
+            st.caption(_md(snippet))
         if hit.url:
-            st.caption(f"来源：{hit.url}")
+            st.caption(f"来源：{_md(hit.url)}")
         checks.append((index, checked))
 
     if st.button("把勾选的加入资料", key=f"cf_search_commit_{project_id}"):

@@ -93,9 +93,14 @@ _WIDGET_SEARCH_ENDPOINT = "cf_search_endpoint"
 _WIDGET_SEARCH_KEY = "cf_search_key_input"
 
 # 拉不到清单时的兜底选项：DeepSeek 官方这两代名字几乎不会变（V4 系列再加手填），
-# 本机 Ollama 的常用模型名也放在这里——它永远不该依赖「拉清单」才出现，
+# 本机 Ollama 只放**一个**推荐名字——它永远不该依赖「拉清单」才出现，
 # 因为用它的时候网络可能根本不通。`deepseek-flash` 是实测拉到的 id。
-PRESET_MODELS = ("deepseek-chat", "deepseek-reasoner", "deepseek-flash", *LOCAL_DEFAULT_MODELS)
+#
+# 为什么不把 `LOCAL_DEFAULT_MODELS` 全塞进来（审计 F-27 同批收尾时修的）：
+# 本机只装了 `qwen3-8b-local:latest`，下拉里却列着 `qwen3:8b`、`qwen3:4b`，
+# 选了就 404。清单能拉到就用真实清单（`_model_options` 已经把探测结果放最前），
+# 拉不到就只给这一个已知可用的名字，不编。
+PRESET_MODELS = ("deepseek-chat", "deepseek-reasoner", "deepseek-flash", LOCAL_MODEL)
 CUSTOM_OPTION = "自定义…"
 FOLLOW_MODEL = "跟随主模型"
 SEARCH_LABELS = {

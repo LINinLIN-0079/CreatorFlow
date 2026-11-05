@@ -497,3 +497,11 @@ def test_换一批检索结果不继承上一批的勾选(project):
         f"第二次|{hit.url}|0".encode("utf-8")
     ).hexdigest()[:10]
     assert app.checkbox(key=second_key).value is False
+
+def test_检索标题与链接按字面量渲染不被当成_markdown() -> None:
+    """审计 S-16：标题/链接来自第三方检索服务，含 [x](url) 时不能变真链接。"""
+    from ui.project_page import _md
+
+    assert _md("[点我](http://evil)") == r"\[点我\]\(http://evil\)"
+    assert _md("a_b*c") == r"a\_b\*c"
+    assert _md("普通标题 S1") == "普通标题 S1"
