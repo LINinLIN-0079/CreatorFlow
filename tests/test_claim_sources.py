@@ -57,6 +57,23 @@ def test_只认项目里真实存在的编号_且不挂缺料项() -> None:
     assert [c.candidate_source_ids for c in got] == [["S1"], ["S2"], [], []]
     # 原对象不动（frozen）：S9 不存在被丢掉，missing_info 不挂来源
     assert [c.candidate_source_ids for c in claims] == [[], [], [], []]
+    # 丢掉的编号要报出来（F-08），不能静默消失
+    assert summary.skipped_ids == ("S9",)
+
+
+def test_模型给出的候选来源里混入不存在的编号会被报出来() -> None:
+    project = make_project()
+    sources = [make_source(project.id, f"S{n}") for n in range(1, 6)]
+    llm = FakeLLM(
+        [ClaimMappingOut(claim_seq=1, source_ids=[f"S{n}" for n in range(1, 6)] + ["S404"])]
+    )
+
+    summary = claim_source_service.fill_candidate_ids(
+        project=project, sources=sources, claims=[ClaimOut(text="门店已经开到 1200 家")], llm=llm
+    )
+
+    assert summary.claims[0].candidate_source_ids == [f"S{n}" for n in range(1, 6)]
+    assert summary.skipped_ids == ("S404",)
 
 
 def test_主张按序号给模型_不让它改写字句() -> None:

@@ -11,7 +11,14 @@ import logging
 from dataclasses import dataclass
 from uuid import uuid4
 
-from core.enums import ActorType, ContentType, EventAction, LlmErrorClass, TargetType
+from core.enums import (
+    ActorType,
+    ContentType,
+    EventAction,
+    IssueCode,
+    LlmErrorClass,
+    TargetType,
+)
 from core.ids import new_id, utcnow
 from core.llm_io import ContentGenOut, ContentOut
 from core.schemas import Claim, ClaimSource, ContentDraft, PromptRun, ReviewEvent, ValidationIssue
@@ -143,6 +150,7 @@ def generate_content(
     out: ContentOut = result.data
     # 本地模型常在长提示里不写来源：单独问一轮「你这条主张是哪份资料支持的」。
     # 只填候选，不改审核状态；挂不上就照旧待核实。
+    attach_skipped: tuple[str, ...] = ()
     if getattr(llm, "settings", None) is not None and llm.settings.attach_sources:
         try:
             attach = claim_source_service.fill_candidate_ids(
@@ -151,11 +159,13 @@ def generate_content(
                 claims=result.data.claims,
                 llm=llm,
             )
+            attach_skipped = attach.skipped_ids
             log.info(
-                "claim_sources attached=%s seen=%s attempts=%s",
+                "claim_sources attached=%s seen=%s attempts=%s skipped=%s",
                 attach.claims_attached,
                 attach.claims_seen,
                 attach.attempts,
+                list(attach_skipped),
             )
             out = out.model_copy(update={"claims": list(attach.claims)})
         except Exception as exc:  # 挂来源失败不该让整条内容生成失败
@@ -170,14 +180,35 @@ def generate_content(
         prompt_run_id=runs[-1].id,
         strict=True,
     )
-    repo.add_content_bundle(pipeline.content, pipeline.claims, pipeline.links, pipeline.issues)
+    # 用返回值而不是 pipeline.content：版本号撞车时仓库会整包重插并换版本号，
+    # 事件与返回值必须写实际落库的那一版，否则审计记录永远指向不存在的版本。
+    issues = tuple(pipeline.issues)
+    if attach_skipped:
+        # 模型挂来源时引用了不存在的编号：不能进库（外键），但要在校验结果里留痕，
+        # 否则用户只看到"没挂上"，不知道模型编了个编号（审计 F-08）。
+        issue = ValidationIssue(
+            id=new_id("issue"),
+            project_id=project_id,
+            content_id=pipeline.content.id,
+            code=IssueCode.source_id_not_found,
+            detail=(
+                "挂来源轮引用了不存在的资料编号："
+                + "、".join(attach_skipped)
+                + "（已忽略，这些主张仍是待核实）"
+            ),
+            created_at=utcnow(),
+        )
+        issues = (*issues, issue)
+    persisted = repo.add_content_bundle(
+        pipeline.content, pipeline.claims, pipeline.links, issues
+    )
     repo.add_event(
         ReviewEvent(
             id=new_id("review"),
             project_id=project_id,
             target_type=TargetType.content,
-            target_id=pipeline.content.id,
-            target_version=version,
+            target_id=persisted.id,
+            target_version=persisted.version,
             action=EventAction.generated,
             actor_type=ActorType.ai,
             note=(
@@ -189,10 +220,10 @@ def generate_content(
         )
     )
     return ContentRun(
-        content=pipeline.content,
+        content=persisted,
         claims=pipeline.claims,
         links=pipeline.links,
-        issues=pipeline.issues,
+        issues=issues,
         stats=pipeline.stats,
         llm=result,
         prompt_runs=runs,

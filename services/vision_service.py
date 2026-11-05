@@ -29,10 +29,12 @@ from config.settings import Settings
 
 __all__ = [
     "IMAGE_MAX_BYTES",
+    "IMAGE_SUFFIXES",
     "ImageAnalysis",
     "VisionError",
     "analyze_image",
     "guess_title",
+    "validate_image_upload",
 ]
 
 # 单张图上限：base64 之后体积会涨约 1/3，5 MB 原图≈6.7 MB 请求体，足够覆盖手机截图与照片。
@@ -74,6 +76,28 @@ def guess_title(filename: str) -> str:
     """从文件名猜一个标题；猜不出就用「图片资料」。人可以在入库前改。"""
     stem = Path(filename).stem.strip()
     return stem or "图片资料"
+
+
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
+def validate_image_upload(filename: str, data: bytes) -> None:
+    """在**写盘之前**检查上传的图片。
+
+    以前是先 `write_bytes` 再在 `_data_url` 里查大小（审计 S-05）：一张 200 MB
+    的文件会先落到 `data/uploads/`，然后才被拒绝，失败几次就多几个孤儿文件。
+    这里把大小/空文件/后缀的检查提前，失败时磁盘上什么都不会留下。
+    """
+    if not data:
+        raise VisionError("这张图是空文件（0 字节），请换一张。")
+    if len(data) > IMAGE_MAX_BYTES:
+        limit = IMAGE_MAX_BYTES // (1024 * 1024)
+        raise VisionError(
+            f"图片有 {len(data) / 1024 / 1024:.1f} MB，超过 {limit} MB 上限；请压缩后再试。"
+        )
+    suffix = Path(filename).suffix.lower()
+    if suffix not in IMAGE_SUFFIXES:
+        raise VisionError("只支持 png / jpg / webp 图片，请换一张。")
 
 
 def _data_url(image_path: Path) -> str:

@@ -57,10 +57,27 @@ def get_repo(settings: Settings) -> Repository:
 
 
 def flag_fingerprint(settings: Settings) -> str:
-    """本地模型三个开关的短指纹；进了缓存键，换开关就换客户端。"""
-    return "".join(
-        "1" if on else "0" for on in (settings.no_think, settings.json_schema, settings.attach_sources)
+    """进缓存键的"请求参数"短指纹：任何一项变了都要重建客户端（含视觉模型与超时）。
+
+    不含密钥——密钥只以 sha256 指纹形式进 key_fp。
+    """
+    raw = "|".join(
+        str(value)
+        for value in (
+            settings.llm_mode,
+            settings.no_think,
+            settings.json_schema,
+            settings.json_mode,
+            settings.attach_sources,
+            settings.vision_model,
+            settings.temperature,
+            settings.max_tokens,
+            settings.timeout_s,
+            settings.max_attempts,
+            settings.backoff_base_s,
+        )
     )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def get_llm(settings: Settings):

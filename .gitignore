@@ -31,6 +31,9 @@ htmlcov/
 Thumbs.db
 desktop.ini
 
+# ── 审计与截图：只在本地复核用，不进交付包 ─────────────────
+_audit/
+
 # ── 打包与临时产物 ───────────────────────────────────────
 dist/
 *.spec
@@ -40,3 +43,9 @@ dist/
 # 提交材料成稿需要入库（上面的 dist/ 规则会把它们挡掉）
 !docs/deliverables/dist/
 !docs/deliverables/dist/**
+
+# 第三方只读审计产物（含本机 IP/LAN URL、绝对路径与复现脚本，不进仓库、不进包）
+_audit/
+# 免安装包的 Python 运行时（体积大，按需本地重建）
+build/portable/
+

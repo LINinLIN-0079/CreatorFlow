@@ -141,8 +141,8 @@ def test_连续失败到上限就停手并如实报错(settings, tmp_path) -> No
     assert len(calls) == 1 + MAX_REPAIR_ATTEMPTS
     assert error.retryable is False
     assert "仍失败" in error.message_zh
-    # 原始响应必须留档，便于复盘"模型到底写了什么"
-    assert list((tmp_path / "debug").glob("*"))
+    # S-08：默认不落原文；复盘要靠 attempts 里的 response_text / 复现带子
+    assert not list((tmp_path / "debug").glob("*"))
 
 
 # ── 4. 配置错误：不重试、不修复 ─────────────────────────────────────────

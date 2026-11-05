@@ -93,21 +93,22 @@ def generate_strategy(
     )
     assert isinstance(result.data, StrategyOut)
     draft = strategy_draft_from_out(project_id, version, result.data, prompt_run_id=runs[-1].id)
-    repo.add_strategy(draft)
+    # add_strategy 会在版本号被抢时自动顺延（F-04），事件与返回值都按实际落库那一版写。
+    persisted = repo.add_strategy(draft)
     repo.add_event(
         ReviewEvent(
             id=new_id("review"),
             project_id=project_id,
             target_type=TargetType.strategy,
-            target_id=draft.id,
-            target_version=version,
+            target_id=persisted.id,
+            target_version=persisted.version,
             action=EventAction.generated,
             actor_type=ActorType.ai,
             note=f"{result.module} {result.prompt_version} · {len(result.attempts)} 次尝试",
             created_at=utcnow(),
         )
     )
-    return StrategyRun(strategy=draft, llm=result, prompt_runs=runs)
+    return StrategyRun(strategy=persisted, llm=result, prompt_runs=runs)
 
 
 def _persist_failure(repo, project_id: str, exc: LlmError) -> None:

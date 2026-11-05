@@ -19,7 +19,7 @@ from core.llm_io import ClaimOut, ContentOut, StrategyOut
 from core.workflow import check_content_detail
 from core.prompts import DEFAULT_REGISTRY, FORBIDDEN_TERMS
 from services import mock_llm
-from services.llm_client import LLMClient, LlmError
+from services.llm_client import LLMClient, LlmError, _CallResult
 from tests.factories import make_project, make_source
 
 PROJECT = make_project(project_type=ProjectType.intangible_heritage)
@@ -112,6 +112,25 @@ def _live(settings, **overrides):
 
 def _valid_strategy_json() -> str:
     return mock_llm.strategy_out(PROJECT, SOURCES).model_dump_json()
+
+
+def _video_copy_payload(shot_nos: list) -> dict:
+    """4 段、每段台词 ≥20 字、正文 ≥200 字：只让 shot_no 成为唯一的差异点。"""
+    segments = [
+        {
+            "no": index,
+            "speech": f"第{index}段口播：这一段台词写得足够长，可以直接念出来给观众听。",
+            "duration_s": 8,
+            "shot_no": shot_no,
+        }
+        for index, shot_no in enumerate(shot_nos, start=1)
+    ]
+    return {
+        "title": "测试口播文案",
+        "body": "这是一段用于测试的口播文案正文。" * 20,
+        "structured_sections": {"segments": segments},
+        "claims": [],
+    }
 
 
 def test_lc01_mock_mode_needs_no_network(settings) -> None:
@@ -228,7 +247,36 @@ def test_lc08_persistently_broken_json_fails_after_repairs(settings, tmp_path) -
     assert excinfo.value.error_class is LlmErrorClass.SCHEMA_MISMATCH
     # 1 次首轮 + 2 次修复重试（产品约定：最多自动重试 2 次，到上限就如实报错）
     assert len(excinfo.value.attempts) == 3, "1 次失败 + 2 次修复重试"
-    assert list((tmp_path / "logs" / "debug").glob("*")), "失败的原始响应必须留档便于复盘"
+    # S-08：默认不把模型原文落到 logs/debug，只有显式开同步调试才留档。
+    assert not list((tmp_path / "logs" / "debug").glob("*")), "默认不写调试现场"
+
+
+def test_lc08b_debug_打开时才留调试现场且不含密钥(settings, tmp_path) -> None:
+    secret = "sk-debug-secret-123456"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _chat('{"objective": ""}')
+
+    client = _client(
+        dataclasses.replace(
+            settings,
+            llm_mode=LlmMode.live,
+            api_key=secret,
+            debug=True,
+            log_dir=tmp_path / "logs",
+        ),
+        handler,
+    )
+    (tmp_path / "logs").mkdir(parents=True, exist_ok=True)
+    with pytest.raises(LlmError):
+        client.generate_json(
+            "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k1"
+        )
+    files = list((tmp_path / "logs" / "debug").glob("*"))
+    assert files, "开了 debug 就应该留档"
+    body = files[0].read_text(encoding="utf-8")
+    assert secret not in body
+    assert len(body) < 12_000
 
 
 def test_lc09_empty_response_is_retried_by_retryable_mapping(settings) -> None:
@@ -253,6 +301,8 @@ def test_lc10_replay_miss_reports_missing_cassette(settings) -> None:
         )
     assert excinfo.value.error_class is LlmErrorClass.CONFIG_MISSING
     assert "录制" in excinfo.value.message_zh
+    # 缺带子时必须告诉人"怎么录制"，而不是只说没命中（F-02）
+    assert "CREATORFLOW_LLM_CASSETTE_MODE=record" in excinfo.value.message_zh
     assert excinfo.value.retryable is False
 
 
@@ -329,3 +379,153 @@ def test_lc13_thin_content_is_sent_back_for_repair(settings) -> None:
     assert result.attempts[0].error_class is LlmErrorClass.SCHEMA_MISMATCH
     assert len(result.data.structured_sections["shots"]) >= 6
     assert len(result.data.body) >= 300
+
+
+# ── F-02：录制 → 回放闭环（同一请求必须落在同一个哈希键上） ────────────────
+def test_lc14_record_then_replay_hits_same_cassette(settings, tmp_path, monkeypatch) -> None:
+    """live 录下的带子，replay 用同参数必须命中，且结果一致。
+
+    关键在 `_request_hash` 只取"影响输出的输入"：旧实现把 mode 也算进哈希，
+    live 录的键与 replay 算的键永远不同，replay 链路整条失效（F-02）。
+    """
+    cassette_dir = tmp_path / "cassettes"
+    text = _valid_strategy_json()
+
+    def fake_call_live(self, messages, *, request_hash, max_tokens=None, schema=None):
+        # 只把网络调用换成固定 payload；录制仍走真实的 _record_cassette，
+        # 这样带子文件名 = generate_json 算出的 request_hash，正是要验证的键空间。
+        if self.settings.cassette_mode == "record":
+            self._record_cassette(request_hash, messages, text, {"usage": {}})
+        return _CallResult(text=text, http_status=200)
+
+    monkeypatch.setattr(LLMClient, "_call_live", fake_call_live)
+
+    record_settings = _live(
+        settings,
+        cassette_dir=cassette_dir,
+        cassette_mode="record",
+        log_dir=tmp_path / "logs",
+    )
+    recorder = _client(
+        record_settings, handler=lambda request: pytest.fail("record 阶段不应真的发网络请求")
+    )
+    recorded = recorder.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k-rec"
+    )
+
+    files = list(cassette_dir.glob("*.json"))
+    assert len(files) == 1, "record 模式应恰好写出一条带子"
+    assert files[0].stem == recorded.request_hash
+    saved = json.loads(files[0].read_text(encoding="utf-8"))
+    assert saved["_meta"]["request_hash"] == recorded.request_hash
+
+    replay_settings = dataclasses.replace(
+        record_settings, llm_mode=LlmMode.replay, cassette_mode="replay"
+    )
+    replayer = _client(
+        replay_settings, handler=lambda request: pytest.fail("replay 命中带子时不应发网络请求")
+    )
+    replayed = replayer.generate_json(
+        "strategy", out_model=StrategyOut, project=PROJECT, sources=SOURCES, idempotency_key="k-rep"
+    )
+
+    assert replayed.mode == "replay"
+    assert replayed.request_hash == recorded.request_hash, "录制与回放必须共用同一个键"
+    assert replayed.text == recorded.text
+    assert replayed.data == recorded.data
+    assert [a.status for a in replayed.attempts] == ["ok"]
+
+
+# ── F-13：check 抛 KeyError/TypeError 也不能穿透成原始 Python 报错 ──────────
+@pytest.mark.parametrize("exc_type", [KeyError, TypeError])
+def test_lc15_check_raising_non_valueerror_is_repaired_then_llm_error(
+    settings, tmp_path, exc_type
+) -> None:
+    """业务校验函数里 `data["claims"]` 这类取值会抛 KeyError/TypeError。
+
+    旧实现只捕获 ValueError，异常直接冒到 UI，且尝试记录/落库全丢。
+    现在应把它当"可修复的格式失败"重问，最终仍以 LlmError 收口（带 meta 可落库）。
+    """
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return _chat(_valid_strategy_json())
+
+    def check(_data: object) -> None:
+        raise exc_type("claims")
+
+    client = _client(_live(settings, log_dir=tmp_path / "logs"), handler)
+    with pytest.raises(LlmError) as excinfo:
+        client.generate_json(
+            "strategy",
+            out_model=StrategyOut,
+            project=PROJECT,
+            sources=SOURCES,
+            idempotency_key="k1",
+            check=check,
+        )
+
+    assert excinfo.value.error_class is LlmErrorClass.SCHEMA_MISMATCH
+    assert calls["n"] == 3, "1 次首轮 + 2 次修复重试"
+    assert len(excinfo.value.attempts) == 3
+    assert excinfo.value.meta is not None, "失败必须带 meta，_persist_failure 才能写 prompt_run"
+    assert "修复" in excinfo.value.message_zh
+
+
+# ── F-09 + F-13：shot_no 写 null 走可修复路径，而不是 TypeError ─────────────
+def test_lc16_shot_no_null_is_repaired_as_validation_failure(settings) -> None:
+    bad = _video_copy_payload([None, 2, 3, 4])
+    good = _video_copy_payload([1, 2, 3, 4])
+    replies = iter(
+        [json.dumps(bad, ensure_ascii=False), json.dumps(good, ensure_ascii=False)]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _chat(next(replies))
+
+    client = _client(_live(settings), handler)
+    result = client.generate_json(
+        "video_copy",
+        out_model=ContentOut,
+        project=PROJECT,
+        sources=SOURCES,
+        idempotency_key="k1",
+        content_type=ContentType.video_copy,
+        check=lambda data: check_content_detail(
+            data, ContentType.video_copy, expected_shots=4
+        ),
+    )
+
+    assert [a.status for a in result.attempts] == ["failed", "ok"]
+    assert result.attempts[0].error_class is LlmErrorClass.SCHEMA_MISMATCH
+    shot_nos = [segment["shot_no"] for segment in result.data.structured_sections["segments"]]
+    assert shot_nos == [1, 2, 3, 4]
+
+
+def test_lc17_invalid_base_url_is_a_config_error_not_a_timeout(settings) -> None:
+    """地址漏了 http:// 时 httpx 抛 UnsupportedProtocol：要报配置错并停下，不能当超时重试。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover - 不该被调用
+        calls["n"] += 1
+        return _chat("{}")
+
+    client = _client(
+        _live(settings, base_url="api.deepseek.com/v1"), handler
+    )
+    with pytest.raises(LlmError) as excinfo:
+        client.generate_json(
+            "strategy",
+            out_model=StrategyOut,
+            project=PROJECT,
+            sources=SOURCES,
+            idempotency_key="k1",
+        )
+
+    assert excinfo.value.error_class is LlmErrorClass.CONFIG_MISSING
+    assert "http://" in excinfo.value.message_zh or "https://" in excinfo.value.message_zh
+    assert "api.deepseek.com/v1" in excinfo.value.message_zh
+    assert calls["n"] == 0, "地址错误不该发出请求"
+
+

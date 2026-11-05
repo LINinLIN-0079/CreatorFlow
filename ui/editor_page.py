@@ -10,12 +10,14 @@ import streamlit as st
 
 from config.logging_conf import get_logger
 from config.settings import Settings
-from core.enums import ContentType, ReviewStatus
+from core.enums import ClaimKind, ContentType, ReviewStatus
+from core.ids import local_time
 from core.llm_io import SHOT_SIZES
 from core.schemas import as_dict
-from core.workflow import _TC_RE
+from core.workflow import VO_SENTENCE_MAX, _TC_RE, vo_sentence_errors
 from services.content_service import generate_content
 from services.errors import ServiceError
+from services.export_service import ACTION_ZH, ACTOR_ZH, STATUS_ZH, TARGET_ZH
 from services.review_service import (
     HumanConfirmationRequired,
     ReviewError,
@@ -28,6 +30,9 @@ from ui.runtime import get_llm, get_repo, require_project
 
 VERSION = "0.1.0"
 
+# 保存新版本后要切过去的版本号：先寄存，下一轮建控件之前再写 widget key。
+SESSION_PENDING_VERSION = "cf_pending_content_version"
+
 TYPE_LABEL = {
     ContentType.short_video_script: "短视频脚本",
     ContentType.video_copy: "视频文案（口播稿）",
@@ -38,6 +43,12 @@ STATUS_LABEL = {
     ReviewStatus.needs_review: "待核实",
     ReviewStatus.human_confirmed: "已人工确认",
     ReviewStatus.rejected: "已驳回",
+}
+
+KIND_ZH = {
+    ClaimKind.factual: "事实",
+    ClaimKind.inference: "推断",
+    ClaimKind.missing_info: "缺资料",
 }
 
 STATUS_CHIP = {
@@ -148,8 +159,12 @@ def _rows_to_shots(rows: list[dict[str, object]]) -> tuple[list[dict[str, object
             return [], f"第 {index} 行的画面是空的"
         if not audio:
             return [], f"第 {index} 行缺少音效 / BGM"
-        if len(vo) > 18:
-            return [], f"第 {index} 行的口播有 {len(vo)} 字，单句上限 18 字"
+        long_sentences = vo_sentence_errors(vo)
+        if long_sentences:
+            return [], (
+                f"第 {index} 行的口播有一句 {len(long_sentences[0])} 字，"
+                f"单句上限 {VO_SENTENCE_MAX} 字；在这一句里加个标点就能拆开"
+            )
         if not 0.5 <= duration <= 60:
             return [], f"第 {index} 行的时长 {duration} 超出范围"
         shots.append(
@@ -225,15 +240,15 @@ def _claim_row(repo, claim) -> None:
             # 刚被改过的那一条，播一次盖章或划掉；其余时候什么都不播。
             mark = c.take_mark(claim.id)
             text_cls = "cf-cl-text" + (" cf-strike on" if mark == "no" else "")
-            stamp = '<span class="cf-stamp on ok">已确认</span>' if mark == "ok" else ""
+            stamp = '<span class="cf-stamp on ok">已人工确认</span>' if mark == "ok" else ""
             st.markdown(
                 f'<div class="cf-cl"><span class="no">{claim.seq:02d}</span>'
                 f'<span class="{text_cls}">{c.esc(claim.text)}</span>{stamp}</div>',
                 unsafe_allow_html=True,
             )
             chips = [c.chip(label, kind)]
-            if claim.claim_kind != "factual":
-                chips.append(c.chip(str(claim.claim_kind)))
+            if claim.claim_kind != ClaimKind.factual:
+                chips.append(c.chip(KIND_ZH.get(claim.claim_kind, str(claim.claim_kind))))
             if claim.validated_source_ids:
                 chips.append(c.chip("来源 " + "、".join(claim.validated_source_ids)))
             else:
@@ -251,13 +266,28 @@ def _claim_row(repo, claim) -> None:
                 "审核备注",
                 key=f"note_{claim.id}",
                 placeholder="为什么这样判断",
-                label_visibility="collapsed",
             )
             col_ok, col_no = st.columns(2)
-            if col_ok.button("✅ 确认无误", key=f"ok_{claim.id}"):
+            # F-07：没有已核实来源的主张不给「确认」入口（服务层还会再硬拦一次）；
+            # 「缺资料」类主张本来就是要人确认缺口的，放行；驳回永远可用。
+            blocked = (
+                claim.claim_kind != ClaimKind.missing_info
+                and not claim.validated_source_ids
+            )
+            if col_ok.button("✅ 确认无误", key=f"ok_{claim.id}", disabled=blocked):
                 _mark(repo, claim.id, ReviewStatus.human_confirmed, note)
             if col_no.button("🚫 驳回", key=f"no_{claim.id}"):
                 _mark(repo, claim.id, ReviewStatus.rejected, note)
+            if blocked:
+                if claim.review_status is ReviewStatus.human_confirmed:
+                    # 历史数据：当年确认过，后来来源被移除（F-05 之前留下的）。
+                    # 服务层是幂等放行，这里只解释按钮为什么灰着，别让人误以为状态丢了。
+                    st.caption(
+                        "这条已人工确认，但支持它的来源后来被移除了。"
+                        "要重新确认得先补回来源；驳回不需要来源。"
+                    )
+                else:
+                    st.caption("还不能确认：这条主张没有已核实的来源，先补来源或驳回。")
 
 
 def _mark(repo, claim_id: str, status: ReviewStatus, note: str) -> None:
@@ -274,6 +304,11 @@ def _mark(repo, claim_id: str, status: ReviewStatus, note: str) -> None:
 
 
 def _render_content(repo, llm, project_id: str, content) -> None:
+    flash = st.session_state.pop("cf_edit_flash", None)
+    if flash:
+        tone, message = flash
+        (st.success if tone == "ok" else st.warning)(message)
+
     counts = {"待核实": 0, "已人工确认": 0, "已驳回": 0}
     claims = repo.claims_for_content(content.id)
     for claim in claims:
@@ -286,7 +321,7 @@ def _render_content(repo, llm, project_id: str, content) -> None:
         f"v{content.version} · {TYPE_LABEL.get(content.content_type, content.content_type)}",
     ):
         st.markdown(f'<div class="cf-doc-title">{c.esc(content.title)}</div>', unsafe_allow_html=True)
-        c.hint(f"v{content.version} · 生成于 {content.created_at:%Y-%m-%d %H:%M} · 改完保存会生成新版本，旧版仍可回看")
+        c.hint(f"v{content.version} · 生成于 {local_time(content.created_at):%Y-%m-%d %H:%M} · 改完保存会生成新版本，旧版仍可回看")
 
         issues = repo.list_issues(content.id)
         if issues:
@@ -303,11 +338,29 @@ def _render_content(repo, llm, project_id: str, content) -> None:
             saved = st.form_submit_button("保存为新版本")
         if saved:
             try:
-                result = edit_content(content.id, repo=repo, body=body, note=note)
+                result = edit_content(content.id, repo=repo, body=body, note=note, llm=llm)
             except (ReviewError, HumanConfirmationRequired) as exc:
                 st.error(exc.message_zh)
             else:
-                st.success(f"已保存为 v{result.content.version}")
+                message = f"已保存为 v{result.content.version}"
+                tone = "ok"
+                recheck = result.recheck
+                if recheck is not None:
+                    if recheck.error:
+                        tone = "warn"
+                        message += f"；但重新抽取主张失败：{recheck.error}"
+                    elif recheck.added:
+                        message += f"；新正文里抽到 {recheck.added} 条主张，已标为待核实"
+                # st.rerun() 会立刻清屏，提示必须先存起来、下一轮再显示（U 系列已记录过）。
+                st.session_state["cf_edit_flash"] = (tone, message)
+                # F-14：下一轮把版本选择器切到刚存的这一版。不能在当前轮直接写
+                # widget key（Streamlit 会抛 WidgetAlreadyInstantiated），所以先寄存，
+                # 由 render() 在建控件之前落值。
+                st.session_state[SESSION_PENDING_VERSION] = (
+                    content.project_id,
+                    content.content_type.value,
+                    result.content.version,
+                )
                 st.rerun()
 
         _shots_table(repo, content)
@@ -347,7 +400,7 @@ def _render_content(repo, llm, project_id: str, content) -> None:
     ):
         band = [
             ("待核实", f"!{counts['待核实']}" if counts["待核实"] else "0"),
-            ("已确认", str(counts["已人工确认"])),
+            ("已人工确认", str(counts["已人工确认"])),
             ("已驳回", str(counts["已驳回"])),
             ("合计", str(len(claims))),
         ]
@@ -374,10 +427,18 @@ def _render_content(repo, llm, project_id: str, content) -> None:
         if not events:
             st.caption("还没有操作记录。")
         for event in events:
+            action = ACTION_ZH.get(str(event.action), str(event.action))
+            target = TARGET_ZH.get(str(event.target_type), str(event.target_type))
+            actor = ACTOR_ZH.get(str(event.actor_type), str(event.actor_type))
+            change = ""
+            if event.after_status:
+                before = STATUS_ZH.get(str(event.before_status), str(event.before_status))
+                after = STATUS_ZH.get(str(event.after_status), str(event.after_status))
+                change = f" · {before}→{after}"
             st.markdown(
-                f"- `{event.created_at:%m-%d %H:%M}` **{event.action}** · "
-                f"{event.target_type} `{event.target_id[-8:]}` · 操作者 {event.actor_type}"
-                + (f" · {event.before_status}→{event.after_status}" if event.after_status else "")
+                f"- `{local_time(event.created_at):%m-%d %H:%M}` **{action}** · "
+                f"{target} `{event.target_id[-8:]}` · {actor}"
+                + change
                 + (f" · 备注：{event.note}" if event.note else "")
             )
 
@@ -386,6 +447,14 @@ def render(settings: Settings) -> None:
     repo = get_repo(settings)
     llm = get_llm(settings)
     project_id, project = require_project(repo)
+
+    # F-14：上一轮保存了新版本时，先把版本选择器的值改好，再建控件。
+    pending_version = st.session_state.pop(SESSION_PENDING_VERSION, None)
+    if pending_version:
+        pending_project, pending_type, pending_number = pending_version
+        st.session_state[
+            f"cf_content_version_{pending_project}_{pending_type}"
+        ] = pending_number
 
     contents = repo.list_contents(project_id) if project else []
     pending_total = sum(
@@ -490,7 +559,9 @@ def render(settings: Settings) -> None:
             llm,
             project_id,
             content_type,
-            source_ids=picked_sources or None,
+            # 空列表 = 一条都没选，服务层会明确拒绝；不能写成 `or None`，
+            # 否则"取消勾选"会被悄悄解释成"用全部资料"，与旁边的说明相反。
+            source_ids=picked_sources,
             strategy_id=strategy_choice,
             user_note=user_note,
         )

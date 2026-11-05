@@ -175,6 +175,20 @@ CSS = f"""
 }}
 [data-testid="stMultiSelectTagsContainer"] svg,
 [data-baseweb="tag"] svg {{ fill:var(--cf-oxide-ink) !important; }}
+/* 多选：整行宽度 + 单行横向滚动。1.66 没有 data-baseweb 标记，
+   值容器高度是钉死的，硬换行会让第二行压住下面的按钮，所以不换行。 */
+[data-testid="stMultiSelect"] {{ max-width:100%; }}
+[data-testid="stMultiSelectTagsContainer"] {{
+  flex-wrap:nowrap; overflow-x:auto; overflow-y:hidden;
+}}
+[data-testid="stMultiSelectTagsContainer"] > * {{ flex:0 0 auto; }}
+[data-testid="stMultiSelectTagsContainer"] > * span {{
+  display:inline-block; max-width:11rem; overflow:hidden; text-overflow:ellipsis;
+  white-space:nowrap; vertical-align:bottom;
+}}
+[data-testid="stMultiSelectTagsContainer"]::-webkit-scrollbar {{ height:6px; }}
+[data-testid="stMultiSelectTagsContainer"]::-webkit-scrollbar-track {{ background:transparent; }}
+[data-testid="stMultiSelectTagsContainer"]::-webkit-scrollbar-thumb {{ background:var(--cf-muted); }}
 [data-baseweb="slider"] [data-testid="stSliderTickBar"] {{ display:none; }}
 [data-testid="stCheckbox"] label p {{ font-size:12.5px; }}
 
@@ -199,20 +213,27 @@ CSS = f"""
   font-size:12.5px !important; line-height:1.68 !important; color:var(--cf-ink-2) !important;
   max-width:74ch;
 }}
-/* 图标一律不显示：1.66 的 alert 图标是 span[data-testid="stIconMaterial"]，不是 svg */
-[data-testid="stAlertContainer"] svg,
-[data-testid="stAlertContainer"] img,
-[data-testid="stAlertContainer"] [data-testid="stIconMaterial"] {{ display:none !important; }}
-[data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"]) {{
-  background-color:var(--cf-paper-hi) !important; border-color:var(--cf-rule) !important;
+/* 图标保留：类型不能只靠底色区分（色弱/灰度打印下会全变成“一块框”）。
+   1.66 的 alert 图标是 span[data-testid="stIconMaterial"]，不是 svg。 */
+[data-testid="stAlertContainer"] [data-testid="stIconMaterial"] {{
+  color:var(--cf-ink-2) !important; font-size:17px; line-height:1.4;
 }}
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"]) {{
+  background-color:var(--cf-paper-lo) !important; border-color:var(--cf-muted) !important;
+}}
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"])
+  [data-testid="stIconMaterial"] {{ color:var(--cf-muted) !important; }}
 [data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]) {{
   background-color:rgba(138,90,11,.07) !important; border-color:var(--cf-warn) !important;
 }}
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"])
+  [data-testid="stIconMaterial"] {{ color:var(--cf-warn) !important; }}
 [data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]) {{
   background-color:rgba(138,36,21,.06) !important; border-color:var(--cf-oxide) !important;
   animation:cf-shake .42s cubic-bezier(.36,.07,.19,.97) both;
 }}
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"])
+  [data-testid="stIconMaterial"] {{ color:var(--cf-oxide-ink) !important; }}
 /* 成功框：一条墨绿线从左扫到底，代替"跳一下"那种庆祝感 */
 [data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]) {{
   background-color:rgba(47,93,58,.06) !important; border-color:var(--cf-ok) !important;
@@ -220,6 +241,8 @@ CSS = f"""
   background-repeat:no-repeat; background-position:left top;
   background-size:0% 1px; animation:cf-wipe-line .32s var(--cf-ease) forwards;
 }}
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"])
+  [data-testid="stIconMaterial"] {{ color:var(--cf-ok) !important; }}
 
 /* ── 折叠：五个入口是附录，不是按钮堆 ───────────────────────── */
 [data-testid="stExpander"] details {{
@@ -279,9 +302,9 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
   background:var(--cf-paper-lo); border-right:1px solid var(--cf-ink);
 }}
 [data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {{ padding-top:.6rem; }}
-[data-testid="stSidebar"] h1 {{
+[data-testid="stSidebar"] h1, .cf-brand {{
   font-family:var(--cf-mono); font-size:15px; font-weight:600; letter-spacing:.22em;
-  text-transform:uppercase; margin:0 0 .1rem;
+  text-transform:uppercase; margin:0 0 .1rem; color:var(--cf-ink);
 }}
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {{
   font-size:12.5px !important; color:var(--cf-muted) !important; max-width:none;
@@ -339,7 +362,7 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 
 /* ══ 以下 class 由 ui/components.py 生成 ═════════════════════ */
 .cf-eyebrow {{
-  font-family:var(--cf-mono); font-size:10px; letter-spacing:.16em; text-transform:uppercase;
+  font-family:var(--cf-mono); font-size:10.5px; letter-spacing:.16em; text-transform:uppercase;
   color:var(--cf-muted); display:flex; align-items:center; gap:8px; margin:0 0 .45rem;
 }}
 .cf-eyebrow i {{ width:5px; height:5px; background:var(--cf-oxide); display:block; flex:0 0 auto; }}
@@ -349,7 +372,7 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 .cf-readout > div {{ flex:1; padding:.42rem .6rem; border-right:1px solid var(--cf-rule-soft); }}
 .cf-readout > div:last-child {{ border-right:0; }}
 .cf-readout .k {{
-  font-family:var(--cf-sans); font-size:10.5px; letter-spacing:.02em;
+  font-family:var(--cf-sans); font-size:11px; letter-spacing:.02em;
   color:var(--cf-muted); white-space:nowrap;
 }}
 .cf-readout .v {{ font-family:var(--cf-mono); font-size:17px; line-height:1.3; color:var(--cf-ink); }}
@@ -360,10 +383,10 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
   display:flex; align-items:baseline; gap:10px; border-bottom:1px solid var(--cf-rule);
   padding:0 0 .3rem; margin:1.1rem 0 .55rem;
 }}
-.cf-sec .no {{ font-family:var(--cf-mono); font-size:10px; letter-spacing:.12em; color:var(--cf-oxide-ink); }}
+.cf-sec .no {{ font-family:var(--cf-mono); font-size:10.5px; letter-spacing:.12em; color:var(--cf-oxide-ink); }}
 .cf-sec .t {{ font-size:13.5px; font-weight:650; color:var(--cf-ink); }}
 .cf-sec .h {{
-  margin-left:auto; font-family:var(--cf-mono); font-size:9px; letter-spacing:.1em;
+  margin-left:auto; font-family:var(--cf-mono); font-size:10px; letter-spacing:.1em;
   text-transform:uppercase; color:var(--cf-muted-2); white-space:nowrap;
 }}
 
@@ -371,10 +394,10 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
   display:flex; align-items:baseline; gap:10px; border-bottom:1px solid var(--cf-rule-soft);
   padding-bottom:.35rem; margin-bottom:.1rem;
 }}
-.cf-plate-head .no {{ font-family:var(--cf-mono); font-size:10px; letter-spacing:.12em; color:var(--cf-oxide-ink); }}
+.cf-plate-head .no {{ font-family:var(--cf-mono); font-size:10.5px; letter-spacing:.12em; color:var(--cf-oxide-ink); }}
 .cf-plate-head .t {{ font-size:13px; font-weight:650; }}
 .cf-plate-head .h {{
-  margin-left:auto; font-family:var(--cf-mono); font-size:9px; letter-spacing:.1em;
+  margin-left:auto; font-family:var(--cf-mono); font-size:10px; letter-spacing:.1em;
   text-transform:uppercase; color:var(--cf-muted-2);
 }}
 
@@ -383,7 +406,7 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 .cf-receipt > div {{ padding:.45rem .55rem; border-right:1px solid var(--cf-rule-soft); }}
 .cf-receipt > div:last-child {{ border-right:0; }}
 .cf-receipt .k {{
-  font-family:var(--cf-mono); font-size:9px; letter-spacing:.1em; text-transform:uppercase;
+  font-family:var(--cf-mono); font-size:10px; letter-spacing:.1em; text-transform:uppercase;
   color:var(--cf-muted-2); white-space:nowrap;
 }}
 .cf-receipt .v {{ font-size:12.5px; color:var(--cf-ink); word-break:break-word; }}
@@ -391,12 +414,12 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 .cf-fields {{ display:grid; grid-template-columns:1fr 1fr; gap:.1rem 1.4rem; }}
 .cf-field {{ padding:.35rem 0; border-bottom:1px solid var(--cf-rule-soft); }}
 .cf-field .k {{
-  font-family:var(--cf-mono); font-size:9px; letter-spacing:.1em; text-transform:uppercase;
+  font-family:var(--cf-mono); font-size:10px; letter-spacing:.1em; text-transform:uppercase;
   color:var(--cf-muted-2);
 }}
 .cf-field .v {{ font-size:13px; color:var(--cf-ink-2); line-height:1.6; }}
 .cf-field .v.assume::after {{
-  content:"假设"; font-family:var(--cf-mono); font-size:8.5px; letter-spacing:.08em;
+  content:"假设"; font-family:var(--cf-mono); font-size:10px; letter-spacing:.08em;
   color:var(--cf-oxide-ink); border:1px solid var(--cf-oxide); padding:0 3px;
   margin-left:6px; vertical-align:1px;
 }}
@@ -409,9 +432,9 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 }}
 .cf-step {{ display:flex; gap:.6rem; align-items:baseline; padding:.28rem 0;
   border-bottom:1px solid var(--cf-rule-soft); }}
-.cf-step .no {{ font-family:var(--cf-mono); font-size:9.5px; color:var(--cf-oxide-ink); }}
+.cf-step .no {{ font-family:var(--cf-mono); font-size:10.5px; color:var(--cf-oxide-ink); }}
 .cf-step .t {{ font-size:13px; color:var(--cf-ink-2); flex:1; }}
-.cf-step .m {{ font-family:var(--cf-mono); font-size:9.5px; letter-spacing:.02em;
+.cf-step .m {{ font-family:var(--cf-mono); font-size:10.5px; letter-spacing:.02em;
   color:var(--cf-muted-2); white-space:nowrap; }}
 
 .cf-note {{
@@ -419,7 +442,7 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
   font-size:12.5px; color:var(--cf-ink-2); display:flex; gap:.5rem; align-items:flex-start;
 }}
 .cf-note > span:last-child {{ max-width:74ch; line-height:1.7; }}
-.cf-note .dia {{ color:var(--cf-oxide-ink); font-size:9px; line-height:1.7; }}
+.cf-note .dia {{ color:var(--cf-oxide-ink); font-size:10px; line-height:1.7; }}
 .cf-note b {{ color:var(--cf-oxide-ink); }}
 .cf-note.wipe {{ background-image:linear-gradient(90deg,var(--cf-oxide-soft),var(--cf-oxide-soft));
   background-repeat:no-repeat; background-size:0% 100%; background-position:left; }}
@@ -452,7 +475,7 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 .cf-table .tr:last-child {{ border-bottom:0; }}
 .cf-table .tr:hover {{ background:var(--cf-oxide-soft); }}
 .cf-table .tr.th {{
-  font-family:var(--cf-mono); font-size:10px; font-weight:500; letter-spacing:.09em;
+  font-family:var(--cf-mono); font-size:10.5px; font-weight:500; letter-spacing:.09em;
   color:var(--cf-ink-2); border-bottom:1px solid var(--cf-rule); background:var(--cf-paper-lo);
   white-space:nowrap;
 }}
@@ -460,7 +483,7 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 .cf-table .st.risk {{ color:var(--cf-oxide-ink); font-weight:650; }}
 .cf-em {{ color:var(--cf-oxide-ink); font-weight:650; }}
 .cf-table .num {{ font-family:var(--cf-mono); color:var(--cf-ink); white-space:nowrap; }}
-.cf-table .st {{ font-family:var(--cf-mono); font-size:9.5px; letter-spacing:.06em;
+.cf-table .st {{ font-family:var(--cf-mono); font-size:10.5px; letter-spacing:.06em;
   color:var(--cf-muted-2); white-space:nowrap; text-align:right; }}
 /* 按钮内部的 markdown 会自带 color，导致深底上的字发黑（1.29:1）——一律继承按钮的色 */
 [data-testid^="stBaseButton-"] p,
@@ -472,7 +495,7 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 .cf-table .tr.cur .num {{ color:var(--cf-oxide-ink); font-weight:600; }}
 
 .cf-chip {{
-  font-family:var(--cf-mono); font-size:9px; letter-spacing:.08em; padding:0 4px;
+  font-family:var(--cf-mono); font-size:10px; letter-spacing:.08em; padding:0 4px;
   border:1px solid var(--cf-rule); color:var(--cf-muted); white-space:nowrap;
 }}
 .cf-chip.warn {{ border-color:var(--cf-warn); color:var(--cf-warn); }}
@@ -625,12 +648,37 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 }}
 
 /* ── 窄屏 1366：读数带横向滚动、receipt 折两行 ───────────────── */
+@media (prefers-reduced-motion: reduce) {{
+  /* 小鱼会一直摆尾；系统里关了动效就别再动 */
+  #cf-fish, #cf-fish * {{ animation:none !important; }}
+  .cf-reveal {{ animation:none !important; }}
+}}
+
 @media (max-width:1439px) {{
   [data-testid="stMainBlockContainer"] {{ padding-left:1.4rem; padding-right:1.4rem; }}
   .cf-receipt {{ grid-template-columns:repeat(3,1fr); }}
   .cf-receipt > div:nth-child(3) {{ border-right:0; }}
   .cf-fields {{ grid-template-columns:1fr; }}
 }}
+
+/* ── 窄屏 720：表格横向滚动，不把列压成一条线 ────────────────── */
+@media (max-width:720px) {{
+  /* 手机上这条小鱼正好压在资料表上；它是装饰，先藏起来 */
+  #cf-fish {{ display:none; }}
+  .cf-table {{ overflow-x:auto; -webkit-overflow-scrolling:touch; scrollbar-width:thin; }}
+  .cf-table::-webkit-scrollbar {{ height:8px; }}
+  .cf-table::-webkit-scrollbar-thumb {{ background:var(--cf-muted); }}
+  .cf-table .tr {{ min-width:34rem; }}
+  [data-testid="stMarkdownContainer"] table {{
+    display:block; overflow-x:auto; max-width:100%; -webkit-overflow-scrolling:touch;
+  }}
+  .cf-readout {{ flex-wrap:wrap; }}
+  .cf-readout > div {{
+    min-width:45%; border-right:0; border-bottom:1px solid var(--cf-rule-soft);
+  }}
+  .cf-fields {{ grid-template-columns:1fr; }}
+}}
+
 </style>
 """
 

@@ -222,9 +222,12 @@ def test_本地开关进缓存键否则换开关还是旧客户端() -> None:
         replace(base, no_think=True, json_schema=True, attach_sources=True)
     )
 
-    assert off == "000"
-    assert on == "111"
     assert off != on
+    assert len(off) == 12
+    # 视觉模型/超时这类"请求参数"变了也要重建，否则客户端会一直用旧设置。
+    assert flag_fingerprint(replace(base, vision_model="another-vl")) != off
+    assert flag_fingerprint(replace(base, timeout_s=99)) != off
+    assert flag_fingerprint(replace(base, max_tokens=3000)) != off
 
 
 def test_面板里本地说明是纯文字不放控件(monkeypatch, tmp_path) -> None:

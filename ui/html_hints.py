@@ -63,7 +63,7 @@ _ENGINE = r"""
     "@keyframes cfFishHeart{0%{opacity:0;transform:translateY(8px) scale(.7)}22%{opacity:1;transform:none}70%{opacity:1}100%{opacity:0;transform:translateY(-18px) scale(.9)}}",
     "@keyframes cfFishSweat{0%{opacity:0;transform:translate(0,-4px)}30%{opacity:1}100%{opacity:0;transform:translate(-3px,16px)}}",
     "@keyframes cfBubbleUp{0%{opacity:0;transform:translate(0,8px) scale(.94)}7%{opacity:1;transform:translate(0,0) scale(1)}58%{opacity:1;transform:translate(-2px,-30px) scale(1)}90%{opacity:1;transform:translate(-6px,-74vh) scale(1)}100%{opacity:0;transform:translate(-10px,-118vh) scale(1)}}",
-    "#cf-fish{position:fixed;left:0;top:0;width:96px;height:70px;z-index:2147482000;pointer-events:none;transform-origin:50% 60%}",
+    "#cf-fish{position:fixed;left:0;top:0;width:96px;height:70px;z-index:850;pointer-events:none;transform-origin:50% 60%}",
     "#cf-fish svg{display:block;width:100%;height:100%;overflow:visible}",
     "#cf-fish .feye-h,#cf-fish .feye-s{display:none}",
     "#cf-fish.m-happy .feye-n{display:none}#cf-fish.m-happy .feye-h{display:block}",

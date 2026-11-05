@@ -9,10 +9,13 @@
 
 from __future__ import annotations
 
+import re
+
 from core.enums import ClaimKind, ContentType, ProjectType
 from core.llm_io import (
     AudienceInsightOut,
     ChannelPlanOut,
+    ClaimExtractOut,
     ClaimOut,
     ContentOut,
     ContentPillarOut,
@@ -381,6 +384,28 @@ def _video_copy(
     return segments, "\n\n".join(lines)
 
 
+# 离线抽取主张时认这些「可核对」的线索词：数字与常见事实类名词。
+# 演示模式宁少勿滥——抽出纯口号会让人以为每个句子都要核对。
+_FACT_HINTS = (
+    "元", "门票", "开放", "时间", "地址", "公里", "分钟", "小时", "岁",
+    "年", "月", "日", "%", "折", "¥", "￥", "免费", "预约", "电话",
+)
+
+
+def _extract_claims_out(extra: dict[str, str]) -> ClaimExtractOut:
+    """离线演示：按句切分正文，只保留含数字/事实线索词的句子。"""
+    body = (extra.get("body_block") or "").strip()
+    claims: list[ClaimOut] = []
+    for raw in re.split(r"[。！？!?\n]", body):
+        sentence = " ".join(raw.split())
+        if len(sentence) < 6 or not any(hint in sentence for hint in _FACT_HINTS):
+            continue
+        claims.append(ClaimOut(text=sentence[:300], claim_kind=ClaimKind.factual))
+        if len(claims) >= 5:
+            break
+    return ClaimExtractOut(claims=claims)
+
+
 def synthesize(
     module: str,
     *,
@@ -389,7 +414,7 @@ def synthesize(
     content_type: ContentType | None = None,
     strategy: StrategyDraft | None = None,  # noqa: ARG001 - 签名对齐三种模式
     extra: dict[str, str] | None = None,
-) -> StrategyOut | ContentOut | QueryPlanOut | ResearchBriefOut:
+) -> StrategyOut | ContentOut | QueryPlanOut | ResearchBriefOut | ClaimExtractOut:
     if module == "strategy":
         return strategy_out(project, sources)
     if module in ("video_script", "social_post", "video_copy"):
@@ -399,6 +424,8 @@ def synthesize(
         return _research_plan_out(extra or {})
     if module == "research_summary":
         return _research_summary_out(extra or {})
+    if module == "claim_extract":
+        return _extract_claims_out(extra or {})
     raise ValueError(f"mock 模式不支持模块 {module}")
 
 

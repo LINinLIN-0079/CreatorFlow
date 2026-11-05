@@ -96,7 +96,7 @@ def test_落盘记录与文件名都记所选版本(repo, tmp_path: Path) -> Non
         now=datetime(2026, 10, 29, 20, 30, 0, tzinfo=timezone.utc),
     )
 
-    assert result.filename.endswith("_s1-v1-p0.md")
+    assert result.filename.endswith("_s1-v1-c1-p0.md")
     assert result.record.strategy_version == 1
     assert result.record.video_version == 1
     assert result.record.copy_version == 1
@@ -127,5 +127,5 @@ def test_没勾选该部件时版本号不起作用(repo) -> None:
         video_version=1,  # 脚本没勾选，这个版本号不应影响任何东西
     )
 
-    assert doc.parts == (export_service.PART_STRATEGY,)
+    assert doc.parts == (export_service.PART_STRATEGY, export_service.PART_PENDING)
     assert "## 2 短视频脚本" not in doc.markdown.split("## 5")[0]

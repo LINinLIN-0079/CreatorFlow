@@ -25,6 +25,9 @@ class AttachSummary:
     claims_attached: int
     attempts: int
     claims: tuple[ClaimOut, ...] = ()
+    # 模型引用了不存在的资料编号：这些 id 不能进库（外键），但要报出来，
+    # 不能像以前那样静默丢掉（审计 F-08）。
+    skipped_ids: tuple[str, ...] = ()
 
 
 def claims_block(claims: Sequence[ClaimOut]) -> str:
@@ -62,21 +65,31 @@ def fill_candidate_ids(
     )
     attached = 0
     updated: list[ClaimOut] = []
+    skipped: list[str] = []
     mapped = {mapping.claim_seq: mapping for mapping in result.data.mappings}
     for index, claim in enumerate(original, start=1):
         mapping = mapped.get(index)
         if mapping is None or claim.claim_kind is ClaimKind.missing_info:
             updated.append(claim)
             continue
-        valid = [sid for sid in mapping.source_ids if sid in known]
+        valid: list[str] = []
+        for sid in mapping.source_ids:
+            if sid not in known:
+                if sid not in skipped:
+                    skipped.append(sid)
+                continue
+            if sid not in valid:
+                valid.append(sid)
         if not valid:
             updated.append(claim)
             continue
-        updated.append(claim.model_copy(update={"candidate_source_ids": valid}))
+        # ClaimOut 的候选来源最多 6 条，model_copy 不跑校验，这里手动截断。
+        updated.append(claim.model_copy(update={"candidate_source_ids": valid[:6]}))
         attached += 1
     return AttachSummary(
         claims_seen=len(original),
         claims_attached=attached,
         attempts=len(result.attempts),
         claims=tuple(updated),
+        skipped_ids=tuple(skipped),
     )

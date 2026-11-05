@@ -50,14 +50,32 @@ def run_one(key: str, repo: Repository, llm: LLMClient) -> dict:
     return rows
 
 
+def _guard_existing_db(db_path: Path, *, force: bool) -> bool:
+    """目标库已存在时先确认（审计 F-23）：整库重建不可恢复，误传 --db 会删掉真实数据。"""
+    if not db_path.exists() or force:
+        return True
+    if not sys.stdin.isatty():
+        print(f"{db_path} 已存在。为避免误删，非交互环境请加 --force。")
+        return False
+    try:
+        answer = input(f"{db_path} 已存在，会整库重建（原数据不可恢复）。继续？[y/N] ")
+    except EOFError:  # 非交互环境（管道、NUL 设备）拿不到回答，按拒绝处理
+        print(f"{db_path} 已存在。为避免误删，非交互环境请加 --force。")
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--key", action="append", help="只跑指定示例（可重复）")
     parser.add_argument("--db", default=str(ROOT / "build" / "g2_demo.db"))
+    parser.add_argument("--force", action="store_true", help="目标库已存在时直接重建")
     args = parser.parse_args()
 
     settings = load_settings()
     db_path = Path(args.db)
+    if not _guard_existing_db(db_path, force=args.force):
+        return 1
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if db_path.exists():
         db_path.unlink()

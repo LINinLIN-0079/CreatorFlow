@@ -44,6 +44,7 @@ def _content_metrics(run) -> dict:
     return {
         "version": run.content.version,
         "claims": stats.fact_claims,
+        "all_claims": len(run.claims),
         "with_valid_source": stats.with_valid_source,
         "without_source": stats.without_source,
         "pending": stats.pending,
@@ -88,6 +89,8 @@ def run_loaded(key: str, project_id: str, repo: Repository, llm, out_dir: Path, 
     total_claims = sum(c["claims"] for c in contents.values())
     supported = sum(c["with_valid_source"] for c in contents.values())
     pending = sum(c["pending"] for c in contents.values())
+    # pending 含事实/推断/缺资料三类，分母必须用全部主张，否则比例会超过 100%。
+    reviewable = sum(c["all_claims"] for c in contents.values())
     attempts = len(strategy.llm.attempts) + sum(c["attempts"] for c in contents.values())
 
     return {
@@ -103,10 +106,25 @@ def run_loaded(key: str, project_id: str, repo: Repository, llm, out_dir: Path, 
         "supported_claims": supported,
         "source_support_rate": round(supported / total_claims, 3) if total_claims else None,
         "pending_claims": pending,
-        "pending_rate": round(pending / total_claims, 3) if total_claims else None,
+        "pending_rate": round(pending / reviewable, 3) if reviewable else None,
         "attempts": attempts,
         "wall_ms": round((time.perf_counter() - started) * 1000),
     }
+
+
+def _guard_existing_db(db_path: Path, *, force: bool) -> bool:
+    """目标库已存在时先确认（审计 F-23）：整库重建不可恢复，误传 --db 会删掉真实数据。"""
+    if not db_path.exists() or force:
+        return True
+    if not sys.stdin.isatty():
+        print(f"{db_path} 已存在。为避免误删，非交互环境请加 --force。")
+        return False
+    try:
+        answer = input(f"{db_path} 已存在，会整库重建（原数据不可恢复）。继续？[y/N] ")
+    except EOFError:  # 非交互环境（管道、NUL 设备）拿不到回答，按拒绝处理
+        print(f"{db_path} 已存在。为避免误删，非交互环境请加 --force。")
+        return False
+    return answer.strip().lower() in {"y", "yes"}
 
 
 def main() -> int:
@@ -114,6 +132,7 @@ def main() -> int:
     parser.add_argument("--keys", nargs="*", default=None, help="只跑指定示例")
     parser.add_argument("--out", default=None, help="JSON 输出路径")
     parser.add_argument("--db", default=str(ROOT / "build" / "eval" / "eval.db"))
+    parser.add_argument("--force", action="store_true", help="目标库已存在时直接重建")
     parser.add_argument(
         "--it-cases",
         action="store_true",
@@ -126,8 +145,10 @@ def main() -> int:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     default_name = "eval_it_" if args.it_cases else "eval_"
     out_path = Path(args.out) if args.out else ROOT / "build" / "eval" / f"{default_name}{stamp}.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     db_path = Path(args.db)
+    if not _guard_existing_db(db_path, force=args.force):
+        return 1
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if db_path.exists():
         db_path.unlink()
@@ -174,7 +195,7 @@ def main() -> int:
             "supported_claims": supported,
             "source_support_rate": round(supported / total_claims, 3) if total_claims else None,
             "pending_claims": pending,
-            "pending_rate": round(pending / total_claims, 3) if total_claims else None,
+            "pending_rate": round(pending / reviewable, 3) if reviewable else None,
             "attempts": sum(row["attempts"] for row in rows),
             "wall_ms": sum(row["wall_ms"] for row in rows),
         },

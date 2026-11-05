@@ -42,7 +42,8 @@ rem 4) 后台等健康检查通过再开浏览器（headless=true 不会自己�
 start "" /b "%PY%" scripts\open_browser.py !PORT!
 
 rem headless=true: 跳过 Streamlit 首次运行的"输入邮箱"提问，否则评审机第一次双击会卡住
-"%PY%" -m streamlit run app.py --server.port !PORT! --server.headless true --browser.gatherUsageStats false
+rem 只绑本机回环：无认证的应用不能出现在局域网里（.streamlit/config.toml 也钉了同一地址）
+"%PY%" -m streamlit run app.py --server.address 127.0.0.1 --server.port !PORT! --server.headless true --browser.gatherUsageStats false
 echo.
 echo [*] CreatorFlow stopped.
 pause

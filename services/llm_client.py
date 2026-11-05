@@ -167,6 +167,20 @@ class _BackendError(Exception):
         self.detail = detail
 
 
+def _parse_base_url(url: str) -> bool:
+    """地址必须是带 http(s) scheme 与 host 的绝对 URL。
+
+    只做"能不能发出去"的判断，不检查可达性：可达性交给 httpx 与重试逻辑。
+    写成 `api.deepseek.com/v1` 这类相对路径时，httpx 会在很晚的地方抛
+    UnsupportedProtocol 或 urllib 的 ValueError，最终被误诊成"网络不可用"。
+    """
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, ValueError):
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.host)
+
+
 _STAGE_BY_MODULE: dict[str, Stage] = {
     "strategy": Stage.strategy,
     "video_script": Stage.content,
@@ -174,6 +188,8 @@ _STAGE_BY_MODULE: dict[str, Stage] = {
     "video_copy": Stage.content,
     "claim_repair": Stage.claim_check,
     "claim_sources": Stage.claim_check,
+    # 编辑保存后从正文重新抽主张：仍属于"核对"阶段，不是内容生成。
+    "claim_extract": Stage.claim_check,
     # 检索研究属于"用模型加工外部资料"，归到 content 阶段（prompt_run.stage 的 CHECK 只有三值）
     "research_plan": Stage.content,
     "research_summary": Stage.content,
@@ -297,7 +313,9 @@ class LLMClient:
         )
         prompt_version = self.registry.version(module)
         prompt_sha256 = self.registry.fingerprint(module)
-        request_hash = self._request_hash(mode, prompt_version, messages)
+        # 注意：哈希只由"影响输出的输入"决定，**不含 mode**——否则 live 录下的
+        # 带子（mode=live）在 replay 下算出的键不同，永远命不中（F-02）。
+        request_hash = self._request_hash(prompt_version, messages)
 
         meta = LlmRunMeta(
             module=module,
@@ -421,14 +439,16 @@ class LLMClient:
             error_class: LlmErrorClass | None = None
             data: BaseModel | None = None
 
-            if call.truncated and escalate_left > 0:
+            used_tokens = call_max_tokens or self.settings.max_tokens
+            if call.truncated and escalate_left > 0 and used_tokens < MAX_TOKENS_CEILING:
                 # finish_reason == "length"：服务端明确说被截断了。
                 # 这时候重问同一句、或把残句当"修复"喂回去都是浪费一次机会，
                 # 正确做法是把上限翻倍再来一次。
+                # 已经顶到 8000 时不再"放宽"（那是原地重试），落到下面的失败分支说清原因。
                 escalate_left -= 1
                 first_error_class = first_error_class or LlmErrorClass.INVALID_JSON
                 retry_count += 1
-                used = call_max_tokens or self.settings.max_tokens
+                used = used_tokens
                 call_max_tokens = min(used * 2, MAX_TOKENS_CEILING)
                 latency = int((self._clock() - attempt_started) * 1000)
                 attempts.append(
@@ -474,7 +494,11 @@ class LLMClient:
                     if check is not None:
                         try:
                             check(data)
-                        except ValueError as exc:
+                        except (ValueError, KeyError, TypeError) as exc:
+                            # F-13：业务校验器里常见的是 data["claims"] 这种取值，
+                            # 抛出来的是 KeyError；旧实现只接 ValueError，于是直接
+                            # 冒泡成原始 Python 报错、绕过修复重试。这里统一当"可修复
+                            # 的格式/内容失败"处理：带原因重问，最终仍由 LlmError 收口。
                             error_class = LlmErrorClass.SCHEMA_MISMATCH
                             shape_error = exc
                             data = None
@@ -504,10 +528,17 @@ class LLMClient:
                         else ("模型这次写得太单薄（%s），重写后仍不达标" % str(exc)[:60])
                         if thin
                         else (
-                            "输出被长度上限截断（max_tokens=%s）：把 CREATORFLOW_LLM_MAX_TOKENS 调大后重试"
-                            % (call_max_tokens or self.settings.max_tokens)
-                            if call.truncated
-                            else ("模型输出格式异常，正在尝试修复" if repairs_left else "模型输出格式异常，已重试修复仍失败")
+                            (
+                                f"输出被长度上限截断（max_tokens={call_max_tokens or self.settings.max_tokens}）："
+                                "已经到 8000 上限，调大没用了——缩短要求，或把内容拆成两版再生成"
+                            )
+                            if call.truncated and (call_max_tokens or self.settings.max_tokens) >= MAX_TOKENS_CEILING
+                            else (
+                                "输出被长度上限截断（max_tokens=%s）：把 CREATORFLOW_LLM_MAX_TOKENS 调大后重试"
+                                % (call_max_tokens or self.settings.max_tokens)
+                                if call.truncated
+                                else ("模型输出格式异常，正在尝试修复" if repairs_left else "模型输出格式异常，已重试修复仍失败")
+                            )
                         )
                     ),
                     attempts=attempts,
@@ -642,8 +673,10 @@ class LLMClient:
         if not path.is_file():
             raise _BackendError(
                 LlmErrorClass.CONFIG_MISSING,
-                "缺少离线录制数据（replay 未命中），请改用 mock 模式或重新录制",
-                detail=str(path),
+                "缺少离线录制数据（replay 未命中）：请先用 CREATORFLOW_LLM_MODE=live 与 "
+                "CREATORFLOW_LLM_CASSETTE_MODE=record 把同样的项目/资料/提示词版本跑一次录制，"
+                "再切回 replay；或直接改用 mock 离线演示模式",
+                detail=f"未找到夹具 {path}",
             )
         payload = json.loads(path.read_text(encoding="utf-8"))
         try:
@@ -666,6 +699,16 @@ class LLMClient:
                 LlmErrorClass.CONFIG_MISSING, "未配置模型密钥，已切换离线演示模式"
             )
         url = f"{self.settings.base_url.rstrip('/')}/chat/completions"
+        # 地址校验放在发请求之前：漏写 http:// 时 httpx 要等到拼 URL 才抛
+        # UnsupportedProtocol/ValueError，而且会被下面的 HTTPError 分支误诊成"网络不可用"。
+        parsed = _parse_base_url(url)
+        if not parsed:
+            raise _BackendError(
+                LlmErrorClass.CONFIG_MISSING,
+                f"模型服务地址无效：{url or '（空）'}。地址要以 http:// 或 https:// 开头，"
+                "例如 http://127.0.0.1:11434/v1 或 https://api.deepseek.com/v1。",
+                detail="base_url 缺少可识别的 scheme/host",
+            )
         if self.settings.no_think:
             messages = _apply_no_think(messages)
         body: dict[str, Any] = {
@@ -694,6 +737,14 @@ class LLMClient:
         except httpx.TimeoutException as exc:
             raise _BackendError(
                 LlmErrorClass.TIMEOUT, "模型响应超时，可重试或缩短资料", detail=str(exc)
+            ) from exc
+        except (httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
+            # 地址写错（漏 http://、拼错协议）不是网络抖动：重试三次也一样。
+            # 必须报成配置问题并让人看见地址本身，否则会被误诊成"超时"。
+            raise _BackendError(
+                LlmErrorClass.CONFIG_MISSING,
+                f"模型服务地址无效：{url}。地址要以 http:// 或 https:// 开头。",
+                detail=str(exc),
             ) from exc
         except httpx.HTTPError as exc:
             raise _BackendError(
@@ -760,9 +811,15 @@ class LLMClient:
             )
 
     # ── 辅助 ────────────────────────────────────────────────
-    def _request_hash(self, mode: str, prompt_version: str, messages: list[Message]) -> str:
+    def _request_hash(self, prompt_version: str, messages: list[Message]) -> str:
+        """一次请求的内容指纹，同时用作录制/回放的夹具文件名。
+
+        只取"决定这次请求内容"的输入：模型、提示词版本、渲染后的消息。
+        **不取 mode**：录制只发生在 live，而回放在 replay；若把 mode 算进来，
+        live 录下的带子 replay 永远算不出同一个键（F-02，replay 链路整条失效）。
+        """
         raw = json.dumps(
-            {"mode": mode, "model": self.settings.model, "version": prompt_version, "messages": messages},
+            {"model": self.settings.model, "version": prompt_version, "messages": messages},
             ensure_ascii=False,
             sort_keys=True,
         )
@@ -859,15 +916,24 @@ class LLMClient:
         return redact(text[:RESPONSE_TEXT_LIMIT], self.settings.api_key or "")
 
     def _dump_debug(self, module: str, text: str, detail: str) -> None:
+        """把最终失败的现场写到 logs/debug/。
+
+        默认不写（S-08）：原文是模型输出，可能带用户资料片段。只有显式
+        `CREATORFLOW_DEBUG=1` 时才留，两个密钥都脱敏，长度封顶。
+        """
+        if not self.settings.debug:
+            return
         try:
             target = self.settings.log_dir / "debug"
             target.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")
             path = target / f"{module}-{stamp}.txt"
-            path.write_text(
-                redact(f"# detail\n{detail}\n\n# raw\n{text}", self.settings.api_key or ""),
-                encoding="utf-8",
+            body = redact(
+                f"# detail\n{detail[:2000]}\n\n# raw\n{text[:8000]}",
+                self.settings.api_key or "",
+                self.settings.search_api_key or "",
             )
+            path.write_text(body, encoding="utf-8")
         except OSError:
             log.exception("无法写出调试现场 module=%s", module)
 

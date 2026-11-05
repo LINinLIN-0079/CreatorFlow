@@ -26,32 +26,50 @@ _SECRET_PATTERNS = (
 _configured = False
 
 
-def redact(text: str, secret: str = "") -> str:
-    """把文本里的密钥替换成 `***`。`secret` 是当前配置里那个具体值。"""
+def redact(text: str, secret: str = "", *extra_secrets: str) -> str:
+    """把文本里的密钥替换成 `***`。
+
+    `secret` 是当前配置里那个具体值；`extra_secrets` 用来一次盖住多个值
+    （对话密钥 + 检索密钥），避免调用方自己链式调用。
+    """
     out = text if isinstance(text, str) else str(text)
-    if secret and len(secret) >= 6:
-        out = out.replace(secret, "***")
+    for value in (secret, *extra_secrets):
+        if value and len(value) >= 6:
+            out = out.replace(value, "***")
     for pattern in _SECRET_PATTERNS:
         out = pattern.sub("***", out)
     return out
 
 
 class _RedactFilter(logging.Filter):
-    def __init__(self, secret: str = "") -> None:
+    """脱敏过滤器：对话密钥与检索密钥都要盖住（S-07：原来只传了 api_key）。"""
+
+    def __init__(self, *secrets: str) -> None:
         super().__init__()
-        self._secret = secret
+        self._secrets = tuple(item for item in secrets if item)
+
+    def scrub(self, text: str) -> str:
+        out = text
+        for secret in self._secrets:
+            out = redact(out, secret)
+        return out
 
     def filter(self, record: logging.LogRecord) -> bool:
-        record.msg = redact(record.msg, self._secret)
+        record.msg = self.scrub(str(record.msg))
         if record.args:
             if isinstance(record.args, tuple):
-                record.args = tuple(redact(str(a), self._secret) for a in record.args)
+                record.args = tuple(self.scrub(str(a)) for a in record.args)
             elif isinstance(record.args, dict):
-                record.args = {k: redact(str(v), self._secret) for k, v in record.args.items()}
+                record.args = {k: self.scrub(str(v)) for k, v in record.args.items()}
         return True
 
 
 class JsonLineFormatter(logging.Formatter):
+    def __init__(self, scrub=None) -> None:
+        super().__init__()
+        # 异常栈不走 record.msg，必须在这里单独脱敏（S-07）。
+        self._scrub = scrub or (lambda text: text)
+
     def format(self, record: logging.LogRecord) -> str:
         payload = {
             "ts": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(
@@ -62,7 +80,7 @@ class JsonLineFormatter(logging.Formatter):
             "msg": record.getMessage(),
         }
         if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)[-2000:]
+            payload["exc"] = self._scrub(self.formatException(record.exc_info))[-2000:]
         return json.dumps(payload, ensure_ascii=False)
 
 
@@ -90,11 +108,11 @@ def setup_logging(settings: Settings) -> logging.Logger:
     for handler in list(root.handlers):
         root.removeHandler(handler)
 
-    redact_filter = _RedactFilter(settings.api_key)
+    redact_filter = _RedactFilter(settings.api_key, settings.search_api_key)
 
     file_handler = logging.FileHandler(settings.log_file, encoding="utf-8")
     file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(JsonLineFormatter())
+    file_handler.setFormatter(JsonLineFormatter(redact_filter.scrub))
     file_handler.addFilter(redact_filter)
     root.addHandler(file_handler)
 
