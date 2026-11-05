@@ -209,6 +209,20 @@ class ResearchBriefOut(_Out):
     used_ids: list[str] = Field(default_factory=list, max_length=12)
 
 
+class SearchDigestItemOut(_Out):
+    """一条检索候选整理成的资料。`index` 对应喂进去的候选编号，用来对回标题与链接。"""
+
+    index: int = Field(ge=1, le=20)
+    title: str = Field(min_length=1, max_length=60)
+    body: str = Field(min_length=1, max_length=800)
+
+
+class SearchDigestOut(_Out):
+    """搜索摘要 → 可入库的资料。只允许改写给出的文字，不许补新事实。"""
+
+    items: list[SearchDigestItemOut] = Field(default_factory=list, max_length=20)
+
+
 __all__ = [
     "AudienceInsightOut",
     "ChannelPlanOut",
@@ -219,6 +233,8 @@ __all__ = [
     "KeyMessageOut",
     "QueryPlanOut",
     "ResearchBriefOut",
+    "SearchDigestItemOut",
+    "SearchDigestOut",
     "ShotOut",
     "StrategyOut",
 ]

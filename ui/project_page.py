@@ -24,6 +24,7 @@ from config.settings import Settings
 from core.enums import ProjectType
 from core.ids import new_id, utcnow
 from core.schemas import Project, SourceDocument
+from services import search_digest_service
 from services.research_service import ResearchError, ResearchResult, run_research
 from services.search_service import SearchError, SearchHit, search_web
 from services.vision_service import (
@@ -66,6 +67,7 @@ TYPE_LABEL = {
 
 SESSION_IMAGE = "cf_image_result"
 SESSION_SEARCH = "cf_search_hits"
+SESSION_SEARCH_DIGEST = "cf_search_digest"
 SESSION_RESEARCH = "cf_research_result"
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
@@ -626,6 +628,110 @@ def _search_panel(settings: Settings, repo, project_id: str) -> None:
             st.session_state[SESSION_SEARCH] = None
             st.success(f"已入库 {added} 条检索资料（来源类型：联网检索）")
             st.rerun()
+
+    project = repo.get_project(project_id)
+    if project is None:  # 理论上不会发生：面板是在项目上下文里打开的
+        st.caption("先选一个项目。")
+        return
+    _search_digest_block(settings, repo, project, hits, checks, stored.get("query", ""), project_id)
+
+
+def _search_digest_block(
+    settings: Settings,
+    repo,
+    project,
+    hits: tuple[SearchHit, ...],
+    checks: list[tuple[int, bool]],
+    query: str,
+    project_id: str,
+) -> None:
+    """「先普通搜索、再让本机模型整理成资料」这一段。
+
+    和上面的「原样入库」是两条路，各自独立：
+    · 原样入库：标题 + 摘要 + 出处照搬，最省事，但摘要常常只有半句话；
+    · 整理入库：模型把摘要润成一段可引用的资料——**只用搜索给的文字**，
+      不抓网页、不联网、不新增事实，所以本机模型也跑得动。
+    """
+    st.caption(
+        "整理这一步只用搜索结果里的标题与摘要，不抓网页、不联网、不新增事实；"
+        "整理完仍要你看一眼再入库。"
+    )
+    picked = [hits[i] for i, ok in checks if ok]
+    clicked = st.button(
+        f"用模型整理勾选的 {len(picked)} 条",
+        key=f"cf_search_digest_run_{project_id}",
+        disabled=not picked,
+    )
+    if clicked:
+        try:
+            result = search_digest_service.digest_hits(
+                project=project,
+                hits=tuple(picked),
+                query=query,
+                llm=get_llm(settings),
+            )
+        except search_digest_service.SearchDigestError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state[SESSION_SEARCH_DIGEST] = {
+                "project_id": project_id,
+                "items": [dict(index=i.index, title=i.title, body=i.body, url=i.url) for i in result.items],
+                "note": result.note,
+            }
+            st.rerun()
+
+    stored = st.session_state.get(SESSION_SEARCH_DIGEST)
+    if not stored or stored.get("project_id") != project_id or not stored.get("items"):
+        return
+    if stored.get("note"):
+        st.warning(stored["note"])
+
+    st.markdown("#### 整理结果（可改，改完再入库）")
+    edited = st.data_editor(
+        stored["items"],
+        key=f"cf_search_digest_edit_{project_id}",
+        num_rows="dynamic",
+        width="stretch",
+        hide_index=True,
+        column_config={
+            "index": st.column_config.NumberColumn("来源编号", width="small"),
+            "title": st.column_config.TextColumn("资料标题", width="medium"),
+            "body": st.column_config.TextColumn("资料正文", width="large"),
+            "url": st.column_config.TextColumn("出处链接", width="medium"),
+        },
+    )
+    rows = [row for row in edited if str(row.get("body", "")).strip()]
+    col_a, col_b = st.columns([1, 2])
+    if col_a.button("确认入库", key=f"cf_search_digest_commit_{project_id}"):
+        if not rows:
+            st.warning("没有可入库的正文。")
+            return
+        added = 0
+        for row in rows:
+            sid = _next_source_id(repo, project_id)
+            url = str(row.get("url", "")).strip()
+            body = str(row.get("body", "")).strip()
+            try:
+                _add_source(
+                    repo,
+                    project_id,
+                    source_id=sid,
+                    title=str(row.get("title", "")).strip() or f"检索整理 {sid}",
+                    content=f"{body}\n\n（出处：{url}）" if url else body,
+                    source_type="web_search_digest",
+                )
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"资料 {sid} 入库失败：{exc}")
+                break
+            added += 1
+        if added:
+            st.session_state[SESSION_SEARCH_DIGEST] = None
+            st.success(f"已入库 {added} 条整理后的资料（来源类型：检索整理）")
+            st.rerun()
+    col_b.caption(
+        "入库后它和手打资料完全一样：参与策略、参与生成、也能被主张引用。"
+        "被模型写偏的地方，现在改最省事。"
+    )
 
 
 def _research_panel(settings: Settings, repo, project, sources) -> None:

@@ -193,6 +193,8 @@ _STAGE_BY_MODULE: dict[str, Stage] = {
     # 检索研究属于"用模型加工外部资料"，归到 content 阶段（prompt_run.stage 的 CHECK 只有三值）
     "research_plan": Stage.content,
     "research_summary": Stage.content,
+    # 把"普通搜索的标题+摘要"整理成资料：同样是用模型加工外部资料，不是生成正文。
+    "search_digest": Stage.content,
 }
 
 

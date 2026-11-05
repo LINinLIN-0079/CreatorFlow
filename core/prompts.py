@@ -367,6 +367,30 @@ $existing_block
 要求：没有需要核实的句子就返回 {"claims":[]}；claim_kind 只能是 factual / inference / missing_info。"""
 
 
+_SEARCH_DIGEST_SYSTEM = """你是资料整理助手。下面给你若干条**普通网页搜索**的结果（不是 AI 搜索、没有 AI 答案），
+每条只有标题、链接和一小段摘要。你要把它们整理成可以直接入库的「资料」。
+
+铁律（违反即作废）：
+1. **只能使用给出的文字**。不许补任何新事实、数字、价格、时间、人名、机构名；
+2. 数字、单位、专有名词**原样抄**，不换算、不四舍五入、不改成更顺口的说法；
+3. 摘要没讲清的，就在正文里写「资料未说明」，不要猜；
+4. 不做营销改写、不加形容词堆砌、不写「据悉」「业内人士称」这类没有出处的转述；
+5. 每条资料 60–200 字，一段话说完，不列点；
+6. 标题写成名词短语（≤ 24 字），像档案标题，不像标题党；
+7. 只输出一个 JSON 对象，不要 Markdown 代码块、不要解释。
+
+输出格式：
+{"items":[{"index":1,"title":"标题","body":"整理后的正文"}]}"""
+
+_SEARCH_DIGEST_USER = """项目：$project_name（场景：$scenario_name）
+
+搜索关键词：
+$query
+
+候选（编号｜标题｜链接｜摘要）：
+$hits_block"""
+
+
 _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("strategy", "strategy_v1", STRATEGY_SYSTEM, _STRATEGY_USER),
     PromptSpec("video_script", "video_script_v4", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
@@ -379,6 +403,9 @@ _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec(
         "research_summary", "research_summary_v1", _RESEARCH_SUMMARY_SYSTEM, _RESEARCH_SUMMARY_USER
     ),
+    # 普通网页搜索（非 AI 搜索）→ 整理成资料。和 research_summary 的区别：
+    # 这里不抓网页正文，只用搜索结果里那几行标题/摘要，所以约束写得更死。
+    PromptSpec("search_digest", "search_digest_v1", _SEARCH_DIGEST_SYSTEM, _SEARCH_DIGEST_USER),
 )
 
 
