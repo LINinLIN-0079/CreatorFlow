@@ -24,7 +24,8 @@ def _settings(**over):
         "llm_mode": "live",
         "search_provider": "deepseek",
         "search_endpoint": "https://api.example.com/v1/tools/search",
-        "search_api_key": "",
+        # 检索必须有独立密钥：S-03 起不再回落到 api_key（见 tests/test_search_service.py）
+        "search_api_key": "sk-search-test-only",
         "search_max_results": 5,
     }
     env.update(over)
@@ -229,3 +230,35 @@ def test_检索没有结果时给换词建议():
             transport=httpx.MockTransport(handler),
         )
     assert "换个说法" in exc.value.message_zh
+
+
+def test_tavily抓正文走_extract且能报告截断(monkeypatch):
+    """F-21：Tavily 没有 /fetch（404），且 truncated 不能永远 False。"""
+    import os
+
+    import httpx
+
+    from config.settings import load_settings
+
+    for name in ("CREATORFLOW_SEARCH_PROVIDER", "CREATORFLOW_SEARCH_API_KEY", "CREATORFLOW_SEARCH_ENDPOINT"):
+        os.environ.pop(name, None)
+    monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "tavily")
+    monkeypatch.setenv("CREATORFLOW_SEARCH_API_KEY", "tvly-test-key-123456")
+    settings = load_settings(dotenv="")
+
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["path"] = request.url.path
+        seen["body"] = request.read().decode("utf-8")
+        return httpx.Response(
+            200,
+            json={"results": [{"url": "https://a.example/1", "raw_content": "正文" * 12000}]},
+        )
+
+    page = fetch_page(settings, "https://a.example/1", transport=httpx.MockTransport(handler))
+
+    assert seen["path"] == "/extract"
+    assert "https://a.example/1" in seen["body"]
+    assert len(page.content) == 20000
+    assert page.truncated is True

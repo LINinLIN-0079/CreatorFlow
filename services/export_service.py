@@ -35,6 +35,7 @@ from core.schemas import (
     StrategyDraft,
     as_dict,
 )
+from config.settings import ROOT
 from services.errors import ServiceError
 
 DEFAULT_ACTOR_LABEL = "local_user"
@@ -94,6 +95,14 @@ ACTION_ZH = {
     "exported": "导出",
 }
 ACTOR_ZH = {"ai": "AI", "human": "人工", "system": "系统"}
+TARGET_ZH = {
+    "project": "项目",
+    "source": "资料",
+    "strategy": "策略",
+    "content": "内容",
+    "claim": "主张",
+    "export": "导出文件",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,11 +143,13 @@ def safe_filename(
     *,
     strategy: int | None,
     video: int | None,
-    post: int | None,
+    copy: int | None = None,
+    post: int | None = None,
     ts: str | None = None,
 ) -> str:
-    """`{project_id}_{YYYYMMDD-HHMMSS}_s{sv}-v{vv}-p{pv}.md`（01 §11 文件名规则）。
+    """`{project_id}_{YYYYMMDD-HHMMSS}_s{sv}-v{vv}-c{cv}-p{pv}.md`（01 §11 文件名规则）。
 
+    四个版本都进文件名：只写三个时，两版口播稿会撞成同名（F-19）。
     `ts` 只为测试注入固定时间用（真实调用不传，取当前时间）。
     """
     stamp = ts or datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -146,7 +157,10 @@ def safe_filename(
     def num(value: int | None) -> str:
         return str(value) if value else "0"
 
-    raw = f"{project_id}_{stamp}_s{num(strategy)}-v{num(video)}-p{num(post)}.md"
+    raw = (
+        f"{project_id}_{stamp}_s{num(strategy)}-v{num(video)}"
+        f"-c{num(copy)}-p{num(post)}.md"
+    )
     return FILE_SAFE.sub("_", raw)[:96]
 
 
@@ -400,6 +414,9 @@ def build_markdown(
     真实需求：文案改坏了要能拿回上一版去发，所以版本必须可选、且要选得对。
     """
     chosen = frozenset(parts) if parts is not None else DEFAULT_PARTS
+    # 待核实清单不是可选项：它是这份文件的底线，永远附在正文之后。
+    # 用 `rendered` 判断渲染哪些节，`doc.parts` 也按它如实回填——读者打开文件就能看到第 6 节。
+    rendered = chosen | {PART_PENDING}
     project = repo.get_project(project_id)
     if project is None:
         raise ServiceError(f"项目不存在：{project_id}")
@@ -444,8 +461,35 @@ def build_markdown(
                 pending.append((CONTENT_ZH[draft.content_type.value], draft.version, claim))
     pending.sort(key=lambda item: (item[0], item[1], item[2].seq))
 
-    total_claims = len(video_claims) + len(copy_claims) + len(post_claims)
+    # 事实状态只统计**本文实际渲染**的主张：没勾的内容块不进文件，也不该进分母；
+    # 「已驳回」是人工处理过的负面结论，不是"已确认"，必须单独计。
+    rendered_claims = [claim for _draft, claims in blocks for claim in claims]
+    confirmed_n = sum(
+        1 for claim in rendered_claims if claim.review_status is ReviewStatus.human_confirmed
+    )
+    rejected_n = sum(
+        1 for claim in rendered_claims if claim.review_status is ReviewStatus.rejected
+    )
+    total_claims = len(rendered_claims)
     has_demo = any(s.is_demo_data for s in sources)
+
+    # 只列出本文真正包含的块：没勾的部件不该出现在"当前版本"里误导读者。
+    version_bits: list[str] = []
+    if PART_STRATEGY in chosen and strategy is not None:
+        version_bits.append(f"策略 v{strategy.version}")
+    if PART_VIDEO in chosen and video is not None:
+        version_bits.append(f"短视频 v{video.version}")
+    if PART_COPY in chosen and video_copy is not None:
+        version_bits.append(f"视频文案 v{video_copy.version}")
+    if PART_POST in chosen and post is not None:
+        version_bits.append(f"文案 v{post.version}")
+    if total_claims:
+        fact_line = (
+            f"- 事实状态：已确认 {confirmed_n} 条 / 待核实 {len(pending)} 条 / 已驳回 {rejected_n} 条"
+            f"（共 {total_claims} 条，只统计本文实际导出的内容）\n"
+        )
+    else:
+        fact_line = "- 事实状态：本次没有导出内容稿，文件内没有需要核对的主张\n"
 
     head = [f"# {project.name} 传播方案\n\n"]
     if pending:
@@ -459,14 +503,12 @@ def build_markdown(
         f"- 项目类型：{TYPE_ZH.get(project.project_type.value, project.project_type.value)}\n"
         f"- 传播目标：{project.goals.strip() or '—'}\n"
         f"- 目标受众：{project.audiences.strip() or '—'}\n"
-        f"- 当前版本：策略 v{strategy.version if strategy else '-'}"
-        f" / 短视频 v{video.version if video else '-'}"
-        f" / 视频文案 v{video_copy.version if video_copy else '-'}"
-        f" / 文案 v{post.version if post else '-'}\n"
-        f"- 事实状态：{total_claims - len(pending)}/{total_claims} 条已人工确认\n"
+        f"- 当前版本：{' / '.join(version_bits) or '—'}\n"
+        f"{fact_line}"
         f"- 导出时间：{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M')}\n"
         f"- 生成方式：CreatorFlow（AI 生成 + 人工审核留痕）\n\n"
     )
+
 
     # 章节号固定按"内容类型槽位"分配，缺哪类就空着——这样不同项目的导出件
     # 章节号一致，评委/队友横向比对时不会错位。
@@ -488,8 +530,9 @@ def build_markdown(
     body.extend(sections_html)
     if PART_SOURCES in chosen:
         body.extend([_sources_section(sources, 5), "\n"])
-    if PART_PENDING in chosen:
-        body.extend([_pending_section(pending, 6), "\n"])
+    # 第 6 节不可省略：即使没有待核实项也要写出"本版无待核实项"，
+    # 否则读者无法区分"确实没有"与"这一节被漏掉了"。
+    body.extend([_pending_section(pending, 6), "\n"])
     if PART_EVENTS in chosen:
         body.extend([
             _events_section(
@@ -508,7 +551,8 @@ def build_markdown(
         "- 本文件的策略与文案由大模型基于项目资料生成，`llm_mode` 见项目内运行记录。\n"
         "- 主张与来源的关联由程序校验（来源必须真实存在），但**来源存在 ≠ 事实已确认**。\n"
         "- 审核状态只能由人工在应用内点击确认，模型无法自行写入。\n"
-        "- 未确认的主张在本文中以 🟡 标注并汇总在「待核实清单」，请勿将其改写为既定事实。\n",
+        "- 未确认的主张在本文中以 🟡 标注，并**始终**汇总在第 6 节「待核实清单」；"
+        "请勿将其改写为既定事实。\n",
     ])
 
     return ExportDoc(
@@ -522,8 +566,43 @@ def build_markdown(
         pending=tuple(pending),
         total_claim_count=total_claims,
         has_demo_source=has_demo,
-        parts=tuple(p for p in PARTS if p in chosen),
+        parts=tuple(p for p in PARTS if p in rendered),
     )
+
+
+def allowed_export_roots() -> tuple[Path, ...]:
+    """导出目标只允许落在项目目录或用户主目录下。
+
+    导出目录曾经是随手指定的绝对路径（审计 S-04）：一个填错的位置就能
+    在系统盘任意目录建文件夹、写 .md。这里把边界收窄到"项目里"和
+    "自己的用户目录里"（桌面/文档/下载都在其下），既不挡正常交付，也
+    不会往 C:/Windows、Program Files 这类地方写东西。
+    """
+    return (Path(ROOT).resolve(), Path.home().resolve())
+
+
+def resolve_export_dir(export_dir: str | Path) -> Path:
+    """把用户填的目录变成绝对路径，并检查它确实落在允许的根下面。
+
+    相对路径按项目根目录解释（不按当前工作目录，避免双击启动时位置不同）；
+    .. 会在 resolve() 里展开，所以 exports/../../Windows 也会被拦下。
+    """
+    raw = Path(str(export_dir)).expanduser()
+    if not str(raw).strip():
+        raise ServiceError("导出目录不能为空：先填一个文件夹，或直接用默认的 exports/。")
+    if not raw.is_absolute():
+        raw = Path(ROOT) / raw
+    folder = raw.resolve()
+    roots = allowed_export_roots()
+    if not any(folder == root or root in folder.parents for root in roots):
+        shown = "、".join(str(root) for root in roots)
+        raise ServiceError(
+            f"导出目录只能放在项目目录或用户目录下（{shown}），收到：{folder}。"
+            "换一个位置再试，例如项目里的 exports/，或桌面上的一个文件夹。"
+        )
+    if folder.exists() and not folder.is_dir():
+        raise ServiceError(f"导出目录指向的是一个文件，不是文件夹：{folder}")
+    return folder
 
 
 def export_markdown(
@@ -554,13 +633,17 @@ def export_markdown(
         copy_version=copy_version,
         post_version=post_version,
     )
-    folder = Path(export_dir)
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = resolve_export_dir(export_dir)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ServiceError(f"导出目录创建失败：{folder}（{exc}）。换一个位置再试。") from exc
 
     name = safe_filename(
         project_id,
         strategy=doc.strategy_version,
         video=doc.video_version,
+        copy=doc.copy_version,
         post=doc.post_version,
         ts=(now or datetime.now()).strftime("%Y%m%d-%H%M%S"),
     )
@@ -590,8 +673,6 @@ def export_markdown(
         total_claim_count=doc.total_claim_count,
         created_at=now,
     )
-    repo.add_export(record)
-
     event = ReviewEvent(
         id=new_id("review"),
         project_id=project_id,
@@ -603,7 +684,14 @@ def export_markdown(
         note=f"{path.name}（待核实 {doc.pending_count} 条）",
         created_at=now,
     )
-    repo.add_event(event)
+    # 先落盘、再写库：写库失败就把刚写的文件删掉，别留下一条"系统里没有记录、
+    # 磁盘上却有文件"的孤儿（审计 F-11）。
+    try:
+        repo.add_export(record)
+        repo.add_event(event)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
     return ExportResult(doc=doc, record=record, event=event, path=path)
 
 @dataclass(frozen=True, slots=True)
@@ -713,8 +801,11 @@ def export_strategy(
     now: datetime | None = None,
 ) -> StrategyExportResult:
     doc = build_strategy_markdown(project_id, repo=repo, strategy_id=strategy_id)
-    folder = Path(export_dir)
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = resolve_export_dir(export_dir)
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ServiceError(f"导出目录创建失败：{folder}（{exc}）。换一个位置再试。") from exc
     name = safe_filename(
         project_id,
         strategy=doc.strategy.version,
@@ -741,7 +832,6 @@ def export_strategy(
         strategy_version=doc.strategy.version,
         created_at=stamp,
     )
-    repo.add_export(record)
     event = ReviewEvent(
         id=new_id("review"),
         project_id=project_id,
@@ -754,5 +844,10 @@ def export_strategy(
         note=f"策略导出：{path.name}",
         created_at=stamp,
     )
-    repo.add_event(event)
+    try:
+        repo.add_export(record)
+        repo.add_event(event)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
     return StrategyExportResult(doc=doc, record=record, event=event, path=path)

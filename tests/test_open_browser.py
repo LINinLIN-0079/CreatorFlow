@@ -34,9 +34,22 @@ def test_用独立配置目录避免污染用户浏览器() -> None:
     assert "--no-first-run" in cmd and "--no-default-browser-check" in cmd
 
 
-def test_配置目录落在包内可以随包搬走() -> None:
-    assert open_browser.PROFILE_DIR.parent.name == "data"
+def test_配置目录是绝对路径且不在用户数据目录里(monkeypatch) -> None:
+    """审计 S-12：配置是缓存，不该塞进 data/（那是「备份/清空」的对象）。"""
+    monkeypatch.delenv("CREATORFLOW_BROWSER_PROFILE", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\tester\AppData\Local")
+    assert open_browser._profile_dir() == Path(
+        r"C:\Users\tester\AppData\Local\CreatorFlow\browser-profile"
+    )
+    # 没有 LOCALAPPDATA 的极端环境才退回包内 data/（保持可用，不至于崩）。
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    assert open_browser._profile_dir() == open_browser.ROOT / "data" / "browser-profile"
     assert open_browser.PROFILE_DIR.is_absolute()
+
+
+def test_配置目录可以被环境变量覆盖(monkeypatch) -> None:
+    monkeypatch.setenv("CREATORFLOW_BROWSER_PROFILE", r"D:\tmp\cf-profile")
+    assert open_browser._profile_dir() == Path(r"D:\tmp\cf-profile")
 
 
 def test_找不到浏览器时退回系统默认并如实报告(monkeypatch) -> None:

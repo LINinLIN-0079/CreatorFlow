@@ -9,6 +9,7 @@ from __future__ import annotations
 import streamlit as st
 
 from config.settings import Settings
+from core.ids import local_time
 from core.schemas import as_dict
 from services.errors import ServiceError
 from services.export_service import export_strategy
@@ -84,8 +85,9 @@ def _render_body(draft) -> None:
         st.markdown('<div class="cf-flabel">渠道计划 CHANNELS</div>', unsafe_allow_html=True)
         for item in draft.channel_plan:
             data = as_dict(item)
+            # cadence 来自模型/检索网页，必须转义后再进 raw HTML
             st.markdown(
-                f"**{c.esc(data.get('platform', ''))}**　{data.get('cadence', '')}",
+                f"**{c.esc(data.get('platform', ''))}**　{c.esc(data.get('cadence', ''))}",
                 unsafe_allow_html=True,
             )
             if data.get("note"):
@@ -142,17 +144,26 @@ def render(settings: Settings) -> None:
         c.note(
             f"这条策略里有 {pending_assumptions} 处假设——生成时没有资料能支撑，执行前需要你自己确认。"
             "标了「假设」的地方，别当成已经查证过的事实。",
-            bold="待确认",
+            bold="待验证",
         )
 
     # ── 01 资料与版本 ────────────────────────────────────────────────
     by_id = {item.source_id: item for item in sources}
-    labels = {
-        item.source_id: f"{item.source_id} · {item.title}" + ("（演示）" if item.is_demo_data else "")
-        for item in sources
-    }
+
+    def _tag_label(sid: str) -> str:
+        """多选标签只留「编号 · 具体的名字」：去掉「演示资料 · 」这类前缀和括号注释，
+        整行放下 8 条也不会顶出框。"""
+        item = by_id.get(sid)
+        if item is None:
+            return sid
+        core = item.title.split(" · ")[-1]
+        core = core.replace("（", "(").split("(")[0].strip() or core
+        if len(core) > 8:
+            core = core[:8] + "…"
+        return f"{sid} · {core}"
+
     version_labels = [
-        f"v{draft.version} · {draft.created_at:%m-%d %H:%M}"
+        f"v{draft.version} · {local_time(draft.created_at):%m-%d %H:%M}"
         + ("（最新）" if latest and draft.version == latest.version else "")
         for draft in versions
     ]
@@ -162,18 +173,28 @@ def render(settings: Settings) -> None:
         "资料与版本",
         f"{len(sources)} 条资料 · {len(versions)} 个版本" if versions else f"{len(sources)} 条资料",
     ):
-        cols = st.columns([3, 2], vertical_alignment="bottom")
-        with cols[0]:
-            chosen = st.multiselect(
-                "这次用哪些资料",
-                options=[item.source_id for item in sources],
-                default=[item.source_id for item in sources],
-                format_func=lambda sid: labels.get(sid, sid),
-                key=f"cf_strategy_sources_{project_id}",
-                help="只喂给模型的资料会被当成「本次的事实边界」；没选的资料它看不到，也就不会引用。",
-                disabled=not sources,
+        # 整行：3:2 列里只剩 622px，8 条标签会顶出框、压住下面的按钮。
+        chosen = st.multiselect(
+            "这次用哪些资料",
+            options=[item.source_id for item in sources],
+            default=[item.source_id for item in sources],
+            format_func=_tag_label,
+            key=f"cf_strategy_sources_{project_id}",
+            help="只喂给模型的资料会被当成「本次的事实边界」；没选的资料它看不到，也就不会引用。",
+            disabled=not sources,
+        )
+
+        if sources and not chosen:
+            st.warning("至少要选一条资料。")
+        elif sources and len(chosen) < len(sources):
+            c.hint(
+                f"本次只用 {len(chosen)}/{len(sources)} 条资料："
+                + "、".join(chosen)
+                + "。没选的资料模型看不到。"
             )
-        with cols[1]:
+
+        ver_col, action_col, meta_col = st.columns([2, 2, 2], vertical_alignment="center")
+        with ver_col:
             if versions:
                 picked = st.selectbox(
                     "查看哪一版策略",
@@ -186,33 +207,25 @@ def render(settings: Settings) -> None:
             else:
                 shown = None
 
-        if sources and not chosen:
-            st.warning("至少要选一条资料。")
-        elif sources and len(chosen) < len(sources):
-            c.hint(
-                f"本次只用 {len(chosen)}/{len(sources)} 条资料："
-                + "、".join(chosen)
-                + "。没选的资料模型看不到。"
+        with action_col:
+            clicked = st.button(
+                "生成新版本策略" if latest else "生成传播策略",
+                type="primary",
+                disabled=not chosen,
+                help=None if chosen else "至少需要一条资料才能生成",
             )
-
-        action, meta = st.columns([1, 2], vertical_alignment="center")
-        clicked = action.button(
-            "生成新版本策略" if latest else "生成传播策略",
-            type="primary",
-            disabled=not chosen,
-            help=None if chosen else "至少需要一条资料才能生成",
-        )
-        if latest:
-            meta.markdown(
-                f'<div class="cf-hint">最新 v{latest.version} · 生成于 '
-                f'{latest.created_at:%m-%d %H:%M} · 失败会自动重试，最多 5 次，不会覆盖旧版本</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            meta.markdown(
-                '<div class="cf-hint">还没有策略。点左边生成第一版，会写进库、留版本号。</div>',
-                unsafe_allow_html=True,
-            )
+        with meta_col:
+            if latest:
+                st.markdown(
+                    f'<div class="cf-hint">最新 v{latest.version} · 生成于 '
+                    f'{local_time(latest.created_at):%m-%d %H:%M} · 失败会自动重试，最多 5 次，不会覆盖旧版本</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="cf-hint">还没有策略。点左边生成第一版，会写进库、留版本号。</div>',
+                    unsafe_allow_html=True,
+                )
 
     flash = st.session_state.pop("cf_strategy_flash", None)
     if flash:
@@ -292,7 +305,7 @@ def render(settings: Settings) -> None:
             rows.append(
                 [
                     f"v{draft.version}",
-                    f"{draft.created_at:%m-%d %H:%M}",
+                    f"{local_time(draft.created_at):%m-%d %H:%M}",
                     (draft.objective or "—")[:28],
                     f"{_assumptions(draft)} 处",
                     state,
@@ -330,7 +343,7 @@ def render(settings: Settings) -> None:
             for draft in versions:
                 mark = " ← 正在查看" if draft.version == shown.version else ""
                 st.markdown(
-                    f"- v{draft.version} · {draft.created_at:%Y-%m-%d %H:%M} · "
+                    f"- v{draft.version} · {local_time(draft.created_at):%Y-%m-%d %H:%M} · "
                     f"{(draft.objective or '')[:40]}{mark}"
                 )
 

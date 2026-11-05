@@ -19,11 +19,13 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 from config.logging_conf import redact
 from config.settings import SEARCH_DEFAULT_ENDPOINTS, Settings
+from services.errors import ServiceError
 
 __all__ = [
     "DEFAULT_ENDPOINTS",
@@ -39,12 +41,55 @@ DEFAULT_ENDPOINTS = SEARCH_DEFAULT_ENDPOINTS
 SEARCH_TIMEOUT_S = 30.0
 
 
-class SearchError(RuntimeError):
-    """检索失败；`message_zh` 可直接显示。"""
+class SearchError(ServiceError):
+    """检索失败；`message_zh` 可直接显示。
+
+    归到 `ServiceError` 名下：界面别处（`ui/editor_page` 等）已经统一按
+    `ServiceError` 兜底，检索失败不该是唯一一个"漏网"的异常类型。
+    """
 
     def __init__(self, message_zh: str) -> None:
         super().__init__(message_zh)
-        self.message_zh = message_zh
+
+
+# 检索端点只允许这两种协议：`file://` / `ftp://` 既不是检索服务，
+# 也可能被用来读取本机文件（比如把端点填成 `file:///c:/...`）。
+_ALLOWED_ENDPOINT_SCHEMES = ("http", "https")
+
+
+def _check_endpoint_scheme(endpoint: str) -> None:
+    """校验检索端点协议；不合法就给出中文原因，不发请求。"""
+    parsed = urlsplit(endpoint)
+    scheme = (parsed.scheme or "").lower()
+    shown = endpoint[:120]
+    if scheme not in _ALLOWED_ENDPOINT_SCHEMES:
+        raise SearchError(
+            f"检索端点只允许 http/https 地址（当前是「{scheme or '没有协议'}」）：{shown}。"
+            "请把端点改成像 https://api.example.com/search 这样的完整地址。"
+        )
+    if not parsed.hostname:
+        raise SearchError(f"检索端点缺少主机名：{shown}。请填写完整的 http/https 地址。")
+
+
+def _search_key(settings: Settings) -> str:
+    """检索密钥**只认** `search_api_key`，绝不回落到对话密钥。
+
+    为什么必须分开：provider=tavily 时密钥是放进请求 body 发给 api.tavily.com 的；
+    一旦回落到 `api_key`，等于把模型服务商的密钥原样交给另一家第三方检索服务。
+    所以缺密钥时宁可让检索失败并说清原因，也不静默复用。
+    """
+    key = (settings.search_api_key or "").strip()
+    if not key:
+        raise SearchError(
+            "搜索需要独立的搜索密钥，不会复用对话密钥。"
+            "请配置环境变量 CREATORFLOW_SEARCH_API_KEY，"
+            "或在侧栏「模型连接 → 检索密钥」里填写（只存本次会话、不落盘）。"
+        )
+    # 没密钥时不要发 "Authorization: Bearer "（尾部空格，h11 直接判非法头，
+    # 界面只会看到一句 LocalProtocolError，人根本猜不到是缺密钥）。
+    if not key.isascii():
+        raise SearchError("检索密钥里混入了非 ASCII 字符（可能粘贴了别的文字），请重新填一次。")
+    return key
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,16 +181,11 @@ def search_web(
     endpoint = _endpoint(settings)
     if not endpoint:
         raise SearchError("检索端点为空：请在「联网检索」里填写接口地址。")
+    _check_endpoint_scheme(endpoint)
 
     limit = max_results or settings.search_max_results
     limit = max(1, min(int(limit), 10))
-    key = (settings.search_api_key or settings.api_key).strip()
-    # 没密钥时不要发 "Authorization: Bearer "（尾部空格，h11 直接判非法头，
-    # 界面只会看到一句 LocalProtocolError，人根本猜不到是缺密钥）。
-    if not key:
-        raise SearchError("检索需要密钥：先在侧栏「模型连接」里填 API Key 并点「应用」。")
-    if not key.isascii():
-        raise SearchError("密钥里混入了非 ASCII 字符（可能粘贴了别的文字），请重新填一次。")
+    key = _search_key(settings)
 
     if settings.search_provider == "tavily":
         body: dict[str, Any] = {"api_key": key, "query": text, "max_results": limit}
@@ -208,10 +248,12 @@ class FetchedPage:
     title: str
     content: str
     latency_ms: int = 0
+    raw_length: int = 0
 
     @property
     def truncated(self) -> bool:
-        return len(self.content) > FETCH_CONTENT_LIMIT
+        # content 已经截到上限，再拿它比长度永远是 False（F-21）；用抓回原文的长度判断。
+        return self.raw_length > FETCH_CONTENT_LIMIT or len(self.content) > FETCH_CONTENT_LIMIT
 
 
 def fetch_page(
@@ -228,24 +270,29 @@ def fetch_page(
     target = url.strip()
     if not target:
         raise SearchError("这条结果没有链接，抓不了正文。")
-    key = (settings.search_api_key or settings.api_key).strip()
-    if not key:
-        raise SearchError("抓取正文需要密钥：先在侧栏「模型连接」里填 API Key 并点「应用」。")
-    if not key.isascii():
-        raise SearchError("密钥里混入了非 ASCII 字符（可能粘贴了别的文字），请重新填一次。")
+    key = _search_key(settings)
 
     base = settings.search_endpoint_resolved or ""
-    if "/tools/" in base:
+    if settings.search_provider == "tavily":
+        # Tavily 没有 /fetch（访问就是 404），抓正文用 /extract（F-21）。
+        root = base.rsplit("/", 1)[0] if base.endswith("/search") else base.rstrip("/")
+        endpoint = root + "/extract"
+        body = {"urls": [target]}
+    elif "/tools/" in base:
         endpoint = base.rsplit("/tools/", 1)[0] + "/tools/fetch"
+        body = {"url": target}
     else:
         endpoint = base.replace("/search", "/fetch") if base.endswith("/search") else base + "/fetch"
+        body = {"url": target}
+    # 抓取端点是从检索端点推出来的，同样要过协议校验：自定义端点不能填成 file://。
+    _check_endpoint_scheme(endpoint)
 
     started = time.perf_counter()
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
             resp = client.post(
                 endpoint,
-                json={"url": target},
+                json=body,
                 headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
             )
     except httpx.TimeoutException as exc:
@@ -265,8 +312,20 @@ def fetch_page(
     except ValueError as exc:
         raise SearchError("抓取返回的不是 JSON：端点可能填错了。") from exc
 
-    content = str(payload.get("content") or "")[:FETCH_CONTENT_LIMIT]
-    title = str(payload.get("title") or "").strip()
-    if not content.strip():
+    if settings.search_provider == "tavily":
+        items = payload.get("results") or []
+        first = items[0] if items else {}
+        raw = str(first.get("raw_content") or first.get("content") or "")
+        title = str(first.get("title") or "").strip()
+    else:
+        raw = str(payload.get("content") or "")
+        title = str(payload.get("title") or "").strip()
+    if not raw.strip():
         raise SearchError("抓回来的正文是空的：换一条结果，或直接粘贴资料。")
-    return FetchedPage(url=target, title=title, content=content, latency_ms=latency)
+    return FetchedPage(
+        url=target,
+        title=title,
+        content=raw[:FETCH_CONTENT_LIMIT],
+        latency_ms=latency,
+        raw_length=len(raw),
+    )

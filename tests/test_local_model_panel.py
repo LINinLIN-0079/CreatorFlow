@@ -222,9 +222,12 @@ def test_本地开关进缓存键否则换开关还是旧客户端() -> None:
         replace(base, no_think=True, json_schema=True, attach_sources=True)
     )
 
-    assert off == "000"
-    assert on == "111"
     assert off != on
+    assert len(off) == 12
+    # 视觉模型/超时这类"请求参数"变了也要重建，否则客户端会一直用旧设置。
+    assert flag_fingerprint(replace(base, vision_model="another-vl")) != off
+    assert flag_fingerprint(replace(base, timeout_s=99)) != off
+    assert flag_fingerprint(replace(base, max_tokens=3000)) != off
 
 
 def test_面板里本地说明是纯文字不放控件(monkeypatch, tmp_path) -> None:
@@ -236,3 +239,17 @@ def test_面板里本地说明是纯文字不放控件(monkeypatch, tmp_path) ->
     assert "检测本机" in labels
     # 只有两个新按钮；输入框仍是原来那几个，没多出「本地模型名」之类的框
     assert sum(1 for x in app.sidebar.text_input if "本地" in x.label) == 0
+
+def test_下拉不会列出本机没装的模型() -> None:
+    """本机只装了 qwen3-8b-local 时，不该把 qwen3:8b / qwen3:4b 也列进下拉。
+
+    审计收尾时修的：以前把 LOCAL_DEFAULT_MODELS 全塞进 PRESET_MODELS，
+    选到没装的名字会 404。现在兜底只留一个已知可用的名字，其余靠探测结果。
+    """
+    from ui import connection
+
+    local_presets = [m for m in connection.PRESET_MODELS if m not in (
+        "deepseek-chat", "deepseek-reasoner", "deepseek-flash",
+    )]
+    assert local_presets == [connection.LOCAL_MODEL]
+    assert connection.LOCAL_MODEL not in ("qwen3:8b", "qwen3:4b")

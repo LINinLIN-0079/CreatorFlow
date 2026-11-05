@@ -26,6 +26,18 @@ PAGES: dict[str, str] = {
 }
 
 
+def _page_index(raw: str | list[str] | tuple[str, ...]) -> int:
+    """深链参数 → 侧栏起始项。
+
+    重复参数（`?page=a&page=b`）在 Streamlit 里会变成 list：直接拿去查 dict
+    会 TypeError，页面整页崩掉；取第一个，认不出来就回第一页。
+    """
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else ""
+    name = raw.strip() if isinstance(raw, str) else ""
+    return list(PAGES).index(name) if name in PAGES else 0
+
+
 def _bootstrap() -> Settings:
     """读取配置并初始化。缺 key 不是错误；取值非法才停止并说明原因。"""
     try:
@@ -51,10 +63,11 @@ def _bootstrap() -> Settings:
 def _sidebar(settings: Settings, base: Settings, step: runtime.Journey) -> str:
     # 支持 ?page=② 策略工作台 这种深链：验收截图、给评委直接指某一页时省一次点击。
     # 认不出来就回第一页，不报错。
-    wanted = st.query_params.get("page", "")
-    start = list(PAGES).index(wanted) if wanted in PAGES else 0
+    start = _page_index(st.query_params.get("page", ""))
     with st.sidebar:
-        st.title("CreatorFlow")
+        # 品牌用 div 而不是 st.title：页面标题已经是 h1，侧栏再出一个 h1 会让
+        # 每页都有两个一级标题，屏幕阅读器读起来像两篇文档。
+        st.markdown('<div class="cf-brand">CreatorFlow</div>', unsafe_allow_html=True)
         st.caption("AI 传播工作台 · 本地运行 · 无需联网")
         st.markdown(
             f'<div class="cf-eyebrow" style="margin:.9rem 0 .3rem"><i></i>卷宗索引 · '

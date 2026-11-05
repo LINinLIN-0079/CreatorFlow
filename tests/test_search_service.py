@@ -1,7 +1,12 @@
-"""联网检索：三种服务形状、结果解析、错误翻译。全部用 MockTransport。"""
+"""联网检索：三种服务形状、结果解析、错误翻译。全部用 MockTransport。
+
+另有一组"密钥隔离"用例：检索只认 `search_api_key`，绝不回落到对话密钥
+（Tavily 会把密钥放进请求 body 发给 api.tavily.com）。
+"""
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -9,17 +14,21 @@ import httpx
 import pytest
 
 from config.settings import load_settings
-from services.search_service import SearchError, search_web
+from services.search_service import SearchError, fetch_page, search_web
+
+# 两把完全不同的密钥：任何一条检索请求里出现对话密钥都算泄漏。
+CONVERSATION_KEY = "sk-conversation-1234567890"
+SEARCH_KEY = "sk-search-only-abcdef"
 
 
 def _settings(**over):
     base = load_settings(dotenv="")
     env = {
-        "api_key": "sk-test-1234567890",
+        "api_key": CONVERSATION_KEY,
         "llm_mode": "live",
         "search_provider": "deepseek",
         "search_endpoint": "https://api.example.com/v1/tools/search",
-        "search_api_key": "",
+        "search_api_key": SEARCH_KEY,
         "search_max_results": 5,
     }
     env.update(over)
@@ -42,7 +51,7 @@ def test_deepseek_形状用_bearer_并解析_results():
     seen: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen["body"] = __import__("json").loads(request.content.decode("utf-8"))
+        seen["body"] = json.loads(request.content.decode("utf-8"))
         seen["auth"] = request.headers.get("authorization")
         return httpx.Response(
             200,
@@ -55,7 +64,7 @@ def test_deepseek_形状用_bearer_并解析_results():
         )
 
     out = search_web(_settings(), "琉璃 体验课", transport=_transport(handler))
-    assert seen["auth"] == "Bearer sk-test-1234567890"
+    assert seen["auth"] == f"Bearer {SEARCH_KEY}"
     assert seen["body"] == {"query": "琉璃 体验课", "count": 5, "need_content": False}
     assert [h.title for h in out.hits] == ["淄博琉璃体验课", "无摘要条目"]
     assert out.hits[1].url == "https://a.example/2"
@@ -63,11 +72,14 @@ def test_deepseek_形状用_bearer_并解析_results():
     assert "https://a.example/1" in out.hits[0].as_source_text()
 
 
-def test_tavily_形状把_key_放_body():
+def test_tavily_请求体只带检索密钥绝不含对话密钥():
+    """Tavily 把密钥写进 body；body 里绝不能出现对话密钥。"""
     seen: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen["body"] = __import__("json").loads(request.content.decode("utf-8"))
+        raw = request.content.decode("utf-8")
+        seen["raw"] = raw
+        seen["body"] = json.loads(raw)
         seen["auth"] = request.headers.get("authorization")
         return httpx.Response(200, json={"results": [{"title": "t", "url": "u", "content": "c"}]})
 
@@ -75,7 +87,10 @@ def test_tavily_形状把_key_放_body():
         search_provider="tavily", search_endpoint="https://api.tavily.com/search"
     )
     search_web(settings, "query", transport=_transport(handler))
-    assert seen["body"]["api_key"] == "sk-test-1234567890"
+    assert seen["body"]["api_key"] == SEARCH_KEY
+    # 整条请求（body + headers）里都不能出现对话密钥
+    assert CONVERSATION_KEY not in seen["raw"]
+    assert CONVERSATION_KEY not in str(seen["auth"])
     assert seen["auth"] is None
 
 
@@ -153,28 +168,110 @@ def test_自定义端点也走同一形状():
     assert "s" in out.hits[0].as_source_text()
 
 
-def test_没密钥时给的是缺密钥而不是协议错误(monkeypatch) -> None:
-    """空密钥会拼出 "Authorization: Bearer "（尾空格），h11 判非法头抛 LocalProtocolError。
+def test_http_端点同样允许():
+    """自定义网关常是内网 http（没有 TLS），不能被协议校验误杀。"""
+    seen: dict = {}
 
-    界面只显示一句 LocalProtocolError，人根本猜不到是"没填密钥"。这里要求提前拦掉。
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(200, json={"results": []})
+
+    settings = _settings(search_provider="custom", search_endpoint="http://gw.local/search")
+    search_web(settings, "q", transport=_transport(handler))
+    assert seen["url"] == "http://gw.local/search"
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "file:///c:/secret.txt",
+        "file:///etc/passwd",
+        "ftp://example.com/search",
+        "api.example.com/search",
+    ],
+)
+def test_检索端点只允许_http_https(endpoint):
+    """自定义端点也要校验协议：file:// 可能被用来读本机文件，一律拒绝。"""
+    settings = _settings(search_provider="custom", search_endpoint=endpoint)
+    with pytest.raises(SearchError) as err:
+        search_web(
+            settings,
+            "q",
+            transport=_transport(lambda request: pytest.fail("协议不合法时不该发请求")),
+        )
+    assert "http/https" in err.value.message_zh
+
+
+def test_缺检索密钥时报可读错误且提示不复用对话密钥(monkeypatch) -> None:
+    """对话密钥不能顶替检索密钥：缺了就失败，并说清去哪配。
+
+    以前这里会 `search_api_key or api_key`，于是 Tavily 把对话密钥写进 body
+    发给 api.tavily.com；现在宁可报错也不静默降级。
     """
     from config.settings import load_settings
 
     monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "deepseek")
-    monkeypatch.setenv("CREATORFLOW_LLM_API_KEY", "")
+    monkeypatch.setenv("CREATORFLOW_LLM_API_KEY", CONVERSATION_KEY)
+    monkeypatch.setenv("CREATORFLOW_SEARCH_API_KEY", "")
     settings = load_settings(dotenv="")
 
     with pytest.raises(SearchError) as err:
         search_web(settings, "淄博 琉璃")
-    assert "需要密钥" in err.value.message_zh
+    message = err.value.message_zh
+    assert "不会复用对话密钥" in message
+    assert "CREATORFLOW_SEARCH_API_KEY" in message
+    assert "模型连接" in message
 
 
-def test_密钥混入非ASCII时提示重新填(monkeypatch) -> None:
+def test_缺检索密钥时请求根本不会发出去():
+    """密钥检查在发请求之前：handler 一旦被调用就说明漏网了。"""
+    settings = _settings(search_api_key="")
+
+    with pytest.raises(SearchError) as err:
+        search_web(
+            settings,
+            "淄博 琉璃",
+            transport=_transport(lambda request: pytest.fail("缺密钥时不该发请求")),
+        )
+    assert "不会复用对话密钥" in err.value.message_zh
+
+
+def test_抓正文也不复用对话密钥():
+    """fetch_page 与 search_web 同一口径：只认独立检索密钥。"""
+    settings = _settings(search_api_key="")
+    with pytest.raises(SearchError) as err:
+        fetch_page(
+            settings,
+            "https://a.example/1",
+            transport=_transport(lambda request: pytest.fail("缺密钥时不该发请求")),
+        )
+    assert "不会复用对话密钥" in err.value.message_zh
+
+
+def test_抓正文拒绝_file_协议端点():
+    settings = _settings(search_endpoint="file:///tmp/search")
+    with pytest.raises(SearchError) as err:
+        fetch_page(
+            settings,
+            "https://a.example/1",
+            transport=_transport(lambda request: pytest.fail("协议不合法时不该发请求")),
+        )
+    assert "http/https" in err.value.message_zh
+
+
+def test_检索错误归到_ServiceError_名下():
+    """界面别处统一按 ServiceError 兜底，检索错误不该是漏网的 RuntimeError。"""
+    from services.errors import ServiceError
+
+    assert issubclass(SearchError, ServiceError)
+
+
+def test_检索密钥混入非ASCII时提示重新填(monkeypatch) -> None:
     """粘贴了带中文的内容进密钥框：HTTP 头不合法，必须说清原因。"""
     from config.settings import load_settings
 
     monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "deepseek")
-    monkeypatch.setenv("CREATORFLOW_LLM_API_KEY", "sk-abc淄博琉璃")
+    monkeypatch.setenv("CREATORFLOW_SEARCH_API_KEY", "sk-abc淄博琉璃")
     settings = load_settings(dotenv="")
 
     with pytest.raises(SearchError) as err:

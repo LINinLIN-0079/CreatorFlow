@@ -121,3 +121,45 @@ def test_开浏览器的小工具不会在服务没起来时乱开():
     from scripts.open_browser import wait_ready
 
     assert wait_ready(9, timeout_s=1.0) is False
+
+
+def test_运行时不完整时不留下半成品包(tmp_path):
+    """F-24：--portable 指向缺 python.exe 的目录，必须提前失败且不生成 zip。"""
+    import subprocess
+    import sys
+
+    empty_runtime = tmp_path / "runtime"
+    empty_runtime.mkdir()
+    out = tmp_path / "portable.zip"
+    done = subprocess.run(
+        [sys.executable, "scripts/make_package.py", "--out", str(out), "--portable", str(empty_runtime)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert done.returncode == 1
+    assert "运行时目录不完整" in (done.stdout + done.stderr)
+    assert not out.exists()
+
+
+def test_包内文件数与实际条目一致(tmp_path):
+    """F-24：原来按 len(files)+2 硬算，extras 已在库里时会多报两个。"""
+    import json
+    import subprocess
+    import sys
+
+    out = tmp_path / "pkg2.zip"
+    done = subprocess.run(
+        [sys.executable, "scripts/make_package.py", "--out", str(out)],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    payload = json.loads(next(line for line in done.stdout.splitlines() if line.startswith("{")))
+    with zipfile.ZipFile(out) as zf:
+        names = zf.namelist()
+    assert payload["files"] == len(names)
+    assert not any(n.startswith("_audit/") or "/_audit/" in n for n in names)

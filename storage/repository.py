@@ -12,13 +12,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from core.enums import ContentType, ReviewStatus
-from core.ids import from_db_time, to_db_time, utcnow
+from core.enums import ActorType, ContentType, EventAction, ReviewStatus, TargetType
+from core.ids import from_db_time, new_id, to_db_time, utcnow
 from core.schemas import (
     AudienceInsight,
     ChannelPlanItem,
@@ -55,6 +55,89 @@ def _loads(text: str | None, default: Any) -> Any:
     except json.JSONDecodeError:
         return default
     return parsed if isinstance(parsed, type(default)) else default
+
+
+class SourceUpdateResult(SourceDocument):
+    """`update_source()` 的返回值：最新资料 + 本次退回待核实的主张条数。
+
+    为什么是子类而不是裸 `int`：既有调用方（UI、回归用例）把返回值当
+    `SourceDocument` 用（`updated.content`），只返条数会静默打断它们；
+    继承后"读新正文"与"读重置条数"两件事同时成立，语义上仍是返回条数。
+    """
+
+    reset_claim_count: int = 0
+
+
+# 资料正文被改后，写进主张备注的那句话：说明"为什么退回"，不替人做判断。
+SOURCE_REVISED_NOTE = "来源已修订，需重新核实"
+
+# 版本号冲突的重试上限：正常并发一两轮就能排上，5 次已是"反复被抢先"的异常信号。
+VERSION_RETRY_LIMIT = 5
+
+
+def _append_review_note(existing: str, addition: str) -> str:
+    """把系统说明**追加**在旧备注后面，绝不覆盖人写的那句话。"""
+    base = (existing or "").strip()
+    return addition if not base else f"{base}｜{addition}"
+
+
+def _is_version_conflict(exc: sqlite3.IntegrityError, table: str) -> bool:
+    """只认「同一项目里版本号撞车」这一种 UNIQUE 冲突。
+
+    其它完整性错误（空白主张、重复 seq、未知外键……）必须原样抛出去——
+    重试它们只会把真正的数据错误拖成静默失败。
+    """
+    return f"UNIQUE constraint failed: {table}." in str(exc)
+
+
+def _next_strategy_version_raw(db_path: Path, project_id: str) -> int:
+    """库里当下的最大策略版本 +1。重试用它，避免再问一次可能已过期的方法（同 F-04）。"""
+    with database.read_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM strategy_draft WHERE project_id=?",
+            (project_id,),
+        ).fetchone()
+    return int(row["v"])
+
+
+def _insert_strategy(conn: sqlite3.Connection, draft: StrategyDraft) -> None:
+    conn.execute(
+        """INSERT INTO strategy_draft (id, project_id, version, objective,
+               audience_insights, key_messages, content_pillars, channel_plan,
+               execution_checklist, missing_information, prompt_run_id, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            draft.id,
+            draft.project_id,
+            draft.version,
+            draft.objective,
+            _dumps([item.model_dump(mode="json") for item in draft.audience_insights]),
+            _dumps([item.model_dump(mode="json") for item in draft.key_messages]),
+            _dumps([item.model_dump(mode="json") for item in draft.content_pillars]),
+            _dumps([item.model_dump(mode="json") for item in draft.channel_plan]),
+            _dumps([item.model_dump(mode="json") for item in draft.execution_checklist]),
+            _dumps(list(draft.missing_information)),
+            draft.prompt_run_id,
+            to_db_time(draft.created_at),
+        ),
+    )
+
+
+def _next_content_version_raw(
+    db_path: Path | str, project_id: str, content_type: ContentType
+) -> int:
+    """直接问库：下一版内容版本号。
+
+    重试路径刻意不走 `next_content_version()`：它读到的可能已经是被抢先事务
+    读旧的快照，再问一次仍会撞同一个版本号。
+    """
+    with database.read_conn(db_path) as conn:
+        row = conn.execute(
+            """SELECT COALESCE(MAX(version), 0) + 1 AS v FROM content_draft
+               WHERE project_id=? AND content_type=?""",
+            (project_id, str(content_type)),
+        ).fetchone()
+    return int(row["v"])
 
 
 class Repository:
@@ -175,13 +258,18 @@ class Repository:
         *,
         title: str | None = None,
         content: str | None = None,
-    ) -> SourceDocument | None:
-        """改标题/正文。
+    ) -> SourceUpdateResult | None:
+        """改标题/正文，返回最新资料与本次退回待核实的主张条数。
 
-        为什么改内容要丢掉旧的关联：`claim_source` 记的是"这句主张引用过这条资料"，
-        资料正文一改，原来的关联就可能不再成立（改之前能支持，改之后支持不了）。
-        所以这里把这条资料的关联降级——把 `link_status='validated'` 的关联删掉，
-        让相关主张在下一次校验时重新走一遍来源校验，而不是继续挂着旧的"已验证"。
+        为什么改内容要动两处：
+        - `claim_source` 记的是"这句主张引用过这条资料"，正文一改，原来的关联
+          就可能不再成立，所以删掉 `link_status='validated'` 的关联，让它们
+          在下一次校验时重新走一遍来源校验；
+        - 只删关联不够：已 `human_confirmed` / `rejected` 的主张会继续挂着人给的
+          旧结论（F-05）。支持它的证据变了，结论就该失效——退回 `needs_review`，
+          并在 `reviewer_note` 里**追加**（不覆盖人写的话）一句说明，每条各写一条
+          `review_event` 留痕。
+        两件事在同一个事务里做：要么都生效，要么都不生效。
         """
         current = self.get_source(project_id, source_id)
         if current is None:
@@ -189,18 +277,63 @@ class Repository:
         new_title = current.title if title is None else title
         new_content = current.content if content is None else content
         content_changed = new_content != current.content
+        reset_claim_ids: list[str] = []
         with database.write_tx(self.db_path) as conn:
             conn.execute(
                 "UPDATE source_document SET title=?, content=? WHERE project_id=? AND source_id=?",
                 (new_title, new_content, project_id, source_id),
             )
             if content_changed:
+                now = utcnow()
+                affected = conn.execute(
+                    """SELECT DISTINCT c.id AS claim_id, c.review_status AS before_status,
+                              c.reviewer_note AS old_note, d.version AS content_version
+                       FROM claim c
+                       JOIN content_draft d ON d.id = c.content_id
+                       JOIN claim_source cs ON cs.claim_id = c.id
+                       WHERE cs.project_id=? AND cs.source_id=?
+                         AND cs.link_status IN ('candidate', 'validated')
+                         AND c.review_status <> 'needs_review'""",
+                    (project_id, source_id),
+                ).fetchall()
+                for row in affected:
+                    conn.execute(
+                        """UPDATE claim
+                           SET review_status='needs_review', reviewer_note=?, updated_at=?
+                           WHERE id=?""",
+                        (
+                            _append_review_note(row["old_note"], SOURCE_REVISED_NOTE),
+                            to_db_time(now),
+                            row["claim_id"],
+                        ),
+                    )
+                    _insert_event(
+                        conn,
+                        ReviewEvent(
+                            id=new_id("review"),
+                            project_id=project_id,
+                            target_type=TargetType.claim,
+                            target_id=row["claim_id"],
+                            target_version=row["content_version"],
+                            action=EventAction.edited,
+                            before_status=row["before_status"],
+                            after_status=str(ReviewStatus.needs_review),
+                            actor_type=ActorType.system,
+                            actor_label="system",
+                            note=f"来源 {source_id} 正文已修订",
+                            created_at=now,
+                        ),
+                    )
+                    reset_claim_ids.append(row["claim_id"])
                 conn.execute(
                     """DELETE FROM claim_source
                        WHERE project_id=? AND source_id=? AND link_status='validated'""",
                     (project_id, source_id),
                 )
-        return self.get_source(project_id, source_id)
+        updated = self.get_source(project_id, source_id)
+        if updated is None:  # pragma: no cover - 刚写完不可能消失
+            return None
+        return SourceUpdateResult(**updated.model_dump(), reset_claim_count=len(reset_claim_ids))
 
     def delete_source(self, project_id: str, source_id: str) -> bool:
         """删除资料会级联删掉引用它的 claim_source 关联（外键 ON DELETE CASCADE）。"""
@@ -258,28 +391,32 @@ class Repository:
         return int(row["v"])
 
     def add_strategy(self, draft: StrategyDraft) -> StrategyDraft:
-        with database.write_tx(self.db_path) as conn:
-            conn.execute(
-                """INSERT INTO strategy_draft (id, project_id, version, objective,
-                       audience_insights, key_messages, content_pillars, channel_plan,
-                       execution_checklist, missing_information, prompt_run_id, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    draft.id,
-                    draft.project_id,
-                    draft.version,
-                    draft.objective,
-                    _dumps([item.model_dump(mode="json") for item in draft.audience_insights]),
-                    _dumps([item.model_dump(mode="json") for item in draft.key_messages]),
-                    _dumps([item.model_dump(mode="json") for item in draft.content_pillars]),
-                    _dumps([item.model_dump(mode="json") for item in draft.channel_plan]),
-                    _dumps([item.model_dump(mode="json") for item in draft.execution_checklist]),
-                    _dumps(list(draft.missing_information)),
-                    draft.prompt_run_id,
-                    to_db_time(draft.created_at),
-                ),
-            )
-        return draft
+        """插入一版策略；版本号撞 UNIQUE 就按库里当下最大值 +1 重试，返回实际落库的那一版。
+
+        与 `_insert_content_retrying` 同一策略（F-04）：`next_strategy_version()` 与 INSERT
+        分属两个事务，两个窗口同时点「生成」会算出同一个版本号。只重试版本冲突，
+        别的完整性错误原样抛出。
+        """
+        candidate = draft
+        last_error: sqlite3.IntegrityError | None = None
+        for _ in range(VERSION_RETRY_LIMIT + 1):
+            try:
+                with database.write_tx(self.db_path) as conn:
+                    _insert_strategy(conn, candidate)
+                return candidate
+            except sqlite3.IntegrityError as exc:
+                if not _is_version_conflict(exc, "strategy_draft"):
+                    raise
+                last_error = exc
+                candidate = candidate.model_copy(
+                    update={
+                        "version": _next_strategy_version_raw(
+                            self.db_path, candidate.project_id
+                        )
+                    }
+                )
+        assert last_error is not None
+        raise last_error
 
     def get_strategy(self, strategy_id: str) -> StrategyDraft | None:
         with database.read_conn(self.db_path) as conn:
@@ -306,18 +443,10 @@ class Repository:
 
     # ── 内容 ────────────────────────────────────────────────────────────
     def next_content_version(self, project_id: str, content_type: ContentType) -> int:
-        with database.read_conn(self.db_path) as conn:
-            row = conn.execute(
-                """SELECT COALESCE(MAX(version), 0) + 1 AS v FROM content_draft
-                   WHERE project_id=? AND content_type=?""",
-                (project_id, str(content_type)),
-            ).fetchone()
-        return int(row["v"])
+        return _next_content_version_raw(self.db_path, project_id, content_type)
 
     def add_content(self, draft: ContentDraft) -> ContentDraft:
-        with database.write_tx(self.db_path) as conn:
-            _insert_content(conn, draft)
-        return draft
+        return self._insert_content_retrying(draft)
 
     def add_content_bundle(
         self,
@@ -325,16 +454,76 @@ class Repository:
         claims: Sequence[Claim],
         links: Sequence[ClaimSource] = (),
         issues: Sequence[ValidationIssue] = (),
-    ) -> None:
-        """内容 + 主张 + 来源关联 + 校验问题，一个事务写完。"""
-        with database.write_tx(self.db_path) as conn:
-            _insert_content(conn, draft)
+    ) -> ContentDraft:
+        """内容 + 主张 + 来源关联 + 校验问题，一个事务写完，返回实际落库的那一版。
+
+        为什么整包重试：版本号撞车时只重插内容会留下"内容 v2、主张还在旧内容下"
+        的半套数据（F-04）——内容与它附带的主张/关联/问题必须同生共死。
+        """
+
+        def _write_extra(conn: sqlite3.Connection) -> None:
             for claim in claims:
                 _insert_claim(conn, claim)
             for link in links:
                 _insert_claim_source(conn, link)
             for issue in issues:
                 _insert_issue(conn, issue)
+
+        return self._insert_content_retrying(draft, _write_extra)
+
+    def add_claims(
+        self,
+        claims: Sequence[Claim],
+        links: Sequence[ClaimSource] = (),
+    ) -> list[Claim]:
+        """给已有内容追加主张（编辑后重新抽取用），整批一个事务。
+
+        候选来源编号存在 `claim_source` 里（claim 表本身没有候选列），
+        所以 links 与 claims 必须一起落库，否则重读时候选来源会"消失"。
+        """
+        with database.write_tx(self.db_path) as conn:
+            for claim in claims:
+                _insert_claim(conn, claim)
+            for link in links:
+                _insert_claim_source(conn, link)
+        return list(claims)
+
+    def _insert_content_retrying(
+        self,
+        draft: ContentDraft,
+        write_extra: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> ContentDraft:
+        """插入一版内容；版本号撞 UNIQUE 就重算重试，返回实际落库的那一版。
+
+        为什么需要重试（F-04）：`next_content_version()` 与 INSERT 分属两个事务，
+        两个窗口/两个进程可能同时读到同一个版本号，后插入的一方会撞
+        `UNIQUE (project_id, content_type, version)` 并抛 `sqlite3.IntegrityError`。
+        重试时用**库里当下的最大值 +1**，而不是再问一次 `next_content_version()`：
+        它可能已经被抢先的事务读旧了（测试也正好用 monkeypatch 卡住它）。
+        只重试版本冲突；别的完整性错误是真正的数据错误，原样抛出去。
+        """
+        candidate = draft
+        last_error: sqlite3.IntegrityError | None = None
+        for _ in range(VERSION_RETRY_LIMIT + 1):
+            try:
+                with database.write_tx(self.db_path) as conn:
+                    _insert_content(conn, candidate)
+                    if write_extra is not None:
+                        write_extra(conn)
+                return candidate
+            except sqlite3.IntegrityError as exc:
+                if not _is_version_conflict(exc, "content_draft"):
+                    raise
+                last_error = exc
+                candidate = candidate.model_copy(
+                    update={
+                        "version": _next_content_version_raw(
+                            self.db_path, candidate.project_id, candidate.content_type
+                        )
+                    }
+                )
+        assert last_error is not None
+        raise last_error
 
     def get_content(self, content_id: str) -> ContentDraft | None:
         with database.read_conn(self.db_path) as conn:
@@ -473,28 +662,7 @@ class Repository:
     # ── 事件流 ──────────────────────────────────────────────────────────
     def add_event(self, event: ReviewEvent) -> ReviewEvent:
         with database.write_tx(self.db_path) as conn:
-            conn.execute(
-                """INSERT INTO review_event (id, project_id, target_type, target_id,
-                       target_version, action, before_status, after_status, before_text,
-                       after_text, actor_type, actor_label, note, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    event.id,
-                    event.project_id,
-                    str(event.target_type),
-                    event.target_id,
-                    event.target_version,
-                    str(event.action),
-                    event.before_status,
-                    event.after_status,
-                    event.before_text,
-                    event.after_text,
-                    str(event.actor_type),
-                    event.actor_label,
-                    event.note,
-                    to_db_time(event.created_at),
-                ),
-            )
+            _insert_event(conn, event)
         return event
 
     def list_events(self, project_id: str, limit: int = 200) -> list[ReviewEvent]:
@@ -603,6 +771,32 @@ def _insert_issue(conn: sqlite3.Connection, issue: ValidationIssue) -> None:
             issue.source_id,
             issue.detail,
             to_db_time(issue.created_at),
+        ),
+    )
+
+
+def _insert_event(conn: sqlite3.Connection, event: ReviewEvent) -> None:
+    """写一条审计事件；抽出来是为了和业务写入共用同一个事务（F-05 要一起提交）。"""
+    conn.execute(
+        """INSERT INTO review_event (id, project_id, target_type, target_id,
+               target_version, action, before_status, after_status, before_text,
+               after_text, actor_type, actor_label, note, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            event.id,
+            event.project_id,
+            str(event.target_type),
+            event.target_id,
+            event.target_version,
+            str(event.action),
+            event.before_status,
+            event.after_status,
+            event.before_text,
+            event.after_text,
+            str(event.actor_type),
+            event.actor_label,
+            event.note,
+            to_db_time(event.created_at),
         ),
     )
 

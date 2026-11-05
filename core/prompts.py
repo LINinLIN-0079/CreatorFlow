@@ -341,6 +341,32 @@ $claims_block
 要求：每条主张都要出现一次；没有直接支撑的写 "source_ids": []。"""
 
 
+_CLAIM_EXTRACT_SYSTEM = """你是传播稿的审稿助手。任务只有一个：从给定正文里找出**需要人来核实**的句子。
+规则：
+1. 只挑具体可核对的内容：数字、金额、时间、开放信息、地点、政策、资质、对比结论。
+2. 原句照抄，不改写、不合并、不润色；一句话一条，最多 12 条。
+3. 纯抒情、口号、行动号召、主观感受不要抽。
+4. 由资料推断而非正文明写的，claim_kind 写 inference
+   ；正文明确承认"资料缺口"的，写 missing_info。
+5. 不要给句子下结论，也不要标注它是否已核实——只抄出需要人看的句子。
+6. 只输出单个 JSON 对象，不要 Markdown 代码块、不要解释。
+"""
+
+_CLAIM_EXTRACT_USER = """正文类型：$content_type_hint
+
+正文：
+
+$body_block
+
+已在册的主张（不要重复抽）：
+
+$existing_block
+
+请只输出：
+{"claims":[{"text":"原句","claim_kind":"factual"}]}
+要求：没有需要核实的句子就返回 {"claims":[]}；claim_kind 只能是 factual / inference / missing_info。"""
+
+
 _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("strategy", "strategy_v1", STRATEGY_SYSTEM, _STRATEGY_USER),
     PromptSpec("video_script", "video_script_v4", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
@@ -348,6 +374,7 @@ _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("video_copy", "video_copy_v5", CONTENT_SYSTEM, _CONTENT_USER),
     PromptSpec("claim_repair", "claim_repair_v2", REPAIR_SYSTEM, _REPAIR_USER),
     PromptSpec("claim_sources", "claim_sources_v1", _CLAIM_SOURCES_SYSTEM, _CLAIM_SOURCES_USER),
+    PromptSpec("claim_extract", "claim_extract_v1", _CLAIM_EXTRACT_SYSTEM, _CLAIM_EXTRACT_USER),
     PromptSpec("research_plan", "research_plan_v1", _RESEARCH_PLAN_SYSTEM, _RESEARCH_PLAN_USER),
     PromptSpec(
         "research_summary", "research_summary_v1", _RESEARCH_SUMMARY_SYSTEM, _RESEARCH_SUMMARY_USER

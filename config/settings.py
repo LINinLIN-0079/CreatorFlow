@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +33,17 @@ SEARCH_DEFAULT_ENDPOINTS = {
     "tavily": "https://api.tavily.com/search",
 }
 _TRUE = {"1", "true", "yes", "on"}
+
+# 数值配置的合法区间：（字段名，环境变量，人话区间，下界，上界）。
+# 上界与 llm_client.MAX_TOKENS_CEILING=8000 对齐，否则截断放宽时会凭空"缩水"。
+_RANGES: tuple[tuple[str, str, str, float, float], ...] = (
+    ("timeout_s", "CREATORFLOW_LLM_TIMEOUT_S", "1–600 秒", 1, 600),
+    ("max_attempts", "CREATORFLOW_LLM_MAX_ATTEMPTS", "1–5 次", 1, 5),
+    ("backoff_base_s", "CREATORFLOW_LLM_BACKOFF_BASE_S", "0–30 秒", 0, 30),
+    ("temperature", "CREATORFLOW_LLM_TEMPERATURE", "0–2", 0, 2),
+    ("max_tokens", "CREATORFLOW_LLM_MAX_TOKENS", "1–8000", 1, 8000),
+    ("search_max_results", "CREATORFLOW_SEARCH_MAX_RESULTS", "1–20", 1, 20),
+)
 
 
 class SettingsError(RuntimeError):
@@ -110,7 +121,23 @@ def _load_dotenv(path: Path) -> None:
         value = value.strip().strip('"').strip("'")
         if not name:
             continue
+        # 只接受本项目前缀（S-06）：`.env` 里写 PATH / PYTHONPATH 之类会把任意变量
+        # 注入进程，等于让一个文本文件改写启动环境。
+        if not name.startswith("CREATORFLOW_"):
+            continue
         os.environ.setdefault(name, value)
+
+
+def _validate_ranges(settings: Settings) -> None:
+    """把只做类型转换的数值配置再卡上范围。
+
+    超出范围的配置不会在启动时报错，只会在真正调用模型/检索时变成难懂的服务端 400
+    （例如 max_tokens=0、temperature=9）。这里提前失败，并指出是哪个环境变量。
+    """
+    for attr, env, label, low, high in _RANGES:
+        value = getattr(settings, attr)
+        if not low <= value <= high:
+            raise SettingsError(f"{env} 必须在 {label} 之间，当前值：{value!r}")
 
 
 def _check_python() -> None:
@@ -132,7 +159,8 @@ class Settings:
     # 模型
     llm_mode: str
     base_url: str
-    api_key: str
+    # 密钥不进 repr（日志/调试里折叠对象时不会顺带打出来）。
+    api_key: str = field(repr=False)
     model: str
     vision_model: str
     timeout_s: int
@@ -158,7 +186,7 @@ class Settings:
     # 联网检索（可选能力；默认关闭，关闭时一切走"粘贴/手填"的离线路径）
     search_provider: str
     search_endpoint: str
-    search_api_key: str
+    search_api_key: str = field(repr=False)
     search_max_results: int
 
     # ── 派生属性 ─────────────────────────────────────────────
@@ -225,7 +253,7 @@ def load_settings(dotenv: Path | str | None = None) -> Settings:
         value = Path(_get(name, default))
         return value if value.is_absolute() else (ROOT / value)
 
-    return Settings(
+    settings = Settings(
         root=ROOT,
         python_version=".".join(str(p) for p in sys.version_info[:3]),
         llm_mode=_choice("LLM_MODE", "mock", LLM_MODES),
@@ -260,3 +288,5 @@ def load_settings(dotenv: Path | str | None = None) -> Settings:
         search_api_key=_get("SEARCH_API_KEY"),
         search_max_results=_int("SEARCH_MAX_RESULTS", 5),
     )
+    _validate_ranges(settings)
+    return settings

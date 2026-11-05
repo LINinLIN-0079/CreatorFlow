@@ -36,7 +36,28 @@ TIMEOUT_S = 40.0
 INTERVAL_S = 0.5
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE_DIR = ROOT / "data" / "browser-profile"
+
+
+def _profile_dir() -> Path:
+    """浏览器配置放在**用户级缓存目录**，不放 `data/`。
+
+    为什么改（审计 S-12）：`data/` 是「用户数据」——README 教用户「备份就拷
+    data/creatorflow.db」「删 data 回全新状态」。把一个几百 MB 的 Chromium 配置
+    塞进去，会让备份变重、删 data 也删不干净；而它本质是缓存，不是数据。
+
+    优先级：环境变量 `CREATORFLOW_BROWSER_PROFILE` → `%LOCALAPPDATA%\\CreatorFlow\\browser-profile`
+    → 退化为原来的 `data/browser-profile`（LOCALAPPDATA 不存在的极少数环境）。
+    """
+    override = os.environ.get("CREATORFLOW_BROWSER_PROFILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        return Path(local) / "CreatorFlow" / "browser-profile"
+    return ROOT / "data" / "browser-profile"
+
+
+PROFILE_DIR = _profile_dir()
 
 # 关掉一切会"改页面"的东西：翻译、同步首启弹窗。Edge 与 Chrome 的开关名不同，全都带上。
 DISABLE_FEATURES = (

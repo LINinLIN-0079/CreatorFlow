@@ -17,26 +17,35 @@ import socket
 
 CANDIDATES = range(8501, 8511)
 DEFAULT_PORT = 8511
+# 从"探测"到"真正启动"之间总有一小段空窗（S-09）；连查几次只是把窗口压到毫秒级，
+# 不追求消除——真被抢先时 Streamlit 会自己报端口占用，start.bat 会打印提示。
+PROBE_ROUNDS = 3
 
 
 def _in_use(port: int, timeout_s: float = 0.3) -> bool:
-    """有人在听，或者本机 bind 不上，都算"被占用"。"""
+    """有人在听，或者本机 bind 不上，都算"被占用"。
+
+    除了 127.0.0.1，还要试 0.0.0.0：只绑在局域网地址上的监听，
+    在 127.0.0.1 上连不通、也 bind 得上，启动时却会撞车。
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(timeout_s)
         if probe.connect_ex(("127.0.0.1", port)) == 0:
             return True
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        try:
-            sock.bind(("127.0.0.1", port))
-        except OSError:
-            return True
+    for host in ("127.0.0.1", "0.0.0.0"):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((host, port))
+            except OSError:
+                return True
     return False
 
 
 def pick_port() -> int:
     for port in CANDIDATES:
-        if not _in_use(port):
-            return port
+        for _ in range(PROBE_ROUNDS):
+            if not _in_use(port):
+                return port
     return DEFAULT_PORT
 
 

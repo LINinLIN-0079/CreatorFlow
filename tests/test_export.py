@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -67,7 +69,7 @@ def test_没有内容也能导出且明说尚未生成(repo, project):
 def test_文件名符合规则(repo, project, tmp_path):
     result = export_service.export_markdown(project.id, repo=repo, export_dir=tmp_path)
 
-    assert re.fullmatch(r"prj_[0-9a-f]{16}_\d{8}-\d{6}_s0-v0-p0\.md", result.filename), result.filename
+    assert re.fullmatch(r"prj_[0-9a-f]{16}_\d{8}-\d{6}_s0-v0-c0-p0\.md", result.filename), result.filename
     assert result.path.exists()
 
 
@@ -278,7 +280,14 @@ def test_有审核事件时导出不崩且记录状态变化(repo) -> None:
 
     project = make_project(name="审核后导出")
     repo.create_project(project)
-    _draft, claims = _add_content(repo, project, specs=[{"text": "帆布包为 12 安棉帆布[S1]"}])
+    repo.add_source(make_source(project.id, "S1"))
+    # F-07 之后，没有已核实来源的主张不允许被确认——这里补一条真实来源，
+    # 让本用例仍然只验证「导出渲染审核事件」这件事。
+    _draft, claims = _add_content(
+        repo,
+        project,
+        specs=[{"text": "帆布包为 12 安棉帆布[S1]", "candidate_source_ids": ["S1"]}],
+    )
     claim = claims[0]
 
     review_service.mark_claim(
@@ -290,3 +299,53 @@ def test_有审核事件时导出不崩且记录状态变化(repo) -> None:
     section = doc.markdown[doc.markdown.index("## 7 审核记录") :]
     assert "待核实 → 已人工确认" in section
     assert "local_user" in section
+
+
+# --- S-04：导出目录不再能随手写到系统盘任意位置 -------------------------------
+
+
+def test_导出目录只能落在项目或用户目录下(monkeypatch, tmp_path):
+    monkeypatch.setattr(export_service, "ROOT", tmp_path)
+    folder = export_service.resolve_export_dir("exports/交付")
+    assert folder == (tmp_path / "exports" / "交付").resolve()
+
+
+def test_导出目录指到项目与用户目录之外时明确拒绝(project, repo):
+    system_root = Path(os.environ.get("SystemRoot", "C:/"))
+    outside = system_root / "CreatorFlow-export-should-not-exist"
+    with pytest.raises(ServiceError) as info:
+        export_service.export_markdown(project.id, repo=repo, export_dir=outside)
+    assert "只能放在项目目录或用户目录下" in str(info.value)
+    assert not outside.exists(), "被拒绝的目录不应该被创建"
+
+
+def test_导出目录指到文件时明确报错(project, repo, tmp_path):
+    target = tmp_path / "not-a-folder.md"
+    target.write_text("x", encoding="utf-8")
+    with pytest.raises(ServiceError, match="不是文件夹"):
+        export_service.export_markdown(project.id, repo=repo, export_dir=target)
+
+
+def test_导出目录为空时明确报错():
+    with pytest.raises(ServiceError, match="不能为空"):
+        export_service.resolve_export_dir("   ")
+
+
+def test_相对导出目录按项目根解释(project, repo, monkeypatch, tmp_path):
+    """双击启动时工作目录可能就是安装目录，也可能不是；相对路径必须稳定落在项目里。"""
+    monkeypatch.setattr(export_service, "ROOT", tmp_path)
+    result = export_service.export_markdown(project.id, repo=repo, export_dir="交付/exports")
+    assert result.path.parent == (tmp_path / "交付" / "exports").resolve()
+    assert result.path.exists()
+
+
+def test_写库失败时删掉刚写的导出文件(project, sources, repo, tmp_path, monkeypatch):
+    """F-11：不能出现「磁盘上有文件、库里没有记录」的半成品。"""
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("库写坏了")
+
+    monkeypatch.setattr(repo, "add_export", boom)
+    with pytest.raises(RuntimeError):
+        export_service.export_markdown(project.id, repo=repo, export_dir=tmp_path)
+    assert list(tmp_path.glob("*.md")) == [], "写库失败后不应该留下导出的 md"

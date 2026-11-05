@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+from uuid import uuid4
 
 import streamlit as st
 
@@ -24,7 +26,12 @@ from core.ids import new_id, utcnow
 from core.schemas import Project, SourceDocument
 from services.research_service import ResearchError, ResearchResult, run_research
 from services.search_service import SearchError, SearchHit, search_web
-from services.vision_service import VisionError, analyze_image, guess_title
+from services.vision_service import (
+    VisionError,
+    analyze_image,
+    guess_title,
+    validate_image_upload,
+)
 from ui.common import footer, mode_banner
 from ui.components import (
     empty,
@@ -63,6 +70,28 @@ SESSION_RESEARCH = "cf_research_result"
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 
+
+_MD_ESCAPE = re.compile(r"([\\`*_{}\[\]()#+.!|~<>])")
+
+
+def _md(text: str) -> str:
+    """把外部来的文字（检索结果的标题/摘要/链接）转成「只当字面量」的 Markdown。
+
+    审计 S-16：`st.checkbox(label)` 与 `st.caption(text)` 都按 Markdown 渲染，
+    而标题与链接来自第三方检索服务——一条 `[点我](http://evil)` 就会在界面里
+    变成真链接。这里把 Markdown 元字符全转义，它只能显示成文字。
+    """
+    return _MD_ESCAPE.sub(r"\\\1", text)
+
+
+def _widget_stamp() -> str:
+    """给"结果 + 可编辑框"面板生成一次性 key 后缀。
+
+    不是业务 ID（不入库、不参与校验），只是让 Streamlit 在结果换代时
+    换一组 widget key，避免沿用上一张图/上一轮检索的输入框状态。
+    """
+    return uuid4().hex[:10]
+
 _SOURCE_ZH = {
     "user_provided": "手工录入",
     "image_analysis": "图片读图",
@@ -96,25 +125,48 @@ def _add_source(repo, project_id: str, *, source_id: str, title: str, content: s
 
 # ── 01 项目 ──────────────────────────────────────────────────────────
 def _project_form(settings: Settings, repo) -> None:
-    with st.form("new_project", clear_on_submit=True):
-        name = st.text_input("项目名称 *", placeholder="例如：博山琉璃体验课 秋季推广")
-        project_type = st.selectbox(
-            "项目类型 *", list(ProjectType), format_func=lambda t: TYPE_LABEL[t]
+    # clear_on_submit=True 会在提交后先清空再校验：名称为空报错时，用户刚填的
+    # 背景/目标/受众全没了。改成成功后手动清 key，失败时原样保留。
+    with st.form("new_project", clear_on_submit=False):
+        name = st.text_input(
+            "项目名称 *", placeholder="例如：博山琉璃体验课 秋季推广", key="cf_newp_name"
         )
-        background = st.text_area("背景", height=90, placeholder="这次传播的由来、当前状态")
-        goals = st.text_area("目标", height=90, placeholder="希望受众知道/记住/做什么")
-        audiences = st.text_input("目标受众", placeholder="例如：25–35 岁亲子家庭，济南周边")
-        platforms = st.text_input("平台", placeholder="例如：抖音、小红书、视频号")
-        tone = st.text_input("语感", placeholder="例如：克制、具体、不夸张")
+        project_type = st.selectbox(
+            "项目类型 *",
+            list(ProjectType),
+            format_func=lambda t: TYPE_LABEL[t],
+            key="cf_newp_type",
+        )
+        background = st.text_area(
+            "背景",
+            height=90,
+            placeholder="这次传播的由来、当前状态",
+            key="cf_newp_background",
+        )
+        goals = st.text_area(
+            "目标", height=90, placeholder="希望受众知道/记住/做什么", key="cf_newp_goals"
+        )
+        audiences = st.text_input(
+            "目标受众", placeholder="例如：25–35 岁亲子家庭，济南周边", key="cf_newp_audiences"
+        )
+        platforms = st.text_input(
+            "平台", placeholder="例如：抖音、小红书、视频号", key="cf_newp_platforms"
+        )
+        tone = st.text_input(
+            "语感", placeholder="例如：克制、具体、不夸张", key="cf_newp_tone"
+        )
         constraints = st.text_area(
-            "约束", height=80, placeholder="不能说什么、必须注明什么、预算与档期"
+            "约束",
+            height=80,
+            placeholder="不能说什么、必须注明什么、预算与档期",
+            key="cf_newp_constraints",
         )
         submitted = st.form_submit_button("创建项目", type="primary")
 
     if not submitted:
         return
     if not name.strip():
-        st.error("项目名称不能为空")
+        st.error("项目名称不能为空（其他已填内容不会丢）")
         return
     try:
         project = Project(
@@ -134,6 +186,18 @@ def _project_form(settings: Settings, repo) -> None:
     except Exception as exc:  # pydantic 校验或库约束
         st.error(f"创建失败：{exc}")
         return
+    # 只有真的建成了才清空表单，避免"校验失败 → 刚填的内容全没"。
+    for _key in (
+        "cf_newp_name",
+        "cf_newp_type",
+        "cf_newp_background",
+        "cf_newp_goals",
+        "cf_newp_audiences",
+        "cf_newp_platforms",
+        "cf_newp_tone",
+        "cf_newp_constraints",
+    ):
+        st.session_state.pop(_key, None)
     set_selected_project(project.id)
     st.success(f"项目「{project.name}」已创建，接着往下录入资料吧。")
     st.rerun()
@@ -223,11 +287,19 @@ def _source_detail(repo, project_id: str, sources: list[SourceDocument]) -> None
     """看某条资料的全文，改它，或者删掉。
 
     改正文时不悄悄改：`repo.update_source()` 会把这条资料的「已验证」关联清空，
-    受影响的主张会退回待核实——改资料就得重审，这是刻意的。
+    并把被这条资料支撑、已经 `human_confirmed` / `rejected` 的主张退回待核实
+    （返回值里带条数，界面上明确告诉用户）——改资料就得重审，这是刻意的。
     """
-    labels = [f"{item.source_id} · {item.title}" for item in sources]
-    picked = st.selectbox("选一条资料", labels, key=f"cf_src_pick_{project_id}")
-    source = sources[labels.index(picked)]
+    # 选项值用 source_id 而不是"编号 · 标题"文本：两条资料同名时，
+    # 按文本反查（labels.index）永远只能取到第一条，改的可能是错的资料。
+    label_by_id = {item.source_id: f"{item.source_id} · {item.title}" for item in sources}
+    picked_id = st.selectbox(
+        "选一条资料",
+        list(label_by_id),
+        format_func=lambda sid: label_by_id[sid],
+        key=f"cf_src_pick_id_{project_id}",
+    )
+    source = next(item for item in sources if item.source_id == picked_id)
     st.caption(
         f"来源类型：{_SOURCE_ZH.get(str(source.source_type), source.source_type)} · "
         f"{len(source.content)} 字 · "
@@ -241,7 +313,7 @@ def _source_detail(repo, project_id: str, sources: list[SourceDocument]) -> None
         value=source.content,
         height=240,
         key=f"cf_src_body_{project_id}_{source.source_id}",
-        help="改完正文保存后，引用这条资料的句子会重新回到「待核实」——因为支持它的内容变了。",
+        help="改完正文保存后，引用这条资料的句子会重新回到「待核实」（已确认/已驳回的也会退回）——因为支持它的内容变了。",
     )
     left, right = st.columns([1, 1])
     if left.button(
@@ -260,10 +332,16 @@ def _source_detail(repo, project_id: str, sources: list[SourceDocument]) -> None
                 st.error("这条资料已经不在了，刷新页面再试。")
             else:
                 if content != source.content:
-                    st.success(
+                    # 条数来自 update_source 的返回值：不只说"关联清空了"，还要说清
+                    # 有多少条人已经审过的结论被系统退回，免得用户以为审核结论还在。
+                    reset_count = getattr(updated, "reset_claim_count", 0)
+                    message = (
                         "已保存。正文变了，引用它的「已验证」关联已清空——"
                         "相关句子需要重新确认来源。"
                     )
+                    if reset_count:
+                        message += f"已把 {reset_count} 条相关主张退回待核实。"
+                    st.success(message)
                 else:
                     st.success("已保存。")
                 st.rerun()
@@ -284,16 +362,25 @@ def _source_detail(repo, project_id: str, sources: list[SourceDocument]) -> None
 
 # ── 03 录入入口 ──────────────────────────────────────────────────────
 def _source_form(repo, project_id: str) -> None:
-    with st.form("new_source", clear_on_submit=True):
+    # 与新建项目同理：提交失败时不能把正文清掉，否则用户粘的一整段资料就没了。
+    with st.form("new_source", clear_on_submit=False):
         cols = st.columns([1, 2])
         source_id = cols[0].text_input(
-            "资料编号 *", placeholder="S4", help="字母/数字/下划线/短横线，1–32 位；生成内容时靠它引用"
+            "资料编号 *",
+            placeholder="S4",
+            help="字母/数字/下划线/短横线，1–32 位；生成内容时靠它引用",
+            key="cf_srcf_id",
         )
-        title = cols[1].text_input("资料标题 *", placeholder="例如：琉璃烧制工序说明（馆方提供）")
+        title = cols[1].text_input(
+            "资料标题 *",
+            placeholder="例如：琉璃烧制工序说明（馆方提供）",
+            key="cf_srcf_title",
+        )
         content = st.text_area(
             "资料正文 *",
             height=160,
             placeholder="把原文或整理后的要点贴进来。越具体越好：时间、价格、工序、规格、限制条件。",
+            key="cf_srcf_body",
         )
         submitted = st.form_submit_button("添加资料")
 
@@ -312,8 +399,14 @@ def _source_form(repo, project_id: str) -> None:
             )
         )
     except Exception as exc:
-        st.error(f"添加失败：{exc}")
+        # 唯一键冲突（同项目里编号重复）换成中文提示，别把 SQLite 的英文原文甩给用户。
+        if "UNIQUE constraint failed" in str(exc):
+            st.error(f"资料编号 {source_id.strip()} 在这个项目里已存在，换一个编号再试。")
+        else:
+            st.error(f"添加失败：{exc}")
         return
+    for _key in ("cf_srcf_id", "cf_srcf_title", "cf_srcf_body"):
+        st.session_state.pop(_key, None)
     st.success(f"资料 {source_id} 已添加")
     st.rerun()
 
@@ -332,11 +425,11 @@ def _image_panel(settings: Settings, repo, project_id: str) -> None:
     upload = st.file_uploader(
         "选择一张图片（png / jpg / webp，≤5 MB）",
         type=("png", "jpg", "jpeg", "webp"),
-        key="cf_image_upload",
+        key=f"cf_image_upload_{project_id}",
     )
     note_text = st.text_input(
         "补充说明（可选）",
-        key="cf_image_note",
+        key=f"cf_image_note_{project_id}",
         placeholder="例如：这是门店价签，只看价格和规格",
     )
 
@@ -345,25 +438,40 @@ def _image_panel(settings: Settings, repo, project_id: str) -> None:
 
     if run and upload is not None:
         name = _SAFE_NAME.sub("_", upload.name)[:80] or "upload.png"
-        target = settings.upload_dir / f"{new_id('source')}_{name}"
-        settings.upload_dir.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(upload.getbuffer())
-        with st.status("正在读图…（首次调用可能要十几秒）", expanded=False) as status:
-            try:
-                analysis = analyze_image(settings, image_path=target, note=note_text)
-            except VisionError as exc:
-                st.session_state[SESSION_IMAGE] = None
-                status.update(label="读图失败，原因见下方", state="error")
-                st.error(exc.message_zh)
-            else:
-                st.session_state[SESSION_IMAGE] = {
-                    "project_id": project_id,
-                    "filename": upload.name,
-                    "model": analysis.model,
-                    "latency_ms": analysis.latency_ms,
-                    "text": analysis.text,
-                }
-                status.update(label=f"读完了，用时 {analysis.latency_ms:.0f} ms", state="complete")
+        data = upload.getvalue()
+        # 先校验再落盘：超过 5 MB / 空文件 / 后缀不对，直接挡在写文件之前，
+        # 不给 data/uploads 留孤儿文件（审计 S-05）。
+        try:
+            validate_image_upload(upload.name, data)
+        except VisionError as exc:
+            st.session_state[SESSION_IMAGE] = None
+            st.error(exc.message_zh)
+        else:
+            target = settings.upload_dir / f"{new_id('source')}_{name}"
+            settings.upload_dir.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            with st.status("正在读图…（首次调用可能要十几秒）", expanded=False) as status:
+                try:
+                    analysis = analyze_image(settings, image_path=target, note=note_text)
+                except VisionError as exc:
+                    st.session_state[SESSION_IMAGE] = None
+                    target.unlink(missing_ok=True)
+                    status.update(label="读图失败，原因见下方", state="error")
+                    st.error(exc.message_zh)
+                else:
+                    st.session_state[SESSION_IMAGE] = {
+                        "project_id": project_id,
+                        # 每张图一个戳：下面三个输入框的 key 都要带上它，
+                        # 否则 Streamlit 会复用上一张图的 widget 状态（编号/标题/识别正文）。
+                        "stamp": _widget_stamp(),
+                        "filename": upload.name,
+                        "model": analysis.model,
+                        "latency_ms": analysis.latency_ms,
+                        "text": analysis.text,
+                    }
+                    status.update(
+                        label=f"读完了，用时 {analysis.latency_ms:.0f} ms", state="complete"
+                    )
 
     result = st.session_state.get(SESSION_IMAGE)
     if not result or result.get("project_id") != project_id:
@@ -371,10 +479,24 @@ def _image_panel(settings: Settings, repo, project_id: str) -> None:
 
     st.success("下面是它看到的内容，请你核对——改完才是你认的版本。")
     receipt([("模型", result["model"]), ("耗时", f"{result['latency_ms']:.0f} ms")])
-    source_id = st.text_input("资料编号", value=_next_source_id(repo, project_id), key="cf_image_sid")
-    title = st.text_input("资料标题", value=guess_title(result["filename"]), key="cf_image_title")
-    content = st.text_area("识别结果（可改，改完才是你认的版本）", value=result["text"], height=260, key="cf_image_text")
-    if st.button("确认入库", type="primary", key="cf_image_commit"):
+    stamp = result.get("stamp") or result["filename"]
+    source_id = st.text_input(
+        "资料编号",
+        value=_next_source_id(repo, project_id),
+        key=f"cf_image_sid_{project_id}_{stamp}",
+    )
+    title = st.text_input(
+        "资料标题",
+        value=guess_title(result["filename"]),
+        key=f"cf_image_title_{project_id}_{stamp}",
+    )
+    content = st.text_area(
+        "识别结果（可改，改完才是你认的版本）",
+        value=result["text"],
+        height=260,
+        key=f"cf_image_text_{project_id}_{stamp}",
+    )
+    if st.button("确认入库", type="primary", key=f"cf_image_commit_{project_id}_{stamp}"):
         if not content.strip():
             st.error("内容不能为空")
         else:
@@ -418,8 +540,17 @@ def _search_panel(settings: Settings, repo, project_id: str) -> None:
             f"检索服务：`{settings.search_provider}` · 端点 `{settings.search_endpoint_resolved}`。"
             "返回的是**候选**，勾选哪些由你决定——系统不会拿检索结果冒充「市场研究」。"
         )
-        query = st.text_input("检索关键词", key="cf_search_query", placeholder="例如：淄博 琉璃 体验课 价格 2026")
-        if st.button("检索", type="primary", key="cf_search_run", disabled=not query.strip()):
+        query = st.text_input(
+            "检索关键词",
+            key=f"cf_search_query_{project_id}",
+            placeholder="例如：淄博 琉璃 体验课 价格 2026",
+        )
+        if st.button(
+            "检索",
+            type="primary",
+            key=f"cf_search_run_{project_id}",
+            disabled=not query.strip(),
+        ):
             with st.status("正在检索…", expanded=False) as status:
                 try:
                     outcome = search_web(settings, query)
@@ -452,23 +583,32 @@ def _search_panel(settings: Settings, repo, project_id: str) -> None:
     st.markdown(f"**{len(hits)} 条候选**（{stored['latency_ms']:.0f} ms）——勾选后点下方按钮入库：")
     checks: list[tuple[int, bool]] = []
     for index, hit in enumerate(hits):
-        checked = st.checkbox(f"{index + 1}. {hit.title or hit.url}", key=f"cf_hit_{project_id}_{index}")
+        # 勾选状态不能只按序号存：换一个关键词、换一批结果后，序号会重新从 0 开始，
+        # 新结果的第 2 条会继承上一条结果第 2 条的勾选。用「关键词 + 链接 + 序号」做指纹。
+        stamp = hashlib.sha1(
+            f"{stored.get('query', '')}|{hit.url}|{index}".encode("utf-8")
+        ).hexdigest()[:10]
+        checked = st.checkbox(
+            f"{index + 1}. {_md(hit.title or hit.url)}",
+            key=f"cf_hit_{project_id}_{stamp}",
+        )
         if hit.snippet:
-            st.caption(hit.snippet[:300] + ("…" if len(hit.snippet) > 300 else ""))
+            snippet = hit.snippet[:300] + ("…" if len(hit.snippet) > 300 else "")
+            st.caption(_md(snippet))
         if hit.url:
-            st.caption(f"来源：{hit.url}")
+            st.caption(f"来源：{_md(hit.url)}")
         checks.append((index, checked))
 
-    if st.button("把勾选的加入资料", key="cf_search_commit"):
+    if st.button("把勾选的加入资料", key=f"cf_search_commit_{project_id}"):
         selected = [hits[i] for i, ok in checks if ok]
         if not selected:
             st.warning("一条都没勾选。")
             return
-        base = _next_source_id(repo, project_id)
-        start = int(base[1:]) if base[1:].isdigit() else 1
         added = 0
-        for offset, hit in enumerate(selected):
-            sid = f"S{start + offset}"
+        for hit in selected:
+            # 每次入库前重新取下一个编号：项目里存在空号（比如删过 S2）时，
+            # 用 base+offset 算出来的编号会在中途撞上已有资料，导致只入了一半。
+            sid = _next_source_id(repo, project_id)
             try:
                 _add_source(
                     repo,
@@ -504,9 +644,13 @@ def _research_panel(settings: Settings, repo, project, sources) -> None:
     )
     col1, col2 = st.columns(2)
     with col1:
-        per_query = st.slider("每个检索词取几条", 1, 6, 4, key="cf_research_per")
+        per_query = st.slider(
+            "每个检索词取几条", 1, 6, 4, key=f"cf_research_per_{project.id}"
+        )
     with col2:
-        fetch_top = st.slider("读几篇正文", 1, 5, 3, key="cf_research_fetch")
+        fetch_top = st.slider(
+            "读几篇正文", 1, 5, 3, key=f"cf_research_fetch_{project.id}"
+        )
 
     if st.button("开始查", key=f"cf_research_run_{project.id}", type="primary"):
         if not question.strip():
@@ -535,6 +679,8 @@ def _research_panel(settings: Settings, repo, project, sources) -> None:
                 else:
                     st.session_state[SESSION_RESEARCH] = {
                         "project_id": project.id,
+                        # 每轮一个戳：标题/正文框的 key 带上它，避免第二轮沿用第一轮的稿子。
+                        "stamp": _widget_stamp(),
                         "result": result,
                     }
                     status.update(
@@ -577,14 +723,22 @@ def _research_panel(settings: Settings, repo, project, sources) -> None:
                 st.caption(doc.note)
 
     st.markdown("**入库前可以改**（正文会带上网页出处表，方便以后核对）")
-    title = st.text_input("资料标题", value=result.title, key=f"cf_research_title_{project.id}")
+    stamp = stored.get("stamp")
+    if not stamp:
+        stamp = _widget_stamp()
+        stored["stamp"] = stamp  # 写回，保证同一轮里 rerun 不换 key
+    title = st.text_input(
+        "资料标题",
+        value=result.title,
+        key=f"cf_research_title_{project.id}_{stamp}",
+    )
     body = st.text_area(
         "资料正文",
         value=result.as_source_text(),
         height=260,
-        key=f"cf_research_body_{project.id}",
+        key=f"cf_research_body_{project.id}_{stamp}",
     )
-    if st.button("把这条存为资料", key=f"cf_research_commit_{project.id}"):
+    if st.button("把这条存为资料", key=f"cf_research_commit_{project.id}_{stamp}"):
         sid = _next_source_id(repo, project.id)
         try:
             _add_source(

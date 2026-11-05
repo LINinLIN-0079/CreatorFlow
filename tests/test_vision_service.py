@@ -162,3 +162,17 @@ def test_guess_title_用文件名去扩展名():
     assert guess_title("门店价签.png") == "门店价签"
     assert guess_title("photo.jpg") == "photo"
     assert guess_title("!!!.png") == "!!!"
+
+
+def test_上传在写盘前就拒绝空文件与超限与错误后缀():
+    """S-05：检查必须发生在 write_bytes 之前，否则失败一次就留一个孤儿文件。"""
+    from services.vision_service import IMAGE_MAX_BYTES, validate_image_upload
+
+    with pytest.raises(VisionError, match="空文件"):
+        validate_image_upload("空.png", b"")
+    with pytest.raises(VisionError, match="超过 5 MB"):
+        validate_image_upload("大.png", b"x" * (IMAGE_MAX_BYTES + 1))
+    with pytest.raises(VisionError, match="只支持 png / jpg / webp"):
+        validate_image_upload("说明.txt", b"abc")
+    # 正常图片不抛
+    validate_image_upload("价签.JPG", b"x" * 1024)

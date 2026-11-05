@@ -274,7 +274,7 @@ def run_validation(
     outs: Sequence[ClaimOut],
     known_source_ids: Iterable[str],
 ) -> ValidationResult:
-    """把步骤 1–6 串起来；`regrade_content()` 复用同一条路径。"""
+    """把步骤 1–6 串起来；重判同一批主张时也走这一条路径。"""
     claims = claims_from_model(project_id, content_id, outs)
     claims, links, issues = validate_source_ids(project_id, content_id, claims, known_source_ids)
     claims, links, dedupe_issues, merged = dedupe_claims(project_id, content_id, claims, links)

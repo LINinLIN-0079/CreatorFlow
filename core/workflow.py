@@ -1,7 +1,7 @@
 """生成流水线（01 §6）：把"模型输出"变成"可入库的一张内容草稿"。
 
 流水线里没有任何 IO：不调模型、不写库、不读配置。
-这样它才能在测试里被反复、确定地跑，也才能被 `regrade_content()` 复用（P3）。
+这样它才能在测试里被反复、确定地跑，也也能被将来的"重判"功能复用。
 """
 
 from __future__ import annotations
@@ -36,6 +36,9 @@ _TC_RE = re.compile(r"^\d{2}:\d{2}-\d{2}:\d{2}$")
 # 真实模型十次里失败九次就是这么来的。现在按句拆开量，硬线放到 20 字并在文案里点名是哪一句。
 _VO_SENTENCE_SPLIT = re.compile(r"[。！？；;!?，,、]+")
 _VO_SENTENCE_MAX = 20
+# 界面跟流水线共用同一把尺子（F-26）：原来编辑页按整段 18 字判，允许存下的稿子
+# 反而会被流水线判超长。
+VO_SENTENCE_MAX = _VO_SENTENCE_MAX
 _VO_TOTAL_MAX = 60
 # 口播稿正文的最小字数：8 段 × 30 字的合规下限是 240，门槛设 200 才不会把合规输出打回。
 VIDEO_COPY_MIN_CHARS = 200
@@ -43,6 +46,15 @@ VIDEO_COPY_MIN_CHARS = 200
 
 class PipelineError(RuntimeError):
     """流水线无法继续（例如内容形状与内容类型不匹配）；消息可直接展示。"""
+
+
+def vo_sentence_errors(vo: str) -> list[str]:
+    """返回口播里超长的句子（按标点切句，口径与 `_check_content_shape` 一致）。"""
+    return [
+        sentence.strip()
+        for sentence in _VO_SENTENCE_SPLIT.split(vo or "")
+        if len(sentence.strip()) > _VO_SENTENCE_MAX
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,6 +328,35 @@ def soften_long_vo(out: ContentOut) -> ContentOut:
     return out.model_copy(update={"structured_sections": sections})
 
 
+def _shot_no_of(segment: dict, index: int) -> int:
+    """把一段口播的 `shot_no` 安全转成整数，失败时给可读的中文错误。
+
+    旧写法 `int(segment.get("shot_no", 0))` 在模型漏写/写 null 时抛 TypeError：
+    它不是 ValueError，会绕过 llm_client 的修复重试直接冒到 UI（F-09），
+    而且 prompt_run 里连失败记录都不会留。这里统一抛 PipelineError，
+    由 `check_content_detail` 转成 ValueError，作为"可修复的模型错误"重问。
+    """
+    raw = segment.get("shot_no")
+    if raw is None:
+        raise PipelineError(
+            f"第 {index} 段口播缺少 shot_no：必须写清这段对应脚本的第几个分镜（如 3），请补上"
+        )
+    if isinstance(raw, bool):
+        raise PipelineError(
+            f"第 {index} 段口播的 shot_no 写成了布尔值，请写分镜序号（如 3）"
+        )
+    if isinstance(raw, float) and not raw.is_integer():
+        raise PipelineError(
+            f"第 {index} 段口播的 shot_no「{raw}」不是整数，请写分镜序号（如 3）"
+        )
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise PipelineError(
+            f"第 {index} 段口播的 shot_no「{raw}」不是整数，请写分镜序号（如 3）"
+        ) from None
+
+
 def check_content_detail(
     out: ContentOut,
     content_type: ContentType,
@@ -349,8 +390,9 @@ def check_content_detail(
                     "必须一个分镜对应一段，请按分镜重写"
                 )
             shot_nos = {
-                int(segment.get("shot_no", 0))
-                for segment in segments
+                # 逐段安全取镜号：None / 非数字给出可读错误，而不是 TypeError（F-09）
+                _shot_no_of(segment, index)
+                for index, segment in enumerate(segments, start=1)
                 if isinstance(segment, dict)
             }
             missing = [n for n in range(1, expected_shots + 1) if n not in shot_nos]

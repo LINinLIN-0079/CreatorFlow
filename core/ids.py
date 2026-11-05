@@ -44,6 +44,13 @@ def to_db_time(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
+def local_time(value: datetime) -> datetime:
+    """库里的时间都是 UTC；显示给人看时要换成这台机器的本地时区（否则差 8 小时）。"""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone()
+
+
 def from_db_time(value: str) -> datetime:
     """库里的文本 → 带时区 datetime。手改过的数据也尽量不炸。"""
     parsed = datetime.fromisoformat(value)

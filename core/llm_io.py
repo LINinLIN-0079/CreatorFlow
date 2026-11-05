@@ -135,6 +135,16 @@ class ClaimOut(_Out):
         return raw
 
 
+class ClaimExtractOut(_Out):
+    """从正文里抽出的、需要人核实的句子（编辑保存后的重新抽取用）。
+
+    与 :class:`ClaimOut` 同构，但**允许空列表**：用户完全可能把正文改成
+    口号或抒情，这时"没有新的核对项"就是正确结果，不该逼模型编一条出来。
+    """
+
+    claims: list[ClaimOut] = Field(default_factory=list, max_length=12)
+
+
 # 五级景别：预设文档明确禁止"中近景偏特"这类混合表述，所以做成枚举式校验。
 SHOT_SIZES: tuple[str, ...] = ("远景", "全景", "中景", "近景", "特写")
 

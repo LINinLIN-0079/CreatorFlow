@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from services.search_service import SearchHit
 from services.vision_service import ImageAnalysis
 from storage.database import connect
 from storage.repository import Repository
+from tests.factories import make_project, make_source
 from ui import project_page
 
 APP = Path(__file__).resolve().parent.parent / "app.py"
@@ -102,6 +104,55 @@ def test_读图成功后可以核对并入库(project, monkeypatch, tmp_path):
     assert len(added) == 1, [s.source_type for s in sources]
     assert "人工核对过" in added[0].content
     assert added[0].is_demo_data is False
+
+
+def test_换一张图不会沿用上一张的编号标题与识别正文(project):
+    """回归 U-01：读图面板的 widget key 必须带结果戳。
+
+    之前 key 是全局常量（cf_image_sid/title/text），Streamlit 会复用上一张图的
+    输入框状态：第二张图仍显示上一张的编号、标题和**识别正文**，跨项目还会把
+    A 项目的内容入库到 B 项目。
+    """
+    repo, proj = project
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    _open(app, proj.id)
+
+    app.session_state["cf_image_result"] = {
+        "project_id": proj.id,
+        "stamp": "stamp-a",
+        "filename": "价签A.png",
+        "model": "vl",
+        "latency_ms": 11,
+        "text": "A 图的识别正文",
+    }
+    app.run()
+    area = [t for t in app.text_area if "识别结果" in t.label][0]
+    area.set_value("我在 A 图上改过的正文")
+    app.run()
+
+    app.session_state["cf_image_result"] = {
+        "project_id": proj.id,
+        "stamp": "stamp-b",
+        "filename": "海报B.png",
+        "model": "vl",
+        "latency_ms": 22,
+        "text": "B 图的识别正文",
+    }
+    app.run()
+    assert not app.exception, [e.value for e in app.exception]
+
+    area = [t for t in app.text_area if "识别结果" in t.label][0]
+    assert area.value == "B 图的识别正文", "第二张图不能沿用上一张的识别正文"
+    title = [t for t in app.text_input if t.label == "资料标题"][0]
+    assert title.value == "海报B", "第二张图不能沿用上一张的标题"
+
+    commit = [b for b in app.button if b.label == "确认入库"][0]
+    commit.click().run()
+    assert not app.exception, [e.value for e in app.exception]
+    added = [s for s in repo.list_sources(proj.id) if s.source_type == "image_analysis"]
+    assert len(added) == 1, [s.source_type for s in repo.list_sources(proj.id)]
+    assert added[0].content == "B 图的识别正文"
 
 
 def test_勾选检索候选后按勾选数量入库(project):
@@ -258,6 +309,53 @@ def test_点开始查能真正跑起来(project, monkeypatch):
     assert called.get("question") == "查一下章丘大葱"
     assert "章丘大葱以绣惠镇一带为主产区" in " ".join(m.value for m in app.markdown)
 
+
+def test_第二轮研究不会沿用第一轮改过的稿子(project, monkeypatch):
+    """回归 U-03：研究面板的标题/正文 key 也要带结果戳，否则第二轮显示第一轮。"""
+    from core.llm_io import ResearchBriefOut
+    from services.research_service import ResearchResult
+
+    repo, proj = project
+    # 研究面板只在开启检索时渲染；这里只验"结果框换代"，不真的联网。
+    monkeypatch.setenv("CREATORFLOW_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setenv("CREATORFLOW_SEARCH_API_KEY", "sk-test-0123456789")
+
+    def _result(question: str, summary: str) -> ResearchResult:
+        return ResearchResult(
+            question=question,
+            queries=[question],
+            docs=(),
+            brief=ResearchBriefOut(summary=summary, key_points=[], caveats=[], used_ids=[]),
+            provider="deepseek",
+            elapsed_ms=1.0,
+        )
+
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    _open(app, proj.id)
+
+    app.session_state["cf_research_result"] = {
+        "project_id": proj.id,
+        "stamp": "round-1",
+        "result": _result("第一轮问题", "第一轮总结"),
+    }
+    app.run()
+    body = [t for t in app.text_area if t.label == "资料正文"][0]
+    assert "第一轮总结" in body.value
+    body.set_value("第一轮我改过的正文")
+    app.run()
+
+    app.session_state["cf_research_result"] = {
+        "project_id": proj.id,
+        "stamp": "round-2",
+        "result": _result("第二轮问题", "第二轮总结"),
+    }
+    app.run()
+    assert not app.exception, [e.value for e in app.exception]
+    body = [t for t in app.text_area if t.label == "资料正文"][0]
+    assert "第二轮总结" in body.value, "第二轮必须显示本轮结果"
+    assert "第一轮我改过的正文" not in body.value
+
 # ── 本轮反馈新增的页面入口 ────────────────────────────────────────────
 def test_资料可以点开查看与修改(project):
     repo, proj = project
@@ -288,3 +386,122 @@ def test_策略页可以选这次用哪些资料(project):
     assert "这次用哪些资料" in picks, picks
     # 默认全选：不去动它时，勾的就是全部资料
     assert len(app.multiselect[0].value) == len(repo.list_sources(proj.id))
+
+
+def test_策略页一条资料都不选时不给生成(project):
+    """回归 U-05 重排：多选改成整行后，「一条没选」仍要挡住生成。"""
+    repo, proj = project
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    app.sidebar.radio[0].set_value("② 策略工作台")
+    app.run()
+    _open(app, proj.id)
+    app.multiselect[0].set_value([])
+    app.run()
+    assert not app.exception, [e.value for e in app.exception]
+    assert any("至少要选一条资料" in str(w.value) for w in app.warning), [
+        w.value for w in app.warning
+    ]
+    gen = [b for b in app.button if "生成" in str(b.label)]
+    assert gen and gen[0].disabled, [(b.label, b.disabled) for b in app.button]
+
+
+# ── 第 7 步：资料选择器、批量编号、候选勾选、跨项目 key ─────────────────
+def test_两条同名资料改的是下拉里选中的那一条(project):
+    """回归 U-08：按“编号 · 标题”文本反查会永远命中第一条同名资料。"""
+    repo, proj = project
+    repo.add_source(make_source(proj.id, "S7", title="同名资料", content="第一条正文"))
+    repo.add_source(make_source(proj.id, "S8", title="同名资料", content="第二条正文"))
+
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    _open(app, proj.id)
+
+    app.selectbox(key=f"cf_src_pick_id_{proj.id}").set_value("S8")
+    app.run()
+    app.text_area(key=f"cf_src_body_{proj.id}_S8").set_value("第二条正文（改过）")
+    app.run()
+    app.button(key=f"cf_src_save_{proj.id}_S8").click().run()
+
+    assert not app.exception, [e.value for e in app.exception]
+    assert repo.get_source(proj.id, "S8").content == "第二条正文（改过）"
+    assert repo.get_source(proj.id, "S7").content == "第一条正文"
+
+
+def test_批量入库遇到空号不会中途撞号(project):
+    """回归 U-09：S1、S3 已存在时批量入库两条，应得到 S2、S4，而不是 S2 撞 S3 后只入一条。"""
+    repo, _ = project
+    target = repo.create_project(make_project(name="编号有空洞的项目"))
+    repo.add_source(make_source(target.id, "S1"))
+    repo.add_source(make_source(target.id, "S3"))
+
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    _open(app, target.id)
+    app.session_state["cf_search_hits"] = {
+        "project_id": target.id,
+        "query": "琉璃 体验课",
+        "hits": (
+            SearchHit(title="候选一", url="https://example.com/a", snippet="甲"),
+            SearchHit(title="候选二", url="https://example.com/b", snippet="乙"),
+        ),
+        "note": "",
+        "latency_ms": 5,
+    }
+    app.run()
+
+    checks = [c for c in app.checkbox if c.key and str(c.key).startswith("cf_hit_")]
+    assert len(checks) == 2, [c.key for c in checks]
+    for box in checks:
+        box.set_value(True)
+    app.run()
+    app.button(key=f"cf_search_commit_{target.id}").click().run()
+
+    assert not app.exception, [e.value for e in app.exception]
+    ids = {s.source_id for s in repo.list_sources(target.id)}
+    assert {"S1", "S2", "S3", "S4"} <= ids, ids
+
+
+def test_换一批检索结果不继承上一批的勾选(project):
+    """回归 U-10：候选勾选只按序号存，换关键词后新结果的同序号会沿用旧勾选。"""
+    repo, proj = project
+    hit = SearchHit(title="同一篇", url="https://example.com/same", snippet="摘要")
+
+    app = AppTest.from_file(str(APP), default_timeout=30)
+    app.run()
+    _open(app, proj.id)
+    app.session_state["cf_search_hits"] = {
+        "project_id": proj.id,
+        "query": "第一次",
+        "hits": (hit,),
+        "note": "",
+        "latency_ms": 3,
+    }
+    app.run()
+    first_key = f"cf_hit_{proj.id}_" + hashlib.sha1(
+        f"第一次|{hit.url}|0".encode("utf-8")
+    ).hexdigest()[:10]
+    app.checkbox(key=first_key).set_value(True)
+    app.run()
+    assert app.checkbox(key=first_key).value is True
+
+    app.session_state["cf_search_hits"] = {
+        "project_id": proj.id,
+        "query": "第二次",
+        "hits": (hit,),
+        "note": "",
+        "latency_ms": 3,
+    }
+    app.run()
+    second_key = f"cf_hit_{proj.id}_" + hashlib.sha1(
+        f"第二次|{hit.url}|0".encode("utf-8")
+    ).hexdigest()[:10]
+    assert app.checkbox(key=second_key).value is False
+
+def test_检索标题与链接按字面量渲染不被当成_markdown() -> None:
+    """审计 S-16：标题/链接来自第三方检索服务，含 [x](url) 时不能变真链接。"""
+    from ui.project_page import _md
+
+    assert _md("[点我](http://evil)") == r"\[点我\]\(http://evil\)"
+    assert _md("a_b*c") == r"a\_b\*c"
+    assert _md("普通标题 S1") == "普通标题 S1"

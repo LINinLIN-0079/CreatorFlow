@@ -109,9 +109,21 @@ def test_stor07_strategy_version_is_unique_and_advances(db_path, repo) -> None:
     repo.add_strategy(make_strategy(project.id, version=1))
     assert repo.next_strategy_version(project.id) == 2
     repo.add_strategy(make_strategy(project.id, version=2))
-    with pytest.raises(sqlite3.IntegrityError):
-        repo.add_strategy(make_strategy(project.id, version=2))
-    assert [s.version for s in repo.list_strategies(project.id)] == [2, 1]
+    # 版本号被抢不再炸 IntegrityError，而是自动顺延到下一版（F-04 的策略侧）。
+    stored = repo.add_strategy(make_strategy(project.id, version=2))
+    assert stored.version == 3
+    assert [s.version for s in repo.list_strategies(project.id)] == [3, 2, 1]
+
+
+def test_stor17_策略版本冲突时自动重算版本(repo, monkeypatch) -> None:
+    project = repo.create_project(make_project())
+    repo.add_strategy(make_strategy(project.id, version=1))
+    monkeypatch.setattr(repo, "next_strategy_version", lambda *args, **kwargs: 1)
+
+    stored = repo.add_strategy(make_strategy(project.id, version=1))
+
+    assert stored.version == 2
+    assert repo.list_strategies(project.id)[0].version == 2
 
 
 def test_stor08_bundle_is_atomic_and_pending_query_matches_spec(db_path, repo) -> None:
@@ -212,3 +224,60 @@ def test_stor12_repository_roundtrip_preserves_fields(db_path, repo) -> None:
     )
     assert repo.list_events(project.id)[0].id == event.id
     assert repo.list_events(project.id)[0].actor_label == "本人"
+
+
+# ── F-04：版本号撞车时内部重算重试，而不是把 sqlite3.IntegrityError 抛给用户 ──
+def test_stor13_内容版本冲突时整包重试落成v2(repo, monkeypatch) -> None:
+    """模拟两个窗口同时算出版本 1：后写的一方应该自动排到 v2，且主张一起落库。"""
+    project = repo.create_project(make_project())
+    repo.add_content(make_content(project.id, version=1))
+    monkeypatch.setattr(repo, "next_content_version", lambda *args, **kwargs: 1)
+
+    draft = make_content(project.id, version=1)
+    claim = make_claim(draft.id)
+    stored = repo.add_content_bundle(draft, [claim], [])
+
+    assert stored.version == 2
+    assert repo.get_content(draft.id).version == 2
+    assert repo.get_claim(claim.id) is not None
+
+
+def test_stor14_add_content版本冲突时自动重算版本(repo, monkeypatch) -> None:
+    project = repo.create_project(make_project())
+    repo.add_content(make_content(project.id, version=1))
+    monkeypatch.setattr(repo, "next_content_version", lambda *args, **kwargs: 1)
+
+    draft = make_content(project.id, version=1)
+    stored = repo.add_content(draft)
+
+    assert stored.version == 2
+    assert repo.get_content(draft.id).version == 2
+
+
+def test_stor15_非版本冲突仍原样抛IntegrityError(repo, monkeypatch) -> None:
+    """重试只认版本 UNIQUE：主张重复 seq 这种真数据错误必须继续炸出来。"""
+    project = repo.create_project(make_project())
+    repo.add_content(make_content(project.id, version=1))
+    monkeypatch.setattr(repo, "next_content_version", lambda *args, **kwargs: 1)
+
+    draft = make_content(project.id, version=1)
+    with pytest.raises(sqlite3.IntegrityError):
+        repo.add_content_bundle(
+            draft,
+            [make_claim(draft.id, seq=1), make_claim(draft.id, seq=1)],
+            [],
+        )
+
+    # 整包回滚：内容也不该留下一半。
+    assert repo.get_content(draft.id) is None
+
+
+def test_stor16_连续被抢先超过上限后放弃(repo, monkeypatch) -> None:
+    """版本号一直被抢：有限次后把最后一个 IntegrityError 抛出来，不无限重试。"""
+    project = repo.create_project(make_project())
+    repo.add_content(make_content(project.id, version=1))
+    monkeypatch.setattr(repo, "next_content_version", lambda *args, **kwargs: 1)
+    monkeypatch.setattr("storage.repository._next_content_version_raw", lambda *args, **kwargs: 1)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        repo.add_content(make_content(project.id, version=1))

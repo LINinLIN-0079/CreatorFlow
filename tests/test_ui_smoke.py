@@ -63,3 +63,14 @@ def test_侧栏展示当前模式与模型(monkeypatch, tmp_path) -> None:
     captions = " ".join(c.value for c in app.sidebar.caption)
     assert "mock" in captions
     assert "deepseek-chat" in captions
+
+
+def test_重复的页面参数不会让整页崩掉() -> None:
+    """?page=a&page=b 在 Streamlit 里是 list；直接查 dict 会 TypeError。"""
+    import app as app_module
+
+    assert app_module._page_index(["① 项目与资料", "② 策略工作台"]) == 0
+    assert app_module._page_index(["③ 内容编辑与审核"]) == 2
+    assert app_module._page_index([]) == 0
+    assert app_module._page_index("④ 导出与历史") == 3
+    assert app_module._page_index("不存在的页") == 0

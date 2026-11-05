@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from urllib.parse import urlsplit
 
 import streamlit as st
 
@@ -60,6 +61,8 @@ SESSION_MODEL = "cf_session_model"
 SESSION_VISION_MODEL = "cf_session_vision_model"
 SESSION_SEARCH_PROVIDER = "cf_session_search_provider"
 SESSION_SEARCH_ENDPOINT = "cf_session_search_endpoint"
+# 检索专用密钥：**只存本会话**，绝不落盘；与对话密钥分开，检索永不复用它。
+SESSION_SEARCH_KEY = "cf_session_search_key"
 SESSION_PROBE = "cf_session_probe"
 SESSION_MODEL_OPTIONS = "cf_session_model_options"
 SESSION_MODEL_NOTE = "cf_session_model_note"
@@ -87,11 +90,17 @@ _WIDGET_MODEL = "cf_model_input"
 _WIDGET_VISION_PICK = "cf_vision_pick"
 _WIDGET_SEARCH_PROVIDER = "cf_search_provider"
 _WIDGET_SEARCH_ENDPOINT = "cf_search_endpoint"
+_WIDGET_SEARCH_KEY = "cf_search_key_input"
 
 # 拉不到清单时的兜底选项：DeepSeek 官方这两代名字几乎不会变（V4 系列再加手填），
-# 本机 Ollama 的常用模型名也放在这里——它永远不该依赖「拉清单」才出现，
+# 本机 Ollama 只放**一个**推荐名字——它永远不该依赖「拉清单」才出现，
 # 因为用它的时候网络可能根本不通。`deepseek-flash` 是实测拉到的 id。
-PRESET_MODELS = ("deepseek-chat", "deepseek-reasoner", "deepseek-flash", *LOCAL_DEFAULT_MODELS)
+#
+# 为什么不把 `LOCAL_DEFAULT_MODELS` 全塞进来（审计 F-27 同批收尾时修的）：
+# 本机只装了 `qwen3-8b-local:latest`，下拉里却列着 `qwen3:8b`、`qwen3:4b`，
+# 选了就 404。清单能拉到就用真实清单（`_model_options` 已经把探测结果放最前），
+# 拉不到就只给这一个已知可用的名字，不编。
+PRESET_MODELS = ("deepseek-chat", "deepseek-reasoner", "deepseek-flash", LOCAL_MODEL)
 CUSTOM_OPTION = "自定义…"
 FOLLOW_MODEL = "跟随主模型"
 SEARCH_LABELS = {
@@ -127,6 +136,7 @@ def effective_settings(base: Settings) -> Settings:
     vision_model = (st.session_state.get(SESSION_VISION_MODEL) or "").strip()
     provider = (st.session_state.get(SESSION_SEARCH_PROVIDER) or base.search_provider).strip()
     endpoint = (st.session_state.get(SESSION_SEARCH_ENDPOINT) or base.search_endpoint).strip()
+    search_key = (st.session_state.get(SESSION_SEARCH_KEY) or "").strip()
     flags = _flag_overrides()
     unchanged = (
         not key
@@ -135,6 +145,7 @@ def effective_settings(base: Settings) -> Settings:
         and not vision_model
         and provider == base.search_provider
         and endpoint == base.search_endpoint
+        and not search_key
         and not flags
     )
     if unchanged:
@@ -149,7 +160,9 @@ def effective_settings(base: Settings) -> Settings:
         llm_mode=llm_mode,
         search_provider=provider,
         search_endpoint=endpoint,
-        search_api_key=base.search_api_key or key,
+        # 检索密钥只认会话里那个独立输入（或 env 的 CREATORFLOW_SEARCH_API_KEY），
+        # **绝不**用 `key` 兜底——否则 Tavily 会把对话密钥写进发往第三方的 body。
+        search_api_key=search_key or base.search_api_key,
         **flags,
     )
 
@@ -184,6 +197,7 @@ def clear_session() -> None:
         SESSION_VISION_MODEL,
         SESSION_SEARCH_PROVIDER,
         SESSION_SEARCH_ENDPOINT,
+        SESSION_SEARCH_KEY,
         SESSION_PROBE,
         SESSION_MODEL_OPTIONS,
         SESSION_MODEL_NOTE,
@@ -199,6 +213,7 @@ def clear_session() -> None:
         _WIDGET_VISION_PICK,
         _WIDGET_SEARCH_PROVIDER,
         _WIDGET_SEARCH_ENDPOINT,
+        _WIDGET_SEARCH_KEY,
     ):
         st.session_state.pop(key, None)
 
@@ -249,6 +264,7 @@ def _apply() -> None:
     vision = st.session_state.get(_WIDGET_VISION_PICK) or ""
     provider_label = st.session_state.get(_WIDGET_SEARCH_PROVIDER) or SEARCH_LABELS["none"]
     endpoint = (st.session_state.get(_WIDGET_SEARCH_ENDPOINT) or "").strip()
+    search_key = (st.session_state.get(_WIDGET_SEARCH_KEY) or "").strip()
 
     if key:
         st.session_state[SESSION_KEY] = key
@@ -259,6 +275,10 @@ def _apply() -> None:
     st.session_state[SESSION_VISION_MODEL] = "" if vision == FOLLOW_MODEL else vision.strip()
     st.session_state[SESSION_SEARCH_PROVIDER] = _SEARCH_BY_LABEL.get(provider_label, "none")
     st.session_state[SESSION_SEARCH_ENDPOINT] = endpoint
+    if search_key:
+        st.session_state[SESSION_SEARCH_KEY] = search_key
+    else:
+        st.session_state.pop(SESSION_SEARCH_KEY, None)
     st.session_state.pop(SESSION_PROBE, None)  # 换了参数，旧的自检结果作废
 
 
@@ -291,6 +311,14 @@ def _candidate_settings(base: Settings) -> Settings:
         or st.session_state.get(SESSION_SEARCH_ENDPOINT)
         or base.search_endpoint
     ).strip()
+    # 与 `effective_settings` 同一口径：widget → 会话 → env 的独立检索密钥；
+    # 对话密钥 `key` 绝不参与（Tavily 会把它写进请求 body）。
+    search_key = (
+        st.session_state.get(_WIDGET_SEARCH_KEY)
+        or st.session_state.get(SESSION_SEARCH_KEY)
+        or base.search_api_key
+        or ""
+    ).strip()
     return replace(
         base,
         api_key=key,
@@ -300,14 +328,9 @@ def _candidate_settings(base: Settings) -> Settings:
         llm_mode="live" if key else base.llm_mode,
         search_provider=provider,
         search_endpoint=endpoint,
-        search_api_key=(base.search_api_key or st.session_state.get(SESSION_SEARCH_KEY_FALLBACK) or key),
+        search_api_key=search_key,
         **_flag_overrides(),
     )
-
-
-# 检索专用 key 没做输入框（多数网关与模型共用同一个 key），保留这个名字是为了让
-# `_candidate_settings` 能读到它而不用改调用方。
-SESSION_SEARCH_KEY_FALLBACK = "cf_session_search_key"
 
 
 # ---------------------------------------------------------------- 面板
@@ -373,11 +396,12 @@ def _status_line(base: Settings) -> str:
     else:
         mode = "live（密钥来自本次会话）"
     vision = live.vision_model or live.effective_vision_model
-    search = (
-        f"已开启（{live.search_provider} · {live.search_endpoint_resolved}）"
-        if live.search_enabled
-        else "关闭"
-    )
+    if live.search_enabled:
+        # 缺独立检索密钥时说清楚：不会拿对话密钥顶上。
+        key_note = "" if live.search_api_key else " · 缺独立检索密钥"
+        search = f"已开启（{live.search_provider} · {live.search_endpoint_resolved}{key_note}）"
+    else:
+        search = "关闭"
     where = " · 本机模型" if _is_local_url(live.base_url) else ""
     flags = " · ".join(
         name
@@ -394,10 +418,27 @@ def _status_line(base: Settings) -> str:
     )
 
 
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+
+
 def _is_local_url(base_url: str) -> bool:
-    """只有指向本机回环地址才算"本机模型"——`api.deepseek.com` 走代理也可能叫 127.0.0.1。"""
-    lowered = (base_url or "").lower()
-    return any(host in lowered for host in ("127.0.0.1", "localhost", "0.0.0.0", "[::1]"))
+    """只有 host 精确命中本机地址才算"本机模型"。
+
+    以前用子串匹配（`"localhost" in url`），`https://evil.com/localhost`
+    会被误判成本机；这里改成 `urlsplit` 解析后比对 hostname（`[::1]` 会被
+    自动还原成 `::1`）。`api.deepseek.com` 走代理也可能叫 127.0.0.1，
+    所以"本机"只影响界面文案与开关提示，不参与信任判断。
+    """
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    # 允许省略协议（例如 `127.0.0.1:11434`）：补 `//` 让 urlsplit 按 netloc 解析。
+    # 畸形地址（例如 `https://[::1].evil.com`）urlsplit 会抛 ValueError：当作非本机。
+    try:
+        parsed = urlsplit(raw if "://" in raw else f"//{raw}")
+    except ValueError:
+        return False
+    return (parsed.hostname or "").lower() in _LOCAL_HOSTS
 
 
 def render_panel(base: Settings, effective: Settings) -> None:
@@ -419,6 +460,9 @@ def render_panel(base: Settings, effective: Settings) -> None:
         SEARCH_LABELS.get(effective.search_provider, SEARCH_LABELS["none"]),
     )
     st.session_state.setdefault(_WIDGET_SEARCH_ENDPOINT, effective.search_endpoint)
+    st.session_state.setdefault(
+        _WIDGET_SEARCH_KEY, st.session_state.get(SESSION_SEARCH_KEY, "")
+    )
 
     st.divider()
     st.markdown(
@@ -527,7 +571,20 @@ def render_panel(base: Settings, effective: Settings) -> None:
             placeholder="留空用服务的默认地址",
             disabled=st.session_state.get(_WIDGET_SEARCH_PROVIDER) == SEARCH_LABELS["none"],
         )
-        st.caption("上面两个输入框改完点「应用」；下拉框是选完就生效，不用点。")
+        # 检索密钥必须独立：Tavily 会把它放进请求 body 发给 api.tavily.com，
+        # 复用对话密钥等于把模型服务的密钥交给第三方。只存 session，不落盘。
+        st.text_input(
+            "检索密钥（独立）",
+            type="password",
+            key=_WIDGET_SEARCH_KEY,
+            placeholder="搜索服务自己的 key（不会复用对话密钥）",
+            disabled=st.session_state.get(_WIDGET_SEARCH_PROVIDER) == SEARCH_LABELS["none"],
+            help=(
+                "只用于联网检索，与上面的 API Key 分开、只存本次会话内存，不写 .env/数据库/日志。"
+                "检索服务需要密钥时必填；不填则检索会直接报错，不会拿对话密钥顶替。"
+            ),
+        )
+        st.caption("上面的输入框改完点「应用」；下拉框是选完就生效，不用点。")
 
         # 侧栏很窄，四个按钮挤在一行会把中文标签截成"应…/测…"（用户实测反馈过这个问题）。
         # 拆成两行两列，每个按钮约半个侧栏宽，中文标签能完整显示。
@@ -542,6 +599,17 @@ def render_panel(base: Settings, effective: Settings) -> None:
         st.session_state[SESSION_PROBE] = None
 
     st.caption(_status_line(base))
+    # 检索密钥的状态单独说：只露末 4 位（与对话密钥同一套遮码规则）。
+    if effective.search_provider != "none":
+        if effective.search_api_key:
+            st.caption(
+                f"检索密钥：`{mask_key(effective.search_api_key)}`（独立于对话密钥，只露末 4 位）"
+            )
+        else:
+            st.caption(
+                "检索缺少独立密钥：**不会复用对话密钥**。请在上面的「检索密钥（独立）」里填写"
+                "（只存本次会话），或配置环境变量 `CREATORFLOW_SEARCH_API_KEY`。"
+            )
 
     if refresh_clicked:
         candidate = _candidate_settings(base)

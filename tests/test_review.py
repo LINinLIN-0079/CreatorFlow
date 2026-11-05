@@ -165,7 +165,11 @@ def test_rev_11_edit_carries_claims_and_status(repo):
     project, content, claims = _setup(repo, n_claims=2)
     review_service.mark_claim(claims[0].id, ReviewStatus.human_confirmed, repo=repo, note="核对过")
 
-    result = review_service.edit_content(content.id, repo=repo, body="新正文，主张不变。")
+    result = review_service.edit_content(
+        content.id,
+        repo=repo,
+        body="新正文，主张不变：第 1 条事实性主张，第 2 条事实性主张。",
+    )
 
     copied = repo.claims_for_content(result.content.id)
     assert len(copied) == 2

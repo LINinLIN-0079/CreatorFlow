@@ -66,6 +66,27 @@ def wipe(db_path: Path, *, keep_exports: bool, export_dir: Path) -> dict[str, in
     return deleted
 
 
+def _assert_creatorflow_db(db_path: Path) -> None:
+    """拒绝清理"看起来不是 CreatorFlow"的库（S-10：`--db` 曾经能指向任意文件）。"""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as exc:
+        raise SystemExit(f"{db_path} 不是可读的 SQLite 数据库（{exc}）；为安全起见不清理。") from exc
+    missing = {"project", "source_document"} - tables
+    if missing:
+        raise SystemExit(
+            f"{db_path} 看起来不是 CreatorFlow 的数据库（缺少 {'、'.join(sorted(missing))} 表）；"
+            "为安全起见不清理。默认请直接运行本脚本，让它使用配置里的 DB_PATH。"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="清空 CreatorFlow 的测试/演示项目数据")
     parser.add_argument("--db", default=None, help="数据库路径（默认取配置里的 DB_PATH）")
@@ -78,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     if not db_path.exists():
         print(f"数据库不存在：{db_path}（已经是空的，无需清理）")
         return 0
+    _assert_creatorflow_db(db_path)
 
     print(f"数据库：{db_path}")
     print(f"导出目录：{settings.export_dir}（{'保留' if args.keep_exports else '一并清空'}）")
