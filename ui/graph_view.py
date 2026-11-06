@@ -15,6 +15,7 @@ from core.enums import ReviewStatus
 from services import embedding_service as es
 from services import graph_service as gs
 from ui import components as c
+from ui import graph_motion
 
 SESSION_KEY = "cf_graph_node"
 SEARCH_KEY = "cf_graph_query"
@@ -392,9 +393,13 @@ def render_graph_block(repo, project, llm) -> None:
         if selected not in by_id:
             selected = None
 
-        st.markdown(
-            _svg(visible, draw_edges, positions, selected=selected, matched=matched),
-            unsafe_allow_html=True,
+        graph_motion.render(
+            visible,
+            draw_edges,
+            positions,
+            selected=selected,
+            matched=matched,
+            all_edges=edges,
         )
         if not edges:
             st.warning(
