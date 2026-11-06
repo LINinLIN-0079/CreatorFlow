@@ -155,8 +155,8 @@ def journey(repo: Repository) -> Journey:
     if not repo.list_contents(project_id):
         return Journey(2, "去 ③ 生成一版内容", "策略有了，下一步是把它写成能发的东西")
     if not repo.list_exports(project_id):
-        return Journey(3, "去 ④ 导出", "导出会把待核实清单一起写进文件")
-    return Journey(FLOW_TOTAL, "四步都走完了", "「④ 历史与审核记录」里能回看每次导出了什么")
+        return Journey(3, "去 ⑤ 导出", "导出会把待核实清单一起写进文件")
+    return Journey(FLOW_TOTAL, "四步都走完了", "「⑤ 历史与审核记录」里能回看每次导出了什么")
 
 
 def examples() -> list[ExampleSpec]:

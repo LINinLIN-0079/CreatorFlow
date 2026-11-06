@@ -153,7 +153,7 @@ def test_导出页点一下就能拿到文件(seeded, tmp_path):
     app.run()
     app.session_state["creatorflow_project_id"] = project.id
     app.run()
-    app.sidebar.radio[0].set_value("④ 导出与历史").run()
+    app.sidebar.radio[0].set_value("⑤ 导出与历史").run()
 
     buttons = [b for b in app.button if b.label == "生成 Markdown 导出"]
     assert buttons, "导出页应有导出按钮"
@@ -405,7 +405,7 @@ def test_关掉导出弹窗后仍能下载上一次导出(seeded, tmp_path):
         "parts": "策略、社交文案、待核实清单",
     }
     app.run()
-    app.sidebar.radio[0].set_value("④ 导出与历史").run()
+    app.sidebar.radio[0].set_value("⑤ 导出与历史").run()
 
     assert not app.exception, [e.value for e in app.exception]
     shown = " ".join(m.value for m in app.markdown)
@@ -441,7 +441,7 @@ def test_导出目录填到系统盘会给出中文提示(seeded, tmp_path):
     app.run()
     app.session_state["creatorflow_project_id"] = project.id
     app.run()
-    app.sidebar.radio[0].set_value("④ 导出与历史").run()
+    app.sidebar.radio[0].set_value("⑤ 导出与历史").run()
 
     # 表单里的值要随「提交」一起生效：set_value 之后直接点提交，别先 run 一次。
     app.text_input(key="cf_export_dir").set_value(str(outside))
@@ -462,7 +462,7 @@ def test_导出页会说出这一次实际带出多少条待核实(seeded):
     app.run()
     app.session_state["creatorflow_project_id"] = project.id
     app.run()
-    app.sidebar.radio[0].set_value("④ 导出与历史").run()
+    app.sidebar.radio[0].set_value("⑤ 导出与历史").run()
 
     # 只导短视频脚本：待核实数应当只按这一块算，而不是全部版本合计。
     only_video = [export_service.PART_VIDEO]

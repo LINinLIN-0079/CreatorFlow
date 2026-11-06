@@ -23,7 +23,8 @@ PAGES: dict[str, str] = {
     "① 项目与资料": "ui.project_page",
     "② 策略工作台": "ui.strategy_page",
     "③ 内容编辑与审核": "ui.editor_page",
-    "④ 导出与历史": "ui.export_page",
+    "④ 信息图谱": "ui.graph_page",
+    "⑤ 导出与历史": "ui.export_page",
 }
 
 

@@ -47,7 +47,8 @@ def test_四个页面都能渲染(monkeypatch, tmp_path) -> None:
     for label, expected in [
         ("② 策略工作台", "策略工作台"),
         ("③ 内容编辑与审核", "内容编辑与审核"),
-        ("④ 导出与历史", "导出与历史"),
+        ("④ 信息图谱", "信息图谱"),
+    ("⑤ 导出与历史", "导出与历史"),
         ("① 项目与资料", "项目与资料"),
     ]:
         # 每轮重新取控件：AppTest 的元素绑定在上一棵树上的 widget id，
@@ -72,5 +73,5 @@ def test_重复的页面参数不会让整页崩掉() -> None:
     assert app_module._page_index(["① 项目与资料", "② 策略工作台"]) == 0
     assert app_module._page_index(["③ 内容编辑与审核"]) == 2
     assert app_module._page_index([]) == 0
-    assert app_module._page_index("④ 导出与历史") == 3
+    assert app_module._page_index("⑤ 导出与历史") == 4
     assert app_module._page_index("不存在的页") == 0

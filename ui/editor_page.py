@@ -25,7 +25,6 @@ from services.review_service import (
     mark_claim,
 )
 from ui import components as c
-from ui import graph_view
 from ui.common import footer, mode_banner
 from ui.runtime import get_llm, get_repo, require_project
 
@@ -601,7 +600,6 @@ def render(settings: Settings) -> None:
     content = versions[chosen]
 
     _render_content(repo, llm, project_id, content)
-    graph_view.render_graph_block(repo, project, llm)
     pending_left = sum(
         1
         for claim in repo.claims_for_content(content.id)

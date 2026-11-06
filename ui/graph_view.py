@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import html
 from typing import Sequence
 
@@ -240,12 +242,20 @@ def _detail(repo, node: gs.GraphNode, edges: Sequence[gs.GraphEdge], by_id: dict
         )
 
 
-def render_graph_block(repo, project, llm) -> None:
-    """③ 页的「04 信息图谱」。"""
+@contextlib.contextmanager
+def _wrap(page: bool, count: int):
+    """独立成页时不再套一层编号小节；留在 ③ 页时仍然是一块「04」。"""
+    if page:
+        yield
+    else:
+        with c.plate("04", "信息图谱", f"已人工确认 {count} 条"):
+            yield
+
+
+def render_graph_block(repo, project, llm, *, page: bool = False) -> None:
     project_id = project.id
     confirmed = gs.confirmed_claims(repo, project_id)
-
-    with c.plate("04", "信息图谱", f"已人工确认 {len(confirmed)} 条"):
+    with _wrap(page, len(confirmed)):
         if not confirmed:
             c.empty(
                 "还没有可入图的说法",
@@ -407,8 +417,9 @@ def render_graph_block(repo, project, llm) -> None:
                 "规则连线为 0——点上面的「让模型找连接」，让它看这些说法之间有没有关系。"
             )
         c.hint(
-            "虚线圈 = 同一份资料里的说法；虚线 = 模型判定的关系（越粗权重越高）；"
-            "红点=当前选中，黑点=搜索命中，赭点=其余。"
+            "虚线圈 = 同一份资料里的说法；连线 = 模型判定的关系（越粗权重越高）；"
+            "球的颜色 = 这条说法的自动分类（事实 / 推断 / 缺资料），缺资料带一圈红虚线；"
+            "大红球 = 连接最多的一条，红点 = 当前选中。"
             + ("（当前按搜索词只显示命中的点）" if matched else "")
         )
 

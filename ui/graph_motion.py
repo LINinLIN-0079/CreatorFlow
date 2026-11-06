@@ -65,6 +65,7 @@ def _payload(
                 "x": round(x, 1),
                 "y": round(y, 1),
                 "label": (node.label[:18] + "…") if len(node.label) > 18 else node.label,
+                "kind": node.kind,
                 "src": node.source_id or "",
                 "deg": deg.get(node.id, 0),
                 "hub": node.id == hub_id,
@@ -93,7 +94,7 @@ _HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <style>
   html,body{margin:0;height:100%;background:transparent}
-  .wrap{position:relative;height:__HEIGHT__px}
+  .wrap{position:relative;height:__HEIGHT__px;background:#E2D9C4;border:1px solid rgba(23,20,13,.28);box-shadow:inset 0 0 0 1px rgba(255,255,255,.45),inset 0 10px 26px -18px rgba(23,20,13,.5)}
   canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab}
   canvas.grab{cursor:grabbing}
   .tip{position:absolute;left:14px;bottom:10px;font:11px/1.5 "Cascadia Mono",Consolas,monospace;
@@ -107,6 +108,8 @@ const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
 const DPR = Math.min(2, window.devicePixelRatio || 1);
 let W = 0, H = 0, t = 0, held = null, pointer = {x:0,y:0}, calm = 0, frozen = false, hover = null;
 
+const KIND = {factual:'#4A443A', inference:'#8A6A3B', missing_info:'#BFB39B'};
+const KIND_NAME = {factual:'事实', inference:'推断', missing_info:'缺资料'};
 const byId = {}; D.nodes.forEach(n => byId[n.id] = n);
 D.nodes.forEach(n => { n.vx = 0; n.vy = 0; n.ax = n.x; n.ay = n.y;
   n.r = 7.5 + Math.min(6, n.deg * 0.7) + (n.hub ? 6 : 0); });
@@ -225,9 +228,14 @@ function draw(){
         ctx.lineWidth = 1.2; ctx.stroke();
       }
     }
-    const fill = n.hub ? '#9E2B1B' : (n.sel ? '#9E2B1B' : (n.hit ? '#17140D' : '#6B6459'));
+    const base = KIND[n.kind] || '#4A443A';
+    const fill = (n.hub || n.sel) ? '#9E2B1B' : base;
     ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, 7);
     ctx.fillStyle = fill; ctx.fill();
+    if (n.kind === 'missing_info') {
+      ctx.setLineDash([2, 3]); ctx.strokeStyle = 'rgba(158,43,27,.85)'; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3.5, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+    }
     if (n.sel || n.hub) { ctx.strokeStyle = 'rgba(158,43,27,.55)'; ctx.lineWidth = 2; ctx.stroke(); }
     const show = n.sel || n.hit || n.hub || n === hover || (!many && n.deg >= 3);
     if (show) {
@@ -240,6 +248,23 @@ function draw(){
       ctx.fillText(n.label, n.x, ly);
       ctx.textAlign = 'start';
     }
+  });
+  legend();
+}
+
+function legend(){
+  const items = [['事实', KIND.factual], ['推断', KIND.inference], ['缺资料', KIND.missing_info]];
+  let y = H - 16; let x;
+  ctx.font = '10.5px "Cascadia Mono",Consolas,monospace';
+  ctx.textAlign = 'start';
+  const widths = items.map(([name]) => ctx.measureText(name).width);
+  let total = items.reduce((sum, _, i) => sum + 13 + widths[i] + 18, 0) - 18;
+  x = W - 16 - total;
+  items.forEach(([name, col], i) => {
+    ctx.beginPath(); ctx.arc(x + 4, y - 3.5, 4, 0, 7); ctx.fillStyle = col; ctx.fill();
+    ctx.strokeStyle = 'rgba(23,20,13,.35)'; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = 'rgba(23,20,13,.62)'; ctx.fillText(name, x + 13, y);
+    x += 13 + widths[i] + 18;
   });
 }
 

@@ -58,7 +58,7 @@ def seeded(monkeypatch, tmp_path):
 
 
 def _goto_export(app: AppTest) -> None:
-    app.sidebar.radio[0].set_value("④ 导出与历史").run()
+    app.sidebar.radio[0].set_value("⑤ 导出与历史").run()
 
 
 def _picker(app: AppTest, label: str):
