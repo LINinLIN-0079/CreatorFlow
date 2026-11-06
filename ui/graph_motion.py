@@ -238,7 +238,7 @@ function draw(){
       ctx.beginPath(); ctx.arc(n.x, n.y, n.r + 3.5, 0, 7); ctx.stroke(); ctx.setLineDash([]);
     }
     if (n.sel || n.hub) { ctx.strokeStyle = 'rgba(158,43,27,.55)'; ctx.lineWidth = 2; ctx.stroke(); }
-    const show = n.sel || n.hit || n.hub || n === hover || (!many && n.deg >= 3);
+    const show = n.sel || n.hit || n.hub || n === hover || n.top || (!many && n.deg >= 3);
     if (show) {
       ctx.font = '11.5px "Microsoft YaHei","PingFang SC",sans-serif';
       ctx.textAlign = 'center';
