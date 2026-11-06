@@ -398,6 +398,12 @@ def render_graph_block(repo, project, llm, *, page: bool = False) -> None:
 
         positions = gs.layout(visible, draw_edges)
 
+        # 画布点击会把 node id 写进 ?gn=... 再重跑一次；这里认领它，
+        # 让画布的选中态、下方详情、【只看选中点的一圈】三处指向同一条说法。
+        clicked = st.query_params.get("gn")
+        if clicked and clicked in by_id:
+            st.session_state[SESSION_KEY] = clicked
+            st.query_params.clear()
         selected = st.session_state.get(SESSION_KEY)
         if selected not in by_id:
             selected = None
