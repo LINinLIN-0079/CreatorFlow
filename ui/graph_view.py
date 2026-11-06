@@ -401,8 +401,12 @@ def render_graph_block(repo, project, llm, *, page: bool = False) -> None:
         # 画布点击会把 node id 写进 ?gn=... 再重跑一次；这里认领它，
         # 让画布的选中态、下方详情、【只看选中点的一圈】三处指向同一条说法。
         clicked = st.query_params.get("gn")
-        if clicked and clicked in by_id:
-            st.session_state[SESSION_KEY] = clicked
+        if clicked is not None:
+            # 空串代表「再点一次同一颗」：清掉选中，回到最初的视图
+            if clicked and clicked in by_id:
+                st.session_state[SESSION_KEY] = clicked
+            else:
+                st.session_state.pop(SESSION_KEY, None)
             st.query_params.clear()
         selected = st.session_state.get(SESSION_KEY)
         if selected not in by_id:
@@ -428,7 +432,23 @@ def render_graph_block(repo, project, llm, *, page: bool = False) -> None:
             + ("（当前按搜索词只显示命中的点）" if matched else "")
         )
 
-        options = [node.id for node in visible]
+        # 文字版清单：球看不全的东西在这里看全，点球时对应行前面标 ▶
+        c.hint("文字版清单 —— 点上面的球，这里会指到同一条（▶ 是当前选中）")
+        kind_label = {"factual": "事实", "inference": "推断", "missing_info": "缺资料"}
+        c.table(
+            ["来源", "分类", "说法"],
+            [
+                [
+                    ("▶ " if node.id == selected else "")
+                    + (node.source_id or "—"),
+                    kind_label.get(node.kind, "事实"),
+                    node.text if len(node.text) <= 34 else node.text[:34] + "…",
+                ]
+                for node in visible
+            ],
+            current=None,
+        )
+
         if options:
             picked = st.selectbox(
                 "看哪一条的详情",

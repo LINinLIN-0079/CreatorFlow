@@ -101,14 +101,14 @@ _HTML = """<!doctype html>
        color:#7A7266;letter-spacing:.04em;pointer-events:none}
 </style></head>
 <body>
-<div class="wrap"><canvas id="cv"></canvas><div class="tip">拖一颗球看看 · 松手即停</div></div>
+<div class="wrap"><canvas id="cv"></canvas><div class="tip">点球看详情（再点一次取消）· 拖动松手即停</div></div>
 <script>
 const D = __DATA__;
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
 const DPR = Math.min(2, window.devicePixelRatio || 1);
 let W = 0, H = 0, t = 0, held = null, pointer = {x:0,y:0}, calm = 0, frozen = false, hover = null;
 
-const KIND = {factual:'#4A443A', inference:'#8A6A3B', missing_info:'#8C8168'};
+const KIND = {factual:'#1E1B16', inference:'#8A5A16', missing_info:'#CDBF9F'};
 const KIND_NAME = {factual:'事实', inference:'推断', missing_info:'缺资料'};
 const byId = {}; D.nodes.forEach(n => byId[n.id] = n);
 D.nodes.forEach(n => { n.vx = 0; n.vy = 0; n.ax = n.x; n.ay = n.y;
