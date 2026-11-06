@@ -17,8 +17,10 @@ from config.settings import Settings
 from core.ids import local_time
 from services import export_service
 from services.errors import ServiceError
+from services.redact_service import redact, redact_mapping_text
 from services.review_service import review_summary
 from ui import components as c
+from ui import security_panel
 from ui.common import footer, mode_banner
 from ui.runtime import get_repo, require_project
 
@@ -48,10 +50,48 @@ def _open_in_explorer(path: Path) -> None:
         st.warning(f"没能唤起资源管理器（{exc}）。文件其实已经写好了，路径见上方。")
 
 
+def _redact_text(redacted: dict[str, object] | None) -> str:
+    """弹窗里那一格：说清"藏了几处"，没藏就说没藏，失败就说失败。"""
+    if redacted is None:
+        return "这次没开（侧栏「导出前脱敏」关着）"
+    if redacted.get("failed"):
+        return "没能脱敏，文件是原文"
+    count = int(redacted.get("count", 0))
+    return "没有需要藏的字段" if not count else f"已藏 {count} 处"
+
+
+def _apply_redaction(path: Path) -> dict[str, object]:
+    """把导出的 Markdown 就地脱敏，并另存一份反查表。
+
+    为什么是"就地改写"而不是"另存一份脱敏版"：甲方拿到的是文件本身，多一个
+    `_脱敏.md` 只会让人拿错。反查表写在同一目录、名字带 `.映射表.txt`，用完自己删。
+    """
+    try:
+        original = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        st.warning(f"文件写好了，但读回来做脱敏时失败（{exc}）。这份导出**没有**脱敏。")
+        return {"count": 0, "mapping_path": "", "failed": True}
+
+    result = redact(original, extra=security_panel.redact_terms())
+    if not result.changed:
+        return {"count": 0, "mapping_path": ""}
+
+    mapping_path = path.with_name(f"{path.stem}.映射表.txt")
+    try:
+        path.write_text(result.text, encoding="utf-8")
+        mapping_path.write_text(redact_mapping_text(result.mapping), encoding="utf-8")
+    except OSError as exc:
+        st.warning(f"脱敏没能写回（{exc}）。这份导出**仍是原文**，请自己处理再发出去。")
+        return {"count": 0, "mapping_path": "", "failed": True}
+    return {"count": result.count, "mapping_path": str(mapping_path)}
+
+
 @st.dialog("导出完成")
 def _export_done_dialog(info: dict[str, object]) -> None:
     path = Path(str(info["path"]))
     st.success(f"已生成：{info['filename']}")
+    redacted = info.get("redacted") if isinstance(info.get("redacted"), dict) else None
+    count = int(redacted.get("count", 0)) if redacted else 0
     # 窄栏 + 长列表：标签窄、值宽，让「包含」自己换行，不要挤成竖排单字
     st.markdown(
         '<div class="cf-dlg-facts">'
@@ -59,11 +99,15 @@ def _export_done_dialog(info: dict[str, object]) -> None:
         f'<div class="k">总主张</div><div class="v">{c.esc(info["total"])} 条</div>'
         f'<div class="k">各块版本</div><div class="v">{c.esc(info["versions"])}</div>'
         f'<div class="k">包含</div><div class="v">{c.esc(info["parts"])}</div>'
+        f'<div class="k">脱敏</div><div class="v">{_redact_text(redacted)}</div>'
         "</div>",
         unsafe_allow_html=True,
     )
     st.markdown('<div class="cf-flabel">文件位置</div>', unsafe_allow_html=True)
     st.code(str(path), language="text")
+    mapping_path = str(redacted.get("mapping_path") or "") if redacted else ""
+    if mapping_path:
+        st.caption(f"反查表：{mapping_path}（别和文件一起发出去）")
 
     left, right = st.columns(2)
     if left.button("📂 打开所在文件夹", key="cf_dlg_open_folder", width="stretch"):
@@ -157,9 +201,10 @@ def _last_export_block(info: dict[str, object]) -> None:
     """
     path = Path(str(info["path"]))
     with c.plate("04", "最近一次导出", str(info["filename"])):
+        redacted = info.get("redacted") if isinstance(info.get("redacted"), dict) else None
         c.hint(
             f"待核实 {info['pending']} 条 / 共 {info['total']} 条主张 · "
-            f"{info['versions']}"
+            f"{info['versions']} · 脱敏：{_redact_text(redacted)}"
         )
         st.code(str(path), language="text")
         left, right = st.columns([1, 1])
@@ -302,12 +347,14 @@ def _export_tab(repo, project_id: str, settings: Settings) -> None:
             except OSError as exc:
                 st.error(f"导出失败：写文件出错（{exc}）。检查这个路径是否可写。")
             else:
+                redacted = _apply_redaction(result.path) if security_panel.redact_enabled() else None
                 info = {
                     "project_id": project_id,
                     "path": str(result.path),
                     "filename": result.filename,
                     "pending": result.doc.pending_count,
                     "total": result.doc.total_claim_count,
+                    "redacted": redacted,
                     "versions": " · ".join(
                         f"{name} {('v' + str(ver)) if ver else '未生成'}"
                         for name, ver in (

@@ -25,6 +25,7 @@ import httpx
 
 from config.logging_conf import redact
 from config.settings import SEARCH_DEFAULT_ENDPOINTS, Settings
+from services import net_audit
 from services.errors import ServiceError
 
 __all__ = [
@@ -206,6 +207,9 @@ def search_web(
         }
 
     started = time.perf_counter()
+    # 「完全本机」锁定时这里抛 GuardTripped：检索天然要出网，拦在这层才算真拦。
+    net_audit.check(endpoint, "检索")
+    net_audit.record("search", endpoint, note=settings.search_provider)
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
             resp = client.post(endpoint, json=body, headers=headers)
@@ -288,6 +292,8 @@ def fetch_page(
     _check_endpoint_scheme(endpoint)
 
     started = time.perf_counter()
+    net_audit.check(endpoint, "抓取")
+    net_audit.record("search", endpoint, note="fetch")
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
             resp = client.post(

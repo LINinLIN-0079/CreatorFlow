@@ -32,7 +32,7 @@ from core.enums import (
 )
 from core.prompts import DEFAULT_REGISTRY, Message, PromptRegistry
 from core.schemas import Project, SourceDocument, StrategyDraft
-from services import mock_llm
+from services import mock_llm, net_audit
 
 log = get_logger(__name__)
 
@@ -729,6 +729,10 @@ class LLMClient:
         elif self.settings.json_mode:
             body["response_format"] = {"type": "json_object"}
         headers = {"Authorization": f"Bearer {self.settings.api_key}"}
+        # 出网审计 + 「完全本机」守卫都挂在这唯一一处出口上：
+        # 换任何调用方都绕不过去，这比在界面里写「不会外传」可信。
+        net_audit.check(url, "模型")
+        net_audit.record("llm", url, note=self.settings.model)
         try:
             with httpx.Client(
                 timeout=httpx.Timeout(self.settings.timeout_s, connect=5.0),

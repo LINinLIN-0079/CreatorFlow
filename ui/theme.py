@@ -603,6 +603,25 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 }}
 .cf-journey .t {{ display:block; font-size:12.5px; color:var(--cf-ink-2); margin-top:.15rem; }}
 
+/* 保密面板：一眼看出这次运行有没有外发。绿灯=零出网，赭线=有外发。 */
+.cf-net {{
+  border:1px solid var(--cf-rule); padding:.5rem .6rem; margin:.15rem 0 .5rem;
+  display:flex; flex-direction:column; gap:.3rem;
+}}
+.cf-net b {{ font-family:var(--cf-mono); font-size:15px; letter-spacing:.01em; }}
+.cf-net span {{ font-size:11.5px; line-height:1.55; color:var(--cf-muted); }}
+.cf-net.cf-net-ok {{ border-color:rgba(47,93,58,.5); background-color:rgba(47,93,58,.06); }}
+.cf-net.cf-net-ok b {{ color:var(--cf-ok); }}
+.cf-net.cf-net-warn {{ border-color:rgba(158,43,27,.45); background-color:rgba(158,43,27,.06); }}
+.cf-net.cf-net-warn b {{ color:var(--cf-oxide-ink); }}
+.cf-net-list {{ margin:-.2rem 0 .5rem; }}
+.cf-net-row {{
+  display:flex; gap:.4rem; align-items:baseline; font-size:11px;
+  border-bottom:1px solid var(--cf-rule-soft); padding:.2rem 0;
+}}
+.cf-net-row span {{ color:var(--cf-muted-2); font-family:var(--cf-mono); font-size:10px; }}
+.cf-net-row b {{ flex:1; font-family:var(--cf-mono); font-size:11px; color:var(--cf-ink-2); word-break:break-all; }}
+
 /* ── 动效 ───────────────────────────────────────────────────── */
 @keyframes cf-settle {{ from {{ opacity:0; transform:translateY(4px); }} to {{ opacity:1; transform:none; }} }}
 @keyframes cf-rise {{ from {{ opacity:0; transform:translateY(6px); }} to {{ opacity:1; transform:none; }} }}

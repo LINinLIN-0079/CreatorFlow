@@ -13,7 +13,8 @@ import streamlit as st
 
 from config.logging_conf import get_logger, setup_logging
 from config.settings import Settings, SettingsError, load_settings
-from ui import components, connection, runtime, theme
+from services import net_audit
+from ui import components, connection, runtime, security_panel, theme
 from ui.html_hints import apply_live_motion
 
 APP_VERSION = "0.1.0"
@@ -84,6 +85,8 @@ def _sidebar(settings: Settings, base: Settings, step: runtime.Journey) -> str:
         st.caption(f"版本：v{APP_VERSION}")
         if settings.effective_mode == "mock":
             st.caption("离线演示模式：配好 `.env` 里的密钥即可切换真实模型。")
+        # 保密优先：出网流水要第一眼看到，不该压在一长串模型参数底下。
+        security_panel.render_panel()
         connection.render_panel(base, settings)
     return choice
 
@@ -99,6 +102,9 @@ def main() -> None:
     theme.apply_theme()
     base = _bootstrap()
     settings = connection.effective_settings(base)
+    # 侧栏那个「完全本机」开关不是装饰：它把守卫打开，非本机地址的请求会在出口处
+    # 被拦下（services.net_audit.check 挂在 llm_client / search_service 上）。
+    net_audit.set_guard(security_panel.local_only())
     # 进度取自库里现有的事实（有没有资料/策略/内容/导出），只读，不改状态。
     step = runtime.journey(runtime.get_repo(settings))
     choice = _sidebar(settings, base, step)
