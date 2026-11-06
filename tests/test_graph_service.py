@@ -138,3 +138,54 @@ def test_suggest_links_notes_when_model_sees_nothing():
     result = gs.suggest_links(project=SimpleNamespace(id="prj_x"), nodes=nodes, llm=_FakeLlm([]))
     assert result.edges == []
     assert "没有值得标出的连接" in result.note
+
+
+def test_rebuild_keeps_model_edges_and_hit_count(settings) -> None:
+    """重建图谱不能把模型判定的边和查看次数抹掉（只重建同源规则边）。"""
+    from core.enums import ProjectType
+    from core.ids import new_id, utcnow
+    from core.schemas import Project
+    from storage.repository import Repository
+
+    repo = Repository(settings.db_path)
+    repo.init()
+    now = utcnow()
+    project = Project(
+        id=new_id("project"),
+        name="图谱回归",
+        project_type=ProjectType.intangible_heritage,
+        created_at=now,
+        updated_at=now,
+    )
+    repo.create_project(project)
+    rows = [
+        {
+            "id": f"nd_{i}",
+            "claim_id": None,
+            "source_id": "S1",
+            "text": f"说法 {i}",
+            "kind": "factual",
+            "hit_count": 3 if i == 0 else 0,
+        }
+        for i in range(2)
+    ]
+    repo.replace_info_graph(
+        project.id,
+        rows,
+        [
+            {
+                "id": "e_model",
+                "from_node": "nd_0",
+                "to_node": "nd_1",
+                "relation": "supports",
+                "weight": 0.8,
+                "origin": "model",
+                "note": "模型判定",
+            }
+        ],
+    )
+    repo.replace_info_graph(project.id, rows, [])
+    edges = repo.list_info_edges(project.id)
+    nodes = {row["id"]: row for row in repo.list_info_nodes(project.id)}
+    assert any(edge["id"] == "e_model" and edge["origin"] == "model" for edge in edges)
+    assert nodes["nd_0"]["hit_count"] == 3

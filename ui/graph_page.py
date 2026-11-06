@@ -44,6 +44,8 @@ def render(settings: Settings) -> None:
         readout=[
             ("说法", f"{len(nodes)} 条"),
             ("关系", f"{len(edges)} 条"),
+            # 口径说明：画布只画模型判定的边，数字要交代清楚
+            ("其中模型判定", f"{model_edges} 条"),
             ("缺资料", f"!{missing}" if missing else "0"),
         ],
         page_key="graph",

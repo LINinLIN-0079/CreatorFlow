@@ -716,13 +716,29 @@ class Repository:
         nodes: Sequence[dict[str, Any]],
         edges: Sequence[dict[str, Any]],
     ) -> tuple[int, int]:
-        """整项目重建图谱：先清空再写。
+        """重建图谱节点与同源规则边，但**保住人工/模型产出的东西**。
 
-        为什么整建而不是增量：节点来自 claim 的当前状态（确认/驳回会变），
-        增量更新迟早和图谱对不上；一个项目的图只有几十个点，重建最省心。
+        为什么不是纯整建：model 边是模型判过一次的结果，hit_count 是"被看过几次"，
+        两者都不可再生成。整表删掉等于把用户已经看过的图和痕迹一起抹了。
+        所以：记下旧的 model 边与 hit_count → 重建节点与规则边 → 把两端还活着
+        的 model 边和 hit_count 写回去。
         """
         now = to_db_time(utcnow())
         with database.write_tx(self.db_path) as conn:
+            keep_edges = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM info_edge WHERE project_id=? AND origin<>'rule'",
+                    (project_id,),
+                ).fetchall()
+            ]
+            keep_hits = {
+                row["id"]: int(row["hit_count"] or 0)
+                for row in conn.execute(
+                    "SELECT id, hit_count FROM info_node WHERE project_id=?",
+                    (project_id,),
+                ).fetchall()
+            }
             conn.execute("DELETE FROM info_edge WHERE project_id=?", (project_id,))
             conn.execute("DELETE FROM info_node WHERE project_id=?", (project_id,))
             for node in nodes:
@@ -737,7 +753,7 @@ class Repository:
                         node.get("source_id", ""),
                         node["text"],
                         node.get("kind", "factual"),
-                        int(node.get("hit_count", 0)),
+                        max(int(node.get("hit_count", 0)), keep_hits.get(node["id"], 0)),
                         now,
                         now,
                     ),
@@ -759,7 +775,29 @@ class Repository:
                         now,
                     ),
                 )
-        return len(nodes), len(edges)
+            live = {node["id"] for node in nodes}
+            restored = 0
+            for edge in keep_edges:
+                if edge["from_node"] not in live or edge["to_node"] not in live:
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO info_edge
+                           (id, project_id, from_node, to_node, relation, weight, origin, note, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        edge["id"],
+                        project_id,
+                        edge["from_node"],
+                        edge["to_node"],
+                        edge["relation"],
+                        float(edge["weight"]),
+                        edge["origin"],
+                        edge.get("note", ""),
+                        edge["created_at"] or now,
+                    ),
+                )
+                restored += 1
+        return len(nodes), len(edges) + restored
 
     def list_info_nodes(self, project_id: str) -> list[dict[str, Any]]:
         with database.read_conn(self.db_path) as conn:
