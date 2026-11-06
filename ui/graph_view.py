@@ -24,6 +24,8 @@ EMBED_ON = "cf_embed_on"
 EMBED_KEY = "cf_embed_key"
 EMBED_BASE = "cf_embed_base"
 EMBED_MODEL = "cf_embed_model"
+VIEW_MODEL_ONLY = "cf_graph_model_only"
+VIEW_FOCUS = "cf_graph_focus"
 
 
 def _cfg() -> dict | None:
@@ -91,6 +93,16 @@ def _fit(
     return x0, y0, max(120.0, x1 - x0), max(110.0, y1 - y0)
 
 
+def _degrees(nodes: Sequence[gs.GraphNode], edges: Sequence[gs.GraphEdge]) -> dict[str, int]:
+    degree = {node.id: 0 for node in nodes}
+    for edge in edges:
+        if edge.from_node in degree:
+            degree[edge.from_node] += 1
+        if edge.to_node in degree:
+            degree[edge.to_node] += 1
+    return degree
+
+
 def _svg(
     nodes: Sequence[gs.GraphNode],
     edges: Sequence[gs.GraphEdge],
@@ -113,18 +125,52 @@ def _svg(
         f'<rect x="{x0:.0f}" y="{y0:.0f}" width="{w:.0f}" height="{h:.0f}" fill="#F1EBDE"/>',
     ]
 
+    degree = _degrees(nodes, edges)
+    busiest = sorted(degree.values(), reverse=True)[:5]
+    label_all = len(nodes) <= 12
+
+    # 同源关系不画成线：一个簇里两两相连，30 条点就是一张蜘蛛网。
+    # 改成给每个来源画一个淡淡的圈 + 角标，谁出自同一份资料一眼就看出来。
+    clusters: dict[str, list[tuple[float, float]]] = {}
+    for node in nodes:
+        clusters.setdefault(node.source_id or "未挂来源", []).append(positions[node.id])
+    for key, points in clusters.items():
+        if len(points) < 2:
+            continue
+        mx = sum(pt[0] for pt in points) / len(points)
+        my = sum(pt[1] for pt in points) / len(points)
+        radius = max(26.0, max(((pt[0] - mx) ** 2 + (pt[1] - my) ** 2) ** 0.5 for pt in points) + 14)
+        parts.append(
+            f'<circle cx="{mx:.1f}" cy="{my:.1f}" r="{radius:.1f}" fill="none" '
+            f'stroke="rgba(23,20,13,.16)" stroke-width="1" stroke-dasharray="2 6"/>'
+        )
+        parts.append(
+            f'<text x="{mx - radius * 0.72:.1f}" y="{my - radius * 0.72:.1f}" text-anchor="middle" '
+            f'font-family="Cascadia Mono, Consolas, monospace" font-size="11" '
+            f'fill="#8A8375">{html.escape(key)}</text>'
+        )
+
     for edge in edges:
+        if edge.origin != "model":
+            continue  # 同源边已经用簇圈表达，不再逐条画线
         a = positions.get(edge.from_node)
         b = positions.get(edge.to_node)
         if not a or not b:
             continue
         touched = selected in (edge.from_node, edge.to_node)
-        dash = ' stroke-dasharray="5 4"' if edge.origin == "model" else ""
+        model = edge.origin == "model"
+        # 权重直接变成线宽与深浅：0.4 的弱关联不该和 0.9 的强关联长一个样。
+        width = 0.7 + 2.4 * max(0.0, min(1.0, edge.weight))
+        if touched:
+            width += 1.0
+        opacity = 0.22 + 0.55 * max(0.0, min(1.0, edge.weight))
+        if touched:
+            opacity = 0.95
+        dash = ' stroke-dasharray="5 4"' if model else ""
         parts.append(
             f'<line x1="{a[0]:.1f}" y1="{a[1]:.1f}" x2="{b[0]:.1f}" y2="{b[1]:.1f}" '
             f'stroke="{_EDGE_STROKE.get(edge.relation, "#6B6459")}" '
-            f'stroke-width="{2.4 if touched else 1.3:.1f}" '
-            f'stroke-opacity="{0.95 if touched else 0.55:.2f}"{dash}/>'
+            f'stroke-width="{width:.2f}" stroke-opacity="{opacity:.2f}"{dash}/>'
         )
 
     for node in nodes:
@@ -132,18 +178,22 @@ def _svg(
         is_sel = node.id == selected
         is_hit = node.id in matched
         fill = "#9E2B1B" if is_sel else ("#17140D" if is_hit else "#4A4237")
-        radius = 11 if is_sel else (9 if is_hit else 7.5)
+        base = 6.0 + 0.9 * min(degree.get(node.id, 0), 8)
+        radius = base + (3.5 if is_sel else (2.0 if is_hit else 0.0))
         parts.append(
             f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{radius}" fill="{fill}" '
             f'stroke="#F1EBDE" stroke-width="1.5"><title>'
             f"{html.escape(node.text)}</title></circle>"
         )
-        label = node.text if len(node.text) <= 12 else node.text[:12] + "…"
-        parts.append(
-            f'<text x="{x:.1f}" y="{y - radius - 9:.1f}" text-anchor="middle" '
-            f'font-family="Cascadia Mono, Consolas, monospace" font-size="12" '
-            f'fill="{"#9E2B1B" if is_sel else "#4A4237"}">{html.escape(label)}</text>'
-        )
+        # 点多的时候全标必然糊成一团：只标选中的、搜索命中的、以及连接最多的几个。
+        show_label = label_all or is_sel or is_hit or degree.get(node.id, 0) in busiest
+        if show_label:
+            label = node.text if len(node.text) <= 12 else node.text[:12] + "…"
+            parts.append(
+                f'<text x="{x:.1f}" y="{y - radius - 8:.1f}" text-anchor="middle" '
+                f'font-family="Cascadia Mono, Consolas, monospace" font-size="12" '
+                f'fill="{"#9E2B1B" if is_sel else "#4A4237"}">{html.escape(label)}</text>'
+            )
 
     if not edges and len(nodes) > 1:
         parts.append(
@@ -183,7 +233,7 @@ def _detail(repo, node: gs.GraphNode, edges: Sequence[gs.GraphEdge], by_id: dict
         note = f" · {edge.note}" if edge.note else ""
         st.markdown(
             f'<div class="cf-note"><b>{c.esc(edge.label)}</b>'
-            f'（{"模型判定" if edge.origin == "model" else "规则"}）'
+            f'（{"模型判定" if edge.origin == "model" else "规则"} · 权重 {edge.weight:.2f}）'
             f"{c.esc(note)}<br/>{c.esc(other.text)}</div>",
             unsafe_allow_html=True,
         )
@@ -320,14 +370,30 @@ def render_graph_block(repo, project, llm) -> None:
                     node.id for node in gs.search(nodes, query, edges=edges, limit=len(nodes))
                 }
         visible = [node for node in nodes if not matched or node.id in matched]
-        positions = gs.layout(visible, edges)
+
+        v1, v2 = st.columns([1, 3])
+        focus = v1.toggle("只看选中点的一圈", key=VIEW_FOCUS)
+        v2.caption("点在一簇里挤的时候，勾上这个就只看跟它直接相连的那几条。")
+
+        draw_edges = [edge for edge in edges if edge.origin == "model"]
+        if focus and st.session_state.get(SESSION_KEY):
+            centre = st.session_state[SESSION_KEY]
+            keep = {centre} | {other for other, _ in gs.neighbours(centre, edges)}
+            visible = [node for node in visible if node.id in keep]
+            draw_edges = [
+                edge
+                for edge in draw_edges
+                if edge.from_node in keep and edge.to_node in keep
+            ]
+
+        positions = gs.layout(visible, draw_edges)
 
         selected = st.session_state.get(SESSION_KEY)
         if selected not in by_id:
             selected = None
 
         st.markdown(
-            _svg(visible, edges, positions, selected=selected, matched=matched),
+            _svg(visible, draw_edges, positions, selected=selected, matched=matched),
             unsafe_allow_html=True,
         )
         if not edges:
@@ -336,7 +402,7 @@ def render_graph_block(repo, project, llm) -> None:
                 "规则连线为 0——点上面的「让模型找连接」，让它看这些说法之间有没有关系。"
             )
         c.hint(
-            "实线是规则连接（同一份资料），虚线是模型判定的关系；"
+            "虚线圈 = 同一份资料里的说法；虚线 = 模型判定的关系（越粗权重越高）；"
             "红点=当前选中，黑点=搜索命中，赭点=其余。"
             + ("（当前按搜索词只显示命中的点）" if matched else "")
         )

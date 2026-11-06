@@ -221,6 +221,68 @@ def layout(
     width: float = 720.0,
     height: float = 460.0,
 ) -> dict[str, tuple[float, float]]:
+    """按资料来源分簇排布：同源的点围成一圈，簇与簇摊开在画布上。
+
+    为什么不用力导向：说法一多（30 条以上）边就把所有点吸到中心糊成一团，
+    而"哪几条出自同一份资料"恰恰是这张图最该一眼看出来的结构。
+    """
+    count = len(nodes)
+    if count == 0:
+        return {}
+    if count == 1:
+        return {nodes[0].id: (width / 2, height / 2)}
+
+    groups: dict[str, list[GraphNode]] = {}
+    for node in nodes:
+        groups.setdefault(node.source_id or "未挂来源", []).append(node)
+
+    keys = sorted(groups)
+    cols = 2 if len(keys) <= 4 else 3
+    rows = max(1, math.ceil(len(keys) / cols))
+    cell_w = width / cols
+    cell_h = height / rows
+
+    positions: dict[str, tuple[float, float]] = {}
+    for index, key in enumerate(keys):
+        col, row = index % cols, index // cols
+        cx = cell_w * (col + 0.5)
+        cy = cell_h * (row + 0.5)
+        members = groups[key]
+        if len(members) == 1:
+            positions[members[0].id] = (cx, cy)
+            continue
+        ring = min(cell_w, cell_h) * 0.34 + 4.0 * min(len(members), 10)
+        for order, node in enumerate(members):
+            angle = (2 * math.pi * order / len(members)) - math.pi / 2
+            positions[node.id] = (
+                cx + ring * math.cos(angle),
+                cy + ring * math.sin(angle),
+            )
+
+    # 只让模型判定的边参与轻微松弛：同源边本来就是簇内关系，不需要再拉。
+    model_edges_only = [edge for edge in edges if edge.origin == "model"]
+    for _ in range(10):
+        for edge in model_edges_only:
+            a = positions.get(edge.from_node)
+            b = positions.get(edge.to_node)
+            if not a or not b:
+                continue
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            distance = math.hypot(dx, dy) or 1.0
+            pull = 0.006 * (distance - 160.0)
+            ax, ay = a[0] + dx / distance * pull, a[1] + dy / distance * pull
+            bx, by = b[0] - dx / distance * pull, b[1] - dy / distance * pull
+            positions[edge.from_node] = (min(width - 46, max(46, ax)), min(height - 40, max(40, ay)))
+            positions[edge.to_node] = (min(width - 46, max(46, bx)), min(height - 40, max(40, by)))
+    return positions
+
+
+def layout_ring(
+    nodes: Sequence[GraphNode],
+    edges: Sequence[GraphEdge],
+    width: float = 720.0,
+    height: float = 460.0,
+) -> dict[str, tuple[float, float]]:
     count = len(nodes)
     if count == 0:
         return {}
