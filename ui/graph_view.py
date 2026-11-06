@@ -218,6 +218,7 @@ def _detail(repo, node: gs.GraphNode, edges: Sequence[gs.GraphEdge], by_id: dict
             ReviewStatus.rejected: "已驳回",
             ReviewStatus.needs_review: "待核实",
         }.get(claim.review_status, claim.review_status.value)
+        _embed_form()
         c.hint(f"审核状态：{status} · 主张 {claim.id}")
         if claim.evidence_text:
             st.markdown(
@@ -267,8 +268,6 @@ def render_graph_block(repo, project, llm, *, page: bool = False) -> None:
         edge_rows = repo.list_info_edges(project_id)
         nodes, edges = gs.from_rows(node_rows, edge_rows)
         by_id = {node.id: node for node in nodes}
-
-        _embed_form()
 
         left, middle, right = st.columns([1, 1, 2])
         build = left.button("从已确认信息建图", key="cf_graph_build", width="stretch")

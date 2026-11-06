@@ -48,7 +48,9 @@ def render(settings: Settings) -> None:
         ],
         page_key="graph",
     )
-    mode_banner(settings)
+    # 这一页的主角是图：横幅压成一行，把画布提进首屏
+    if settings.effective_mode == "mock":
+        c.hint("离线演示模式 · 不联网 · 固定样例，不代表模型真实能力")
 
     if not project:
         c.empty("先建一个项目", "① 页建好项目、审过几条主张之后，这一页才有东西可画。")

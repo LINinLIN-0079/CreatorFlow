@@ -87,14 +87,14 @@ def _payload(
             }
         )
 
-    return {"nodes": out_nodes, "edges": out_edges, "w": 1200.0, "h": 540.0}
+    return {"nodes": out_nodes, "edges": out_edges, "w": 720.0, "h": 460.0}
 
 
 _HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <style>
   html,body{margin:0;height:100%;background:transparent}
-  .wrap{position:relative;height:__HEIGHT__px;background:#E2D9C4;border:1px solid rgba(23,20,13,.28);box-shadow:inset 0 0 0 1px rgba(255,255,255,.45),inset 0 10px 26px -18px rgba(23,20,13,.5)}
+  .wrap{position:relative;height:__HEIGHT__px;background:#DCD2BA;border:1px solid rgba(23,20,13,.28);box-shadow:inset 0 0 0 1px rgba(255,255,255,.45),inset 0 10px 26px -18px rgba(23,20,13,.5)}
   canvas{position:absolute;inset:0;width:100%;height:100%;cursor:grab}
   canvas.grab{cursor:grabbing}
   .tip{position:absolute;left:14px;bottom:10px;font:11px/1.5 "Cascadia Mono",Consolas,monospace;
@@ -108,7 +108,7 @@ const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
 const DPR = Math.min(2, window.devicePixelRatio || 1);
 let W = 0, H = 0, t = 0, held = null, pointer = {x:0,y:0}, calm = 0, frozen = false, hover = null;
 
-const KIND = {factual:'#4A443A', inference:'#8A6A3B', missing_info:'#BFB39B'};
+const KIND = {factual:'#4A443A', inference:'#8A6A3B', missing_info:'#8C8168'};
 const KIND_NAME = {factual:'事实', inference:'推断', missing_info:'缺资料'};
 const byId = {}; D.nodes.forEach(n => byId[n.id] = n);
 D.nodes.forEach(n => { n.vx = 0; n.vy = 0; n.ax = n.x; n.ay = n.y;
@@ -123,9 +123,10 @@ function resize(){
   if (nw < 40 || nh < 40 || (nw === W && nh === H)) return;
   if (W > 0) { const sx = nw / W, sy = nh / H;
     D.nodes.forEach(n => { n.x *= sx; n.ax *= sx; n.y *= sy; n.ay *= sy; }); }
-  else { const sx = (nw - 80) / D.w, sy = (nh - 98) / D.h;
-    D.nodes.forEach(n => { n.x = 40 + n.x * sx; n.ax = n.x;
-                           n.y = 46 + n.y * sy; n.ay = n.y; }); }
+  else { const k = Math.min((nw - 80) / D.w, (nh - 98) / D.h);
+    const ox = (nw - D.w * k) / 2, oy = (nh - D.h * k) / 2;
+    D.nodes.forEach(n => { n.x = ox + n.x * k; n.ax = n.x;
+                           n.y = oy + n.y * k; n.ay = n.y; }); }
   W = nw; H = nh;
   cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
