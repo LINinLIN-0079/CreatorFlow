@@ -16,6 +16,7 @@ import streamlit as st
 from config.settings import Settings
 from core.ids import local_time
 from services import export_service
+from services import vault_service
 from services.errors import ServiceError
 from services.redact_service import redact, redact_mapping_text
 from services.review_service import review_summary
@@ -229,6 +230,90 @@ def _last_export_block(info: dict[str, object]) -> None:
             st.rerun()
 
 
+def _vault_block(info: dict[str, object]) -> None:
+    """把刚导出的文件打成一个口令保护的 .vault。
+
+    这一步只处理「已经落在磁盘上的导出物」，不碰数据库：加密的是交付物本身，
+    所以没有迁移风险，也不需要重建索引。
+    """
+    path = Path(str(info["path"]))
+    redacted = info.get("redacted") if isinstance(info.get("redacted"), dict) else None
+    with c.plate("05", "加密存档", "口令不落盘 · 忘了就打不开"):
+        c.hint(
+            "把这份导出（含脱敏反查表）打包成 .vault：文件在磁盘上是密文，"
+            "只有口令能打开。口令只存在这一次的输入里，不写配置、不进日志。"
+        )
+        with st.form("cf_vault_form", clear_on_submit=False):
+            passphrase = st.text_input(
+                "给这份存档设个口令（至少 8 位）",
+                type="password",
+                key="cf_vault_pass",
+                help="建议用一句你能记住的话。忘了没有找回通道——这正是不泄露的前提。",
+            )
+            submitted = st.form_submit_button("打包并加密", width="stretch")
+        if submitted:
+            files = vault_service.collect_export_files([path])
+            mapping = str((redacted or {}).get("mapping_path") or "")
+            if mapping:
+                files.update(vault_service.collect_export_files([Path(mapping)]))
+            if not files:
+                st.error("磁盘上找不到这份导出文件，没法打包。请先重新导出一次。")
+            else:
+                try:
+                    blob = vault_service.build_vault(files, passphrase)
+                except vault_service.VaultError as exc:
+                    st.error(str(exc))
+                else:
+                    st.session_state["cf_vault_blob"] = {
+                        "name": f"{path.stem}.vault",
+                        "data": blob,
+                        "files": len(files),
+                        "size": len(blob),
+                    }
+                    st.session_state.pop("cf_vault_opened", None)
+
+        packed = st.session_state.get("cf_vault_blob")
+        if isinstance(packed, dict) and packed.get("data"):
+            st.success(
+                f"已加密：{packed['files']} 个文件 → {packed['name']}（{int(packed['size']) // 1024} KB）"
+            )
+            st.download_button(
+                "⬇️ 下载加密存档",
+                data=bytes(packed["data"]),
+                file_name=str(packed["name"]),
+                mime="application/octet-stream",
+                key="cf_vault_download",
+                width="stretch",
+            )
+
+        with st.expander("打开一个 .vault 看看里面有什么", expanded=False):
+            upload = st.file_uploader(
+                "选择 .vault 文件", type=["vault"], key="cf_vault_upload"
+            )
+            open_pass = st.text_input("口令", type="password", key="cf_vault_open_pass")
+            if st.button("解密并列出内容", key="cf_vault_open"):
+                if upload is None:
+                    st.error("先选一个 .vault 文件。")
+                else:
+                    try:
+                        restored = vault_service.open_vault(upload.getvalue(), open_pass)
+                    except vault_service.VaultError as exc:
+                        st.error(str(exc))
+                    else:
+                        st.session_state["cf_vault_opened"] = restored
+            opened = st.session_state.get("cf_vault_opened")
+            if isinstance(opened, dict) and opened:
+                st.caption(f"解开 {len(opened)} 个文件：")
+                for name in sorted(opened):
+                    st.download_button(
+                        f"⬇️ {name}",
+                        data=opened[name],
+                        file_name=name,
+                        key=f"cf_vault_file_{name}",
+                        width="stretch",
+                    )
+
+
 def _export_tab(repo, project_id: str, settings: Settings) -> None:
     pending_total = _summary_block(repo, project_id)
 
@@ -390,6 +475,7 @@ def _export_tab(repo, project_id: str, settings: Settings) -> None:
     # 换项目后不要把上一个项目的导出入口挂在当前项目下。
     if isinstance(last, dict) and last.get("project_id") in (None, project_id):
         _last_export_block(last)
+        _vault_block(last)
 
 
 def _history_tab(repo, project_id: str) -> None:
