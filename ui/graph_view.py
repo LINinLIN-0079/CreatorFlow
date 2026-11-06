@@ -435,18 +435,29 @@ def render_graph_block(repo, project, llm, *, page: bool = False) -> None:
         # 文字版清单：球看不全的东西在这里看全，点球时对应行前面标 ▶
         c.hint("文字版清单 —— 点上面的球，这里会指到同一条（▶ 是当前选中）")
         kind_label = {"factual": "事实", "inference": "推断", "missing_info": "缺资料"}
-        c.table(
-            ["来源", "分类", "说法"],
-            [
-                [
-                    ("▶ " if node.id == selected else "")
-                    + (node.source_id or "—"),
-                    kind_label.get(node.kind, "事实"),
-                    node.text if len(node.text) <= 34 else node.text[:34] + "…",
-                ]
-                for node in visible
-            ],
-            current=None,
+        lines = []
+        for node in visible:
+            hit = node.id == selected
+            text = node.text if len(node.text) <= 34 else node.text[:34] + "…"
+            mark = "▶" if hit else "&nbsp;&nbsp;"
+            color = "var(--cf-oxide,#9E2B1B)" if hit else "var(--cf-ink-2,#4A443A)"
+            weight = "600" if hit else "400"
+            lines.append(
+                '<div style="display:flex;gap:12px;align-items:baseline;'
+                'padding:6px 0;border-bottom:1px solid rgba(23,20,13,.10);'
+                f'color:{color};font-weight:{weight}">'
+                f'<span style="flex:0 0 66px;font-family:var(--cf-mono,monospace);'
+                'font-size:11px;letter-spacing:.04em">'
+                f'{mark}{node.source_id or "—"}</span>'
+                f'<span style="flex:0 0 56px;font-size:12px">'
+                f'{kind_label.get(node.kind, "事实")}</span>'
+                '<span style="flex:1 1 auto;min-width:0;font-size:13px;line-height:1.5;'
+                'word-break:break-all;white-space:normal">'
+                f'{text}</span></div>'
+            )
+        st.markdown(
+            '<div style="max-width:100%;overflow:hidden">' + "".join(lines) + "</div>",
+            unsafe_allow_html=True,
         )
 
         if options:
