@@ -12,11 +12,64 @@ from typing import Sequence
 import streamlit as st
 
 from core.enums import ReviewStatus
+from services import embedding_service as es
 from services import graph_service as gs
 from ui import components as c
 
 SESSION_KEY = "cf_graph_node"
 SEARCH_KEY = "cf_graph_query"
+
+# 语义检索的开关与连接参数：全部只活在会话里，关掉标签页就没。
+EMBED_ON = "cf_embed_on"
+EMBED_KEY = "cf_embed_key"
+EMBED_BASE = "cf_embed_base"
+EMBED_MODEL = "cf_embed_model"
+
+
+def _cfg() -> dict | None:
+    """打开且填了密钥才返回配置；否则返回 None，界面退回关键词模式。"""
+    if not st.session_state.get(EMBED_ON):
+        return None
+    key = (st.session_state.get(EMBED_KEY) or "").strip()
+    if not key:
+        return None
+    return {
+        "key": key,
+        "base": (st.session_state.get(EMBED_BASE) or es.DEFAULT_BASE_URL).strip(),
+        "model": (st.session_state.get(EMBED_MODEL) or es.DEFAULT_MODEL).strip(),
+    }
+
+
+def _embed_form() -> None:
+    on = bool(st.session_state.get(EMBED_ON))
+    label = "语义检索：用向量找相似说法（可选，会出网）" if not on else "语义检索：已开启（点开可改）"
+    with st.expander(label, expanded=False):
+        st.caption(
+            "开起来以后，图谱建图时会给每个点算一个向量，查询先按向量找近邻，"
+            "再让模型只判这些近邻之间的关系——比让它把几十条说法全读一遍省得多。"
+            "代价是：说法正文会发到下面这个地址，会计进侧栏的「出网」次数。"
+        )
+        with st.form("cf_embed_form", border=False):
+            st.checkbox("开启语义检索", key=EMBED_ON)
+            base = st.text_input(
+                "服务地址（OpenAI 兼容）", value=st.session_state.get(EMBED_BASE, es.DEFAULT_BASE_URL)
+            )
+            model = st.text_input("向量模型", value=st.session_state.get(EMBED_MODEL, es.DEFAULT_MODEL))
+            key = st.text_input(
+                "密钥（只存这次会话，不写文件、不进日志）", type="password", value=""
+            )
+            submitted = st.form_submit_button("保存设置")
+        if submitted:
+            st.session_state[EMBED_BASE] = base.strip() or es.DEFAULT_BASE_URL
+            st.session_state[EMBED_MODEL] = model.strip() or es.DEFAULT_MODEL
+            if key.strip():
+                st.session_state[EMBED_KEY] = key.strip()
+            cfg = _cfg()
+            if cfg is None:
+                st.info("已保存地址与模型，但还没密钥——语义检索暂时不会生效。")
+            else:
+                st.success("语义检索已开启：建图时会算向量，查询走向量近邻。")
+
 
 _EDGE_STROKE = {
     "same_source": "#8A8375",
@@ -154,6 +207,8 @@ def render_graph_block(repo, project, llm) -> None:
         nodes, edges = gs.from_rows(node_rows, edge_rows)
         by_id = {node.id: node for node in nodes}
 
+        _embed_form()
+
         left, middle, right = st.columns([1, 1, 2])
         build = left.button("从已确认信息建图", key="cf_graph_build", width="stretch")
         link = middle.button("让模型找连接", key="cf_graph_link", width="stretch")
@@ -169,16 +224,58 @@ def render_graph_block(repo, project, llm) -> None:
             node_data, edge_data = gs.to_rows(fresh, rule)
             total_nodes, total_edges = repo.replace_info_graph(project_id, node_data, edge_data)
             st.session_state.pop(SESSION_KEY, None)
-            st.success(f"建好一张图：{total_nodes} 个点、{total_edges} 条规则连接。")
+            note = f"建好一张图：{total_nodes} 个点、{total_edges} 条规则连接。"
+            cfg = _cfg()
+            if cfg is not None:
+                with st.status("正在给这些说法算向量……", expanded=False) as status:
+                    try:
+                        vectors = es.embed_texts(
+                            [node.text for node in fresh],
+                            api_key=cfg["key"],
+                            base_url=cfg["base"],
+                            model=cfg["model"],
+                        )
+                    except es.EmbeddingError as exc:
+                        status.update(label="向量没算成，先用关键词", state="error")
+                        st.warning(str(exc))
+                    else:
+                        repo.save_info_embeddings(
+                            project_id,
+                            {node.id: es.pack(vec) for node, vec in zip(fresh, vectors)},
+                        )
+                        status.update(label=f"算了 {len(vectors)} 条向量", state="complete")
+                        note += f" 向量 {len(vectors)} 条已存。"
+            st.success(note)
             st.rerun()
 
         if link:
             if len(nodes) < 2:
                 st.error("图里至少要有两个点，才能找连接。先点「从已确认信息建图」。")
             else:
+                cfg = _cfg()
+                feed = list(nodes)
+                picked_note = ""
+                if cfg is not None:
+                    vecs = [es.unpack(row.get("embedding")) for row in node_rows]
+                    valid = [(node, vec) for node, vec in zip(nodes, vecs) if vec]
+                    if len(valid) >= 2:
+                        pairs = es.candidate_pairs(
+                            [node.id for node, _ in valid], [vec for _, vec in valid]
+                        )
+                        if pairs:
+                            keep = {valid[i][0].id for i, j, _ in pairs} | {
+                                valid[j][0].id for i, j, _ in pairs
+                            }
+                            feed = [node for node in nodes if node.id in keep]
+                            picked_note = (
+                                f"语义先筛出 {len(pairs)} 对近邻，只把 {len(feed)} 条相关说法交给模型。"
+                            )
+                        else:
+                            picked_note = "语义没筛出足够近的说法，按全部节点交给模型。"
+
                 with st.status("正在让模型看这些说法之间的关系……", expanded=False) as status:
                     try:
-                        result = gs.suggest_links(project=project, nodes=nodes, llm=llm)
+                        result = gs.suggest_links(project=project, nodes=feed, llm=llm)
                     except gs.GraphError as exc:
                         status.update(label="没能生成连接", state="error")
                         st.error(str(exc))
@@ -190,6 +287,7 @@ def render_graph_block(repo, project, llm) -> None:
                         st.caption(
                             f"用时 {result.elapsed_ms} ms · 尝试 {result.attempts} 次"
                             + (f" · {result.note}" if result.note else "")
+                            + (f" · {picked_note}" if picked_note else "")
                         )
                         st.rerun()
 
@@ -197,11 +295,30 @@ def render_graph_block(repo, project, llm) -> None:
             c.hint("图还没建。点「从已确认信息建图」，把已确认的说法变成点。")
             return
 
-        matched = (
-            {node.id for node in gs.search(nodes, query, edges=edges, limit=len(nodes))}
-            if query.strip()
-            else set()
-        )
+        matched: set[str] = set()
+        if query.strip():
+            cfg = _cfg()
+            done = False
+            if cfg is not None:
+                vecs = {row["id"]: es.unpack(row.get("embedding")) for row in node_rows}
+                have = [node for node in nodes if vecs.get(node.id)]
+                if have:
+                    try:
+                        query_vec = es.embed_texts(
+                            [query], api_key=cfg["key"], base_url=cfg["base"], model=cfg["model"]
+                        )[0]
+                    except es.EmbeddingError as exc:
+                        st.warning(f"{exc}（这次退回关键词）")
+                    else:
+                        ranked = es.rank_by_query([vecs[node.id] for node in have], query_vec)
+                        matched = {have[index].id for index, _ in ranked}
+                        done = True
+                        if not matched:
+                            st.info("向量没找到够近的说法；清空关键词可看全图。")
+            if not done:
+                matched = {
+                    node.id for node in gs.search(nodes, query, edges=edges, limit=len(nodes))
+                }
         visible = [node for node in nodes if not matched or node.id in matched]
         positions = gs.layout(visible, edges)
 

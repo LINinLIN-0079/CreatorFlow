@@ -777,6 +777,17 @@ class Repository:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def save_info_embeddings(self, project_id: str, vectors: dict[str, bytes]) -> int:
+        """把节点向量写回 info_node.embedding；只更新传进来的那几个点。"""
+        if not vectors:
+            return 0
+        with database.write_tx(self.db_path) as conn:
+            conn.executemany(
+                "UPDATE info_node SET embedding=? WHERE project_id=? AND id=?",
+                [(blob, project_id, node_id) for node_id, blob in vectors.items()],
+            )
+        return len(vectors)
+
     def bump_info_hits(self, node_ids: Sequence[str]) -> int:
         """被查询命中的节点计一次引用——图谱要能看出"哪几条真被人用过"。"""
         if not node_ids:

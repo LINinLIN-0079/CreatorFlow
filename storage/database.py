@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 TABLE_NAMES = (
     "project",
     "source_document",
@@ -93,6 +93,10 @@ def init_db(db_path: Path | str) -> int:
         if version == 4:
             # v5 加信息图谱两张表：已人工确认的说法 + 它们之间的连接。
             _migrate_v4_to_v5(conn)
+            version = 5
+        if version == 5:
+            # v6 给图谱的点加一列向量（语义检索用；没开语义就一直是 NULL）。
+            _migrate_v5_to_v6(conn)
             return int(conn.execute("PRAGMA user_version").fetchone()[0])
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -222,6 +226,21 @@ def _migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
         conn.execute("COMMIT")
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
+    """v6：info_node 加 embedding 列（float32 打包成 BLOB，可为空）。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(info_node)")}
+        if "embedding" not in columns:
+            conn.execute("ALTER TABLE info_node ADD COLUMN embedding BLOB")
+        conn.execute("PRAGMA user_version = 6")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
 
 
 def _migrate_v4_to_v5(conn: sqlite3.Connection) -> None:

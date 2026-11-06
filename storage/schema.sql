@@ -7,7 +7,7 @@
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;
 
 -- ── 项目 ────────────────────────────────────────────────────────────────
 CREATE TABLE project (
@@ -192,6 +192,7 @@ CREATE TABLE info_node (
   kind TEXT NOT NULL DEFAULT 'factual'
     CHECK (kind IN ('factual', 'inference', 'missing_info')),
   hit_count INTEGER NOT NULL DEFAULT 0,
+  embedding BLOB,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE (project_id, claim_id)
