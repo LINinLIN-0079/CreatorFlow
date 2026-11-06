@@ -20,6 +20,10 @@ from core.llm_io import (
     ContentOut,
     ContentPillarOut,
     ExecutionStepOut,
+    FactCardOut,
+    FactCardsOut,
+    GapItemOut,
+    GapListOut,
     KeyMessageOut,
     QueryPlanOut,
     ResearchBriefOut,
@@ -406,6 +410,79 @@ def _extract_claims_out(extra: dict[str, str]) -> ClaimExtractOut:
     return ClaimExtractOut(claims=claims)
 
 
+_CARD_KINDS: tuple[tuple[str, str], ...] = (
+    ("数字", r"\d"),
+    ("时间", r"\d{4}|年|月|时|分钟|小时"),
+    ("参数", r"厘米|cm|克|kg|毫米|尺寸|容量|升|ml"),
+    ("结论", r"。"),
+)
+
+
+def _guess_kind(sentence: str) -> str:
+    """离线演示：靠线索词猜一个类型，猜不出就当「结论」。"""
+    for kind, pattern in _CARD_KINDS:
+        if re.search(pattern, sentence):
+            return kind
+    return "结论"
+
+
+def _fact_cards_out(extra: dict[str, str]) -> FactCardsOut:
+    """离线演示：从资料正文里原样切句当卡。
+
+    这里刻意不做任何加工——quote 必须是原文里逐字存在的一句，
+    否则 insight_service 的原文回查会把卡全丢掉（那才是对的）。
+    """
+    block = (extra.get("sources_block") or "").strip()
+    cards: list[FactCardOut] = []
+    for line in block.splitlines():
+        if not line.strip():
+            continue
+        # 资料块格式：`{source_id}｜{title}｜{body}`，两处分隔都要吃掉
+        source_no, _, rest = line.partition("｜")
+        _, _, body = rest.partition("｜")
+        source_no = source_no.strip() or "1"
+        text = " ".join(body.split()) if body else ""
+        if len(text) < 8:
+            continue
+        # 只取正文前缀或整句：quote 必须是原文的子串，所以绝不能加「…」
+        ends = [i for i in (text.find(mark) for mark in "。！？!?") if 0 < i]
+        cut = min(ends) + 1 if ends else 120
+        sentence = text[: min(cut, 120)]
+        if len(sentence) < 8:
+            continue
+        cards.append(
+            FactCardOut(
+                source_no=source_no,
+                kind=_guess_kind(sentence),
+                subject=sentence[:24].rstrip("。，,、") or sentence[:12],
+                value=sentence[:120],
+                quote=sentence,
+            )
+        )
+        if len(cards) >= 6:
+            break
+    return FactCardsOut(cards=cards)
+
+
+def _fact_gaps_out(extra: dict[str, str]) -> GapListOut:
+    """离线演示：给出两条「真实但通用」的缺口，并标明这是样例。"""
+    count = (extra.get("card_count") or "").strip() or "若干"
+    return GapListOut(
+        cards_needed=[
+            GapItemOut(
+                topic="价格与有效期",
+                missing="目前的事实卡里没有可核对的报价与生效日期",
+                why="写推荐时会卡在「多少钱、到什么时候有效」这两句",
+            ),
+            GapItemOut(
+                topic="授权与署名",
+                missing="没有说明图片、纹样、人名能否公开使用",
+                why="对外发布前要先确认授权，否则整段不能写",
+            ),
+        ]
+    )
+
+
 def synthesize(
     module: str,
     *,
@@ -414,7 +491,7 @@ def synthesize(
     content_type: ContentType | None = None,
     strategy: StrategyDraft | None = None,  # noqa: ARG001 - 签名对齐三种模式
     extra: dict[str, str] | None = None,
-) -> StrategyOut | ContentOut | QueryPlanOut | ResearchBriefOut | ClaimExtractOut:
+) -> StrategyOut | ContentOut | QueryPlanOut | ResearchBriefOut | ClaimExtractOut | FactCardsOut | GapListOut:
     if module == "strategy":
         return strategy_out(project, sources)
     if module in ("video_script", "social_post", "video_copy"):
@@ -426,6 +503,10 @@ def synthesize(
         return _research_summary_out(extra or {})
     if module == "claim_extract":
         return _extract_claims_out(extra or {})
+    if module == "fact_cards":
+        return _fact_cards_out(extra or {})
+    if module == "fact_gaps":
+        return _fact_gaps_out(extra or {})
     raise ValueError(f"mock 模式不支持模块 {module}")
 
 

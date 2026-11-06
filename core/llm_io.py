@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from core.enums import ClaimKind
@@ -223,6 +225,38 @@ class SearchDigestOut(_Out):
     items: list[SearchDigestItemOut] = Field(default_factory=list, max_length=20)
 
 
+class FactCardOut(_Out):
+    """一条资料里能被独立核对的最小事实。
+
+    `quote` 必须是**原文里逐字出现**的一段（服务层会去原文里查，查不到就丢），
+    这样"卡"不是模型总结，而是原文里能指出来的一句话。
+    """
+
+    source_no: str = Field(min_length=1, max_length=20)
+    kind: Literal["数字", "时间", "人名", "机构", "地点", "参数", "结论"]
+    subject: str = Field(min_length=1, max_length=40)
+    value: str = Field(min_length=1, max_length=120)
+    quote: str = Field(min_length=2, max_length=200)
+
+
+class FactCardsOut(_Out):
+    """一批资料 → 事实卡。只允许抄，不允许推断；抄不出来就少给几张。"""
+
+    cards: list[FactCardOut] = Field(default_factory=list, max_length=60)
+
+
+class GapItemOut(_Out):
+    """"要讲清这件事，还缺哪类事实"。`why` 说明缺了会怎样，便于人判断要不要补。"""
+
+    topic: str = Field(min_length=1, max_length=40)
+    missing: str = Field(min_length=1, max_length=120)
+    why: str = Field(min_length=1, max_length=120)
+
+
+class GapListOut(_Out):
+    cards_needed: list[GapItemOut] = Field(default_factory=list, max_length=10)
+
+
 __all__ = [
     "AudienceInsightOut",
     "ChannelPlanOut",
@@ -230,6 +264,10 @@ __all__ = [
     "ContentOut",
     "ContentPillarOut",
     "ExecutionStepOut",
+    "FactCardOut",
+    "FactCardsOut",
+    "GapItemOut",
+    "GapListOut",
     "KeyMessageOut",
     "QueryPlanOut",
     "ResearchBriefOut",

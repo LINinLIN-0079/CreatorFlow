@@ -24,7 +24,8 @@ from config.settings import Settings
 from core.enums import ProjectType
 from core.ids import new_id, utcnow
 from core.schemas import Project, SourceDocument
-from services import search_digest_service
+from services import insight_service, search_digest_service
+from services.insight_service import FactCard, FactCardError
 from services.research_service import ResearchError, ResearchResult, run_research
 from services.search_service import SearchError, SearchHit, search_web
 from services.vision_service import (
@@ -69,6 +70,8 @@ SESSION_IMAGE = "cf_image_result"
 SESSION_SEARCH = "cf_search_hits"
 SESSION_SEARCH_DIGEST = "cf_search_digest"
 SESSION_RESEARCH = "cf_research_result"
+# 事实卡按项目存：切项目时看到的是那个项目自己的卡，不会串。
+SESSION_FACTS = "cf_fact_cards"
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -863,9 +866,141 @@ def _research_panel(settings: Settings, repo, project, sources) -> None:
             st.rerun()
 
 
+def _insight_block(settings: Settings, repo, project: Project, sources: list[SourceDocument]) -> None:
+    """把资料拆成「事实卡」，再找「还讲不清什么」。
+
+    这一段是这个版本的重心：不生成任何新文案，只做三件事——
+    把每句话拦回原文、把两份资料对不上的地方摆出来、把还缺的那块列出来。
+    """
+    state_key = f"{SESSION_FACTS}_{project.id}"
+    stored = st.session_state.get(state_key) or {}
+    cards: tuple[FactCard, ...] = tuple(stored.get("cards", ()))
+
+    with plate("03", "读懂这批资料", "一句一句拦回原文；对不上的地方标出来"):
+        if not sources:
+            hint("先在 02 加一条资料——没有原文，事实卡无从核对。")
+            return
+
+        cols = st.columns([1, 1, 3], vertical_alignment="center")
+        run_cards = cols[0].button(
+            "提炼事实",
+            type="primary",
+            width="stretch",
+            key=f"fact_cards_{project.id}",
+            help="把每份资料拆成「谁 / 哪一项 = 什么值」，每张卡附原文那一句。",
+        )
+        run_gaps = cols[1].button(
+            "找缺口",
+            width="stretch",
+            key=f"fact_gaps_{project.id}",
+            disabled=not cards,
+            help="照现有事实卡问：哪句话现在还写不了。",
+        )
+        cols[2].caption(
+            f"这次用前 {min(len(sources), insight_service.SOURCE_LIMIT)} 条资料（最多 "
+            f"{insight_service.SOURCE_LIMIT} 条）；卡的原文会逐条回查，查不到就丢。"
+        )
+
+        if run_cards:
+            card_error = ""
+            with st.status("正在读资料……（失败会自动重试，最多 5 次）", expanded=False) as status:
+                try:
+                    result = insight_service.extract_cards(
+                        project=project, sources=sources, llm=get_llm(settings)
+                    )
+                except FactCardError as exc:
+                    status.update(label="提炼失败", state="error")
+                    card_error = str(exc)
+                else:
+                    st.session_state[state_key] = {
+                        "cards": result.cards,
+                        "conflicts": result.conflicts,
+                        "attempts": result.attempts,
+                        "note": result.note,
+                        "gaps": stored.get("gaps", ()),
+                    }
+                    status.update(
+                        label=f"读完 {len(sources)} 条资料，得到 {len(result.cards)} 张卡",
+                        state="complete",
+                    )
+                    st.rerun()
+            # 错误要留在 status 外面：status 收起时里面的话看不到。
+            if card_error:
+                st.error(card_error)
+
+        if run_gaps:
+            gap_error = ""
+            with st.status("正在看还缺什么……", expanded=False) as status:
+                try:
+                    gaps = insight_service.find_gaps(
+                        project=project, cards=cards, llm=get_llm(settings)
+                    )
+                except FactCardError as exc:
+                    status.update(label="没找到缺口", state="error")
+                    gap_error = str(exc)
+                else:
+                    st.session_state[state_key] = {**stored, "cards": cards, "gaps": gaps}
+                    status.update(label=f"列出 {len(gaps)} 处缺口", state="complete")
+                    st.rerun()
+            if gap_error:
+                st.error(gap_error)
+
+        stored = st.session_state.get(state_key) or {}
+        cards = tuple(stored.get("cards", ()))
+        conflicts = tuple(stored.get("conflicts", ()))
+        gaps = tuple(stored.get("gaps", ()))
+
+        if not cards:
+            empty(
+                "还没有事实卡",
+                "点上面「提炼事实」，模型会把资料拆成一条条能被核对的说法；"
+                "每张卡都能指回原文那一句，查不到的会被丢并计数。",
+            )
+            return
+
+        table(
+            ["来源", "类型", "事项", "值", "原文"],
+            [
+                (
+                    card.source_id,
+                    card.kind,
+                    card.subject,
+                    card.value,
+                    card.quote if len(card.quote) <= 44 else card.quote[:44] + "…",
+                )
+                for card in cards
+            ],
+        )
+        dropped = stored.get("note") or ""
+        hint(f"共 {len(cards)} 张卡" + (f"；{dropped}" if dropped else "；没有丢弃的卡"))
+
+        if conflicts:
+            lines = [
+                f"**{esc(conflict.subject)}**ː"
+                + "／".join(f"{esc(card.value)}（{esc(card.source_id)}）" for card in conflict.cards)
+                for conflict in conflicts
+            ]
+            note(
+                f"有 {len(conflicts)} 处对不上——两份资料对同一件事给了不同说法，"
+                f"先定哪个准，再往下写：<br>" + "<br>".join(lines),
+                tone="bad",
+                bold="矛盾",
+            )
+        else:
+            hint("没有发现互相矛盾的说法。")
+
+        if gaps:
+            table(
+                ["缺什么", "具体缺", "为什么卡住"],
+                [(gap.topic, gap.missing, gap.why) for gap in gaps],
+            )
+        else:
+            hint("点「找缺口」，看照这些事实还写不了哪一段。")
+
+
 def _intake_block(settings: Settings, repo, project: Project, sources: list[SourceDocument]) -> None:
     """四个录入入口，按「最省事 → 最费事」排。"""
-    with plate("03", "继续录入", "四个入口都会先把内容摆给你看，确认后才入库"):
+    with plate("04", "继续录入", "四个入口都会先把内容摆给你看，确认后才入库"):
         with st.expander("添加一条资料", expanded=not sources):
             st.caption("手边已有的资料（文档摘录、访谈记录、报价单）直接贴进来最快。")
             _source_form(repo, project.id)
@@ -908,6 +1043,7 @@ def render(settings: Settings) -> None:
         project = repo.get_project(chosen)
         sources = repo.list_sources(chosen)
         _sources_block(repo, chosen, sources)
+        _insight_block(settings, repo, project, sources)
         _intake_block(settings, repo, project, sources)
     else:
         st.info("还没有项目。用上面的「＋ 新建项目」开一个，或从下面的演示示例载入一个看看流程。")

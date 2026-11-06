@@ -195,6 +195,9 @@ _STAGE_BY_MODULE: dict[str, Stage] = {
     "research_summary": Stage.content,
     # 把"普通搜索的标题+摘要"整理成资料：同样是用模型加工外部资料，不是生成正文。
     "search_digest": Stage.content,
+    # 资料 → 事实卡 / 缺口清单：都是"读懂资料"，不是生成正文。
+    "fact_cards": Stage.content,
+    "fact_gaps": Stage.content,
 }
 
 

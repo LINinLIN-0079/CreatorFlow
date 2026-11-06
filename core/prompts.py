@@ -391,6 +391,55 @@ $query
 $hits_block"""
 
 
+_FACT_CARDS_SYSTEM = """你在把一批资料拆成"能被逐条核对的最小事实"。这不是摘要，是建档。
+每条卡只记一件事，并且必须能在原文里指出来。
+
+铁律（违反即作废）：
+1. `quote` 必须是从这条资料里**逐字复制**的一段（10–60 字为宜），
+   不许改写、不许拼接不同段落、不许把两句话合成一句；程序会拿它回原文里查，
+   查不到这张卡会被丢弃。
+2. `value` 只能是原文里出现的形式。数字、单位、百分比、日期**原样抄**，
+   不换算、不取整、不补单位（原文没单位就别加）。
+3. `subject` 写这条事实说的是谁/哪一项（例如「出料量」「售价」「创办年份」），
+   不超过 12 个字，不要写成句子。
+4. `kind` 只能选：数字 / 时间 / 人名 / 机构 / 地点 / 参数 / 结论。
+   - 带单位的量值用「数字」，日期与年份用「时间」，产品规格（材质、尺寸、工艺）
+     用「参数」；「结论」只给资料里明确写出的判断句，且必须是原文说法。
+5. 资料里没有具体数字、时间、机构、结论的，**就少给卡**，不要凑数；
+   一条资料最多 4 张卡。宁缺毋滥——空卡等于假事实。
+6. 不许把资料没写的背景知识补进来，哪怕你知道它是对的。
+7. `source_no` 必须是被引用那条资料的编号，原样抄（例如 S1）。
+8. 只输出一个 JSON 对象，不要 Markdown 代码块、不要解释。
+
+输出格式：
+{"cards":[{"source_no":"S1","kind":"数字","subject":"出料量","value":"25 吨","quote":"原文里逐字出现的那一段"}]}"""
+
+_FACT_CARDS_USER = """项目：$project_name（场景：$scenario_name）
+
+资料（编号｜标题｜正文）：
+$sources_block"""
+
+_GAPS_SYSTEM = """你要替甲方市场部回答一个问题：**照现在手上的事实，这件事还讲不清什么？**
+
+只依据给出的事实卡来判，不要去猜资料里可能有什么。
+
+规则：
+1. 只列**真正会卡住下一步**的缺口（最多 6 条），不要列"可以补充更多案例"这种空话；
+2. `topic` 是这件事的名字（≤ 12 字，如「交付周期」）；
+3. `missing` 说清缺什么（具体到"缺 X 的数值/来源/时间范围"），≤ 40 字；
+4. `why` 说清缺了会怎样（会影响哪句话能不能写、会不会变成假设），≤ 40 字；
+5. 已经有卡覆盖的，不要再列为缺口；
+6. 只输出一个 JSON 对象，不要解释。
+
+输出格式：
+{"cards_needed":[{"topic":"交付周期","missing":"缺标准单与加急单的实际天数","why":"现在只能写「尽快发货」，会被当成空话"}]}"""
+
+_GAPS_USER = """项目：$project_name（场景：$scenario_name）
+
+已有事实卡（共 $card_count 张）：
+$cards_block"""
+
+
 _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("strategy", "strategy_v1", STRATEGY_SYSTEM, _STRATEGY_USER),
     PromptSpec("video_script", "video_script_v4", VIDEO_SCRIPT_SYSTEM, _CONTENT_USER),
@@ -406,6 +455,11 @@ _SPECS: tuple[PromptSpec, ...] = (
     # 普通网页搜索（非 AI 搜索）→ 整理成资料。和 research_summary 的区别：
     # 这里不抓网页正文，只用搜索结果里那几行标题/摘要，所以约束写得更死。
     PromptSpec("search_digest", "search_digest_v1", _SEARCH_DIGEST_SYSTEM, _SEARCH_DIGEST_USER),
+    # 资料 → 事实卡：把"能逐条核对的最小事实"拆出来。quote 会被服务层回原文核验，
+    # 查不到就丢卡——这是本项目"可复核"的地基。
+    PromptSpec("fact_cards", "fact_cards_v1", _FACT_CARDS_SYSTEM, _FACT_CARDS_USER),
+    # 事实卡 → 缺口清单：只说"照现在的事实还讲不清什么"，不猜资料里可能有什么。
+    PromptSpec("fact_gaps", "fact_gaps_v1", _GAPS_SYSTEM, _GAPS_USER),
 )
 
 
