@@ -494,64 +494,75 @@ def render(settings: Settings) -> None:
         key=f"cf_content_type_{project_id}",
     )
 
-    # ── 01 生成设置 ──────────────────────────────────────────────────
+    # ── 01 生成设置（可选下游：默认收起） ───────────────────────────
+    _cards = st.session_state.get(f"cf_fact_cards_{project_id}") or {}
+    _card_n = len(_cards.get("cards") or ())
+    c.hint(
+        "这一页是下游：先把 ① 的「读懂这批资料」做出来，再写内容。"
+        + (f" 现在有 {_card_n} 张事实卡可用。" if _card_n else " 现在还没有事实卡，写出来的每句话都会是「待核实」。")
+    )
+    _filtered_now = [item for item in contents if item.content_type == content_type]
     with c.plate(
         "01",
-        "生成设置",
+        "写内容（可选）",
         f"{len(sources_all)} 条资料 · {len(strategies)} 版策略",
     ):
-        cols = st.columns([3, 2], vertical_alignment="bottom")
-        with cols[0]:
-            picked_sources: list[str] = []
-            if sources_all:
-                picked_sources = st.multiselect(
-                    "这次参考哪些资料",
-                    options=[item.source_id for item in sources_all],
-                    default=[item.source_id for item in sources_all],
-                    format_func=lambda sid: next(
-                        (f"{sid} · {item.title[:24]}" for item in sources_all if item.source_id == sid),
-                        sid,
-                    ),
-                    key=f"cf_gen_sources_{project_id}",
-                    help="模型只会看到你勾选的资料，也只会引用它们。",
-                )
-            else:
-                st.warning("这个项目还没有资料，生成出来的内容会全部标为待核实。")
-        with cols[1]:
-            strategy_choice: str | None = None
-            if strategies:
-                options = [item.version for item in strategies]
-                picked = st.selectbox(
-                    "参考哪一版策略",
-                    options,
-                    index=0,
-                    format_func=lambda v: f"v{v}（最新）" if v == options[0] else f"v{v}",
-                    key=f"cf_gen_strategy_{project_id}",
-                )
-                strategy_choice = next(item.id for item in strategies if item.version == picked)
-            else:
-                c.hint("还没有策略：先到「② 策略工作台」生成一版，这里会自动参考最新那版。")
+        with st.expander(
+            f"写一版{TYPE_LABEL[content_type]}（点开调整：参考哪些资料、哪版策略、我的要求）",
+            expanded=not _filtered_now,
+        ):
+            cols = st.columns([3, 2], vertical_alignment="bottom")
+            with cols[0]:
+                picked_sources: list[str] = []
+                if sources_all:
+                    picked_sources = st.multiselect(
+                        "这次参考哪些资料",
+                        options=[item.source_id for item in sources_all],
+                        default=[item.source_id for item in sources_all],
+                        format_func=lambda sid: next(
+                            (f"{sid} · {item.title[:24]}" for item in sources_all if item.source_id == sid),
+                            sid,
+                        ),
+                        key=f"cf_gen_sources_{project_id}",
+                        help="模型只会看到你勾选的资料，也只会引用它们。",
+                    )
+                else:
+                    st.warning("这个项目还没有资料，生成出来的内容会全部标为待核实。")
+            with cols[1]:
+                strategy_choice: str | None = None
+                if strategies:
+                    options = [item.version for item in strategies]
+                    picked = st.selectbox(
+                        "参考哪一版策略",
+                        options,
+                        index=0,
+                        format_func=lambda v: f"v{v}（最新）" if v == options[0] else f"v{v}",
+                        key=f"cf_gen_strategy_{project_id}",
+                    )
+                    strategy_choice = next(item.id for item in strategies if item.version == picked)
+                else:
+                    c.hint("还没有策略：先到「② 策略工作台」生成一版，这里会自动参考最新那版。")
 
-        user_note = st.text_area(
-            "我的想法 / 要求（可留空）",
-            key=f"cf_gen_note_{project_id}",
-            height=76,
-            placeholder="例如：开头要提到价格；不要用「宝子们」这种称呼；结尾引导到店体验。",
-        )
+            user_note = st.text_area(
+                "我的想法 / 要求（可留空）",
+                key=f"cf_gen_note_{project_id}",
+                height=76,
+                placeholder="例如：开头要提到价格；不要用「宝子们」这种称呼；结尾引导到店体验。",
+            )
 
-        filtered = [item for item in contents if item.content_type == content_type]
-        action, meta = st.columns([1, 2], vertical_alignment="center")
-        generate_clicked = action.button(
-            "再生成一版" if filtered else "生成内容",
-            type="primary",
-            help="新版本会重新走一遍生成与校验",
-        )
-        meta.markdown(
-            f'<div class="cf-hint">{c.esc(TYPE_LABEL[content_type])} · '
-            f'{"已有 " + str(len(filtered)) + " 个版本" if filtered else "还没有生成过"} · '
-            "每条事实性主张生成后默认是「待核实」</div>",
-            unsafe_allow_html=True,
-        )
+            filtered = [item for item in contents if item.content_type == content_type]
+            action, meta = st.columns([1, 2], vertical_alignment="center")
+            generate_clicked = action.button(
+                "再生成一版" if filtered else "生成内容",
+                type="primary",
+                help="新版本会重新走一遍生成与校验",
+            )
+            meta.markdown(
+                f'<div class="cf-hint">{c.esc(TYPE_LABEL[content_type])} · '
+                f'{"已有 " + str(len(filtered)) + " 个版本" if filtered else "还没有生成过"} · '
+                "每条事实性主张生成后默认是「待核实」</div>",
+                unsafe_allow_html=True,
+            )
 
     if generate_clicked:
         run, error = _generate(
