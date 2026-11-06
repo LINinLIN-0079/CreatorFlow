@@ -253,6 +253,20 @@ class GapItemOut(_Out):
     why: str = Field(min_length=1, max_length=120)
 
 
+class GraphLinkOut(_Out):
+    """两条已确认说法之间的一条连接。只表达"关系"，不新增内容、不改写原文。"""
+
+    left: int = Field(ge=1, le=200)
+    right: int = Field(ge=1, le=200)
+    relation: Literal["相关", "相互印证", "说法冲突", "补充细节"] = "相关"
+    note: str = Field(default="", max_length=120)
+    weight: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class GraphLinksOut(_Out):
+    links: list[GraphLinkOut] = Field(default_factory=list, max_length=12)
+
+
 class GapListOut(_Out):
     cards_needed: list[GapItemOut] = Field(default_factory=list, max_length=10)
 
@@ -268,6 +282,8 @@ __all__ = [
     "FactCardsOut",
     "GapItemOut",
     "GapListOut",
+    "GraphLinkOut",
+    "GraphLinksOut",
     "KeyMessageOut",
     "QueryPlanOut",
     "ResearchBriefOut",

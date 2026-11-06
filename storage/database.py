@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 TABLE_NAMES = (
     "project",
     "source_document",
@@ -27,6 +27,8 @@ TABLE_NAMES = (
     "validation_issue",
     "review_event",
     "export_record",
+    "info_node",
+    "info_edge",
 )
 
 
@@ -87,6 +89,10 @@ def init_db(db_path: Path | str) -> int:
             # v4 只给 export_record 加一列：口播文案也有自己的版本号，
             # 否则"导出时选了口播 v2"这件事就记不住。
             _migrate_v3_to_v4(conn)
+            version = 4
+        if version == 4:
+            # v5 加信息图谱两张表：已人工确认的说法 + 它们之间的连接。
+            _migrate_v4_to_v5(conn)
             return int(conn.execute("PRAGMA user_version").fetchone()[0])
         conn.executescript(SCHEMA_PATH.read_text(encoding="utf-8"))
         return int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -216,3 +222,54 @@ def _migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
         conn.execute("COMMIT")
     finally:
         conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
+    """v5：加信息图谱两张表（info_node / info_edge）。
+
+    只建新表、不动老表：图谱是从 claim 派生的视图，老数据不需要改写。
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.executescript(_GRAPH_DDL)
+        conn.execute("PRAGMA user_version = 5")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+_GRAPH_DDL = """
+CREATE TABLE IF NOT EXISTS info_node (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  claim_id TEXT REFERENCES claim(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+  kind TEXT NOT NULL DEFAULT 'factual'
+    CHECK (kind IN ('factual', 'inference', 'missing_info')),
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (project_id, claim_id)
+);
+
+CREATE TABLE IF NOT EXISTS info_edge (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  from_node TEXT NOT NULL REFERENCES info_node(id) ON DELETE CASCADE,
+  to_node TEXT NOT NULL REFERENCES info_node(id) ON DELETE CASCADE,
+  relation TEXT NOT NULL DEFAULT 'related'
+    CHECK (relation IN ('same_source', 'related', 'supports', 'conflicts', 'extends')),
+  weight REAL NOT NULL DEFAULT 0.5 CHECK (weight >= 0 AND weight <= 1),
+  origin TEXT NOT NULL DEFAULT 'rule'
+    CHECK (origin IN ('rule', 'model')),
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE (project_id, from_node, to_node, relation)
+);
+
+CREATE INDEX IF NOT EXISTS idx_info_node_project ON info_node(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_info_edge_project ON info_edge(project_id, from_node);
+"""

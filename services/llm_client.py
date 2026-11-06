@@ -198,6 +198,8 @@ _STAGE_BY_MODULE: dict[str, Stage] = {
     # 资料 → 事实卡 / 缺口清单：都是"读懂资料"，不是生成正文。
     "fact_cards": Stage.content,
     "fact_gaps": Stage.content,
+    # 已确认说法 → 连接：也是'读懂'，不是生成正文。
+    "graph_links": Stage.content,
 }
 
 

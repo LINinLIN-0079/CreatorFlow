@@ -434,6 +434,31 @@ _GAPS_SYSTEM = """你要替甲方市场部回答一个问题：**照现在手上
 输出格式：
 {"cards_needed":[{"topic":"交付周期","missing":"缺标准单与加急单的实际天数","why":"现在只能写「尽快发货」，会被当成空话"}]}"""
 
+_GRAPH_SYSTEM = """你要在**已经被人确认过的说法**之间找连接。这件事的价值在于帮人发现
+「原来这两条是一回事」或「这两条其实打架」，而不是把清单再念一遍。
+
+铁律（违反即作废）：
+1. 只能用给出的编号（left/right 都是 1 起的序号），不许编新编号、不许引用不存在的条目。
+2. 只给你真的有把握的连接。同一份资料里的两条如果只是同源，不算发现，不要占位；
+   这类连接程序自己会算。
+3. `relation` 只能选这几类：
+   - 「相关」：说的是一件事的不同侧面；
+   - 「相互印证」：两条从不同来源指向同一结论（能互相佐证）；
+   - 「说法冲突」：同一事项给了不一致的数值/时间/口径（这条最重要，别漏）；
+   - 「补充细节」：一条是另一条的更细版本。
+4. `note` 用一句话说清**为什么**这两条有关系（≤ 30 字），不要复述原文。
+5. `weight` 是 0–1 的把握程度：口径不同但不确定谁对，给 0.5–0.7；明显冲突给 0.8 以上。
+6. 最多 12 条连接；找不到就说实话，返回空数组。
+7. 只输出一个 JSON 对象，不要 Markdown、不要解释。
+
+输出格式：
+{"links":[{"left":1,"right":4,"relation":"说法冲突","note":"同一工艺温度给了两个值","weight":0.85}]}"""
+
+_GRAPH_USER = """项目：$project_name（场景：$scenario_name）
+
+已确认的说法（编号. 内容｜来源）：
+$nodes_block"""
+
 _GAPS_USER = """项目：$project_name（场景：$scenario_name）
 
 已有事实卡（共 $card_count 张）：
@@ -460,6 +485,8 @@ _SPECS: tuple[PromptSpec, ...] = (
     PromptSpec("fact_cards", "fact_cards_v1", _FACT_CARDS_SYSTEM, _FACT_CARDS_USER),
     # 事实卡 → 缺口清单：只说"照现在的事实还讲不清什么"，不猜资料里可能有什么。
     PromptSpec("fact_gaps", "fact_gaps_v1", _GAPS_SYSTEM, _GAPS_USER),
+    # 已确认说法 → 连接：模型只说「这两条是什么关系」，不新增、不改写。
+    PromptSpec("graph_links", "graph_links_v1", _GRAPH_SYSTEM, _GRAPH_USER),
 )
 
 

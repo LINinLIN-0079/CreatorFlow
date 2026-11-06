@@ -7,7 +7,7 @@
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 
 -- ── 项目 ────────────────────────────────────────────────────────────────
 CREATE TABLE project (
@@ -179,3 +179,38 @@ CREATE INDEX idx_content_lookup ON content_draft(project_id, content_type, versi
 CREATE INDEX idx_prompt_run_project ON prompt_run(project_id, stage, created_at DESC);
 CREATE INDEX idx_review_event_target ON review_event(target_type, target_id, created_at);
 CREATE INDEX idx_validation_issue_content ON validation_issue(content_id, code);
+
+-- ── 信息图谱：只收录"已人工确认"的说法，节点带生命周期字段 ─────────────
+-- 为什么单独建表而不是每次现算：图谱是给人看的交付物，要能标"这条被引用过几次"，
+-- 也要能在审核状态变化时被清理，不能是渲染时临时拼的列表。
+CREATE TABLE info_node (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  claim_id TEXT REFERENCES claim(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL CHECK (length(trim(text)) > 0),
+  kind TEXT NOT NULL DEFAULT 'factual'
+    CHECK (kind IN ('factual', 'inference', 'missing_info')),
+  hit_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE (project_id, claim_id)
+);
+
+CREATE TABLE info_edge (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+  from_node TEXT NOT NULL REFERENCES info_node(id) ON DELETE CASCADE,
+  to_node TEXT NOT NULL REFERENCES info_node(id) ON DELETE CASCADE,
+  relation TEXT NOT NULL DEFAULT 'related'
+    CHECK (relation IN ('same_source', 'related', 'supports', 'conflicts', 'extends')),
+  weight REAL NOT NULL DEFAULT 0.5 CHECK (weight >= 0 AND weight <= 1),
+  origin TEXT NOT NULL DEFAULT 'rule'
+    CHECK (origin IN ('rule', 'model')),
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE (project_id, from_node, to_node, relation)
+);
+
+CREATE INDEX idx_info_node_project ON info_node(project_id, created_at DESC);
+CREATE INDEX idx_info_edge_project ON info_edge(project_id, from_node);

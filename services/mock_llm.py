@@ -24,6 +24,8 @@ from core.llm_io import (
     FactCardsOut,
     GapItemOut,
     GapListOut,
+    GraphLinkOut,
+    GraphLinksOut,
     KeyMessageOut,
     QueryPlanOut,
     ResearchBriefOut,
@@ -507,6 +509,8 @@ def synthesize(
         return _fact_cards_out(extra or {})
     if module == "fact_gaps":
         return _fact_gaps_out(extra or {})
+    if module == "graph_links":
+        return _graph_links_out(extra or {})
     raise ValueError(f"mock 模式不支持模块 {module}")
 
 
@@ -534,3 +538,36 @@ def _research_summary_out(extra: dict[str, str]) -> ResearchBriefOut:
         caveats=["离线演示：以上不是任何真实网页的内容，不能当作调研结论。"],
         used_ids=[],
     )
+
+def _graph_links_out(extra: dict[str, str]) -> GraphLinksOut:
+    """离线演示：给出两条"看得出关系"的连接，并如实标注这是样例。
+
+    选第 1 条和第 3 条是因为演示库里它们都出自不同资料——正好演示
+    「不同来源互相印证」这一类连接长什么样。
+    """
+    count = 0
+    for line in (extra.get("nodes_block") or "").splitlines():
+        if line.strip():
+            count += 1
+    if count < 2:
+        return GraphLinksOut(links=[])
+    links = [
+        GraphLinkOut(
+            left=1,
+            right=2,
+            relation="相互印证",
+            note="离线样例：两条说法指向同一件事",
+            weight=0.6,
+        )
+    ]
+    if count >= 3:
+        links.append(
+            GraphLinkOut(
+                left=1,
+                right=3,
+                relation="补充细节",
+                note="离线样例：一条是另一条的更细版本",
+                weight=0.5,
+            )
+        )
+    return GraphLinksOut(links=links)

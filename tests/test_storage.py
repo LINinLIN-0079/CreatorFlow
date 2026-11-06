@@ -53,7 +53,7 @@ def test_stor01_init_creates_all_tables_and_version(db_path) -> None:
         tables = set(database.table_names(conn))
         version = conn.execute("PRAGMA user_version").fetchone()[0]
     assert tables == set(database.TABLE_NAMES)
-    assert len(tables) == 10
+    assert len(tables) == 12
     assert version == database.SCHEMA_VERSION
     # 幂等：再跑一次不会报错、不会清数据
     assert database.init_db(db_path) == database.SCHEMA_VERSION

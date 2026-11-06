@@ -708,6 +708,87 @@ class Repository:
         return [_export_from_row(row) for row in rows]
 
 
+
+# ── 信息图谱：已人工确认的说法 + 它们之间的连接 ────────────────────────
+    def replace_info_graph(
+        self,
+        project_id: str,
+        nodes: Sequence[dict[str, Any]],
+        edges: Sequence[dict[str, Any]],
+    ) -> tuple[int, int]:
+        """整项目重建图谱：先清空再写。
+
+        为什么整建而不是增量：节点来自 claim 的当前状态（确认/驳回会变），
+        增量更新迟早和图谱对不上；一个项目的图只有几十个点，重建最省心。
+        """
+        now = to_db_time(utcnow())
+        with database.write_tx(self.db_path) as conn:
+            conn.execute("DELETE FROM info_edge WHERE project_id=?", (project_id,))
+            conn.execute("DELETE FROM info_node WHERE project_id=?", (project_id,))
+            for node in nodes:
+                conn.execute(
+                    """INSERT INTO info_node (id, project_id, claim_id, source_id, text, kind,
+                           hit_count, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        node["id"],
+                        project_id,
+                        node.get("claim_id"),
+                        node.get("source_id", ""),
+                        node["text"],
+                        node.get("kind", "factual"),
+                        int(node.get("hit_count", 0)),
+                        now,
+                        now,
+                    ),
+                )
+            for edge in edges:
+                conn.execute(
+                    """INSERT INTO info_edge (id, project_id, from_node, to_node, relation,
+                           weight, origin, note, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (
+                        edge["id"],
+                        project_id,
+                        edge["from_node"],
+                        edge["to_node"],
+                        edge.get("relation", "related"),
+                        float(edge.get("weight", 0.5)),
+                        edge.get("origin", "rule"),
+                        edge.get("note", ""),
+                        now,
+                    ),
+                )
+        return len(nodes), len(edges)
+
+    def list_info_nodes(self, project_id: str) -> list[dict[str, Any]]:
+        with database.read_conn(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM info_node WHERE project_id=? ORDER BY created_at, id",
+                (project_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_info_edges(self, project_id: str) -> list[dict[str, Any]]:
+        with database.read_conn(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM info_edge WHERE project_id=? ORDER BY created_at, id",
+                (project_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def bump_info_hits(self, node_ids: Sequence[str]) -> int:
+        """被查询命中的节点计一次引用——图谱要能看出"哪几条真被人用过"。"""
+        if not node_ids:
+            return 0
+        now = to_db_time(utcnow())
+        with database.write_tx(self.db_path) as conn:
+            conn.executemany(
+                "UPDATE info_node SET hit_count=hit_count+1, updated_at=? WHERE id=?",
+                [(now, node_id) for node_id in node_ids],
+            )
+        return len(node_ids)
+
 # ── 内部：写入 ──────────────────────────────────────────────────────────
 def _insert_content(conn: sqlite3.Connection, draft: ContentDraft) -> None:
     conn.execute(
@@ -992,3 +1073,4 @@ def _export_from_row(row: sqlite3.Row) -> ExportRecord:
         total_claim_count=row["total_claim_count"],
         created_at=_dt(row["created_at"]),
     )
+
