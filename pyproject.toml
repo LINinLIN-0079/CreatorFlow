@@ -1,7 +1,7 @@
 [project]
 name = "creatorflow"
-version = "0.1.0"
-description = "本地可运行的 AI 传播工作台原型：把地方文化 / 文旅 / 文创资料，转成可追溯、可人工确认的传播方案与内容草稿"
+version = "1.0.0"
+description = "把聊天记录 / 邮件 / 会议纪要变成可核对、可导出的信息图谱：导入 → AI 提取 → 人工审核 → 图谱 → 多格式导出"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [

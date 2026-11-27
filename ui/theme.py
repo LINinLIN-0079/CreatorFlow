@@ -494,6 +494,87 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
 .cf-table .tr.cur .st {{ color:var(--cf-oxide-ink); }}
 .cf-table .tr.cur .num {{ color:var(--cf-oxide-ink); font-weight:600; }}
 
+/* 文字版清单：左索引 + 右阅读面板（与设计稿 C 同构） */
+.cf-reader {{
+  display:grid; grid-template-columns:392px minmax(0,1fr); border:1px solid var(--cf-rule);
+  background:var(--cf-paper-lo); margin-top:.3rem;
+}}
+.cf-idx {{ display:flex; flex-direction:column; border-right:1px solid var(--cf-rule);
+  max-height:620px; min-height:280px; }}
+.cf-idx .hd {{ display:flex; align-items:baseline; gap:.5rem; padding:.42rem .65rem;
+  border-bottom:1px solid var(--cf-rule); font-size:10.5px; letter-spacing:.04em;
+  color:var(--cf-muted); }}
+.cf-idx .hd b {{ margin-left:auto; font-family:var(--cf-mono); font-weight:400;
+  font-size:10px; color:var(--cf-muted-2); }}
+.cf-idx .hd .miss {{ font-family:var(--cf-mono); font-size:10px; padding:0 4px;
+  border:1px solid rgba(158,43,27,.5); color:var(--cf-oxide-ink); background:rgba(158,43,27,.07); }}
+.cf-idx ul {{ list-style:none; margin:0; padding:0; overflow:auto; flex:1; }}
+.cf-idx li {{ display:grid; grid-template-columns:28px minmax(0,1fr); column-gap:.5rem;
+  padding:.3rem .65rem .34rem; border-bottom:1px solid var(--cf-rule-soft); }}
+.cf-idx li a {{ display:contents; color:inherit; text-decoration:none; }}
+.cf-idx li:hover .tx {{ text-decoration:underline; text-decoration-thickness:1px;
+  text-decoration-color:rgba(23,20,13,.32); text-underline-offset:2px; }}
+.cf-idx li .no {{ font-family:var(--cf-mono); font-size:10.5px; letter-spacing:.04em;
+  color:var(--cf-muted-2); }}
+.cf-idx li .tx {{ font-size:12.5px; line-height:1.45; color:var(--cf-ink); }}
+.cf-idx li .mt {{ grid-column:2; display:flex; align-items:center; gap:.35rem; margin-top:.16rem;
+  font-size:10px; color:var(--cf-muted-2); }}
+.cf-idx li .mt .dup {{ font-family:var(--cf-mono); font-size:9.5px; color:var(--cf-muted); }}
+.cf-idx li .mt .chip-miss {{ font-size:9.5px; padding:0 3px; border:1px solid rgba(158,43,27,.55);
+  background:var(--cf-paper-hi); color:var(--cf-oxide-ink); }}
+.cf-idx li.miss {{ background:var(--cf-oxide-soft); box-shadow:inset 4px 0 0 rgba(158,43,27,.8); }}
+.cf-idx li.miss .no {{ color:var(--cf-oxide-ink); font-weight:600; }}
+.cf-idx li.miss .mt {{ color:rgba(23,20,13,.78); }}
+.cf-idx li.sel {{ background:var(--cf-paper-hi); box-shadow:inset 3px 0 0 var(--cf-ink); }}
+.cf-idx li.sel .no::before {{ content:"▶"; font-size:6px; vertical-align:2.5px; margin-right:2px; }}
+.cf-idx li.sel .tx {{ font-weight:650; }}
+.cf-idx li.sel .mt .chip-cur {{ font-size:9.5px; padding:0 3px; border:1px solid var(--cf-rule);
+  color:var(--cf-muted); margin-left:auto; }}
+.cf-idx li .mt .chip-hit {{ font-size:9.5px; padding:0 3px; border:1px solid var(--cf-ink);
+  color:var(--cf-ink); font-weight:650; }}
+.cf-idx li.miss.sel {{ background:rgba(158,43,27,.17); }}
+.cf-idx li.miss.sel .mt .chip-miss {{ background:var(--cf-paper-hi); color:var(--cf-oxide-ink);
+  border-color:var(--cf-oxide); font-weight:650; }}
+.cf-pane {{ background:var(--cf-paper-hi); padding:.7rem .95rem 1rem; max-height:620px;
+  overflow:auto; }}
+.cf-pane .top {{ display:flex; align-items:center; gap:.45rem; font-size:12px;
+  color:var(--cf-muted); }}
+.cf-pane .top .sid {{ font-family:var(--cf-mono); font-size:10px; padding:0 4px;
+  border:1px solid var(--cf-oxide); color:var(--cf-oxide-ink); }}
+.cf-pane .top .chip-miss {{ font-size:9.5px; padding:0 3px; border:1px solid var(--cf-oxide);
+  background:var(--cf-oxide-soft); color:var(--cf-oxide-ink); }}
+.cf-pane h2 {{ font-size:19px; line-height:1.55; font-weight:650; color:var(--cf-ink);
+  margin:.45rem 0 .5rem; max-width:34em; letter-spacing:-.005em; }}
+.cf-pane .srcline {{ border-top:1px solid var(--cf-rule-soft); padding-top:.45rem;
+  font-size:12.5px; color:var(--cf-muted); }}
+.cf-pane .srcline b {{ color:var(--cf-ink-2); font-weight:650; }}
+.cf-pane .srcline.miss b {{ color:var(--cf-oxide-ink); }}
+.cf-pane .gap {{ margin:.55rem 0 .1rem; padding:.4rem .6rem; border:1px solid rgba(158,43,27,.5);
+  background:rgba(158,43,27,.055); font-size:12.5px; line-height:1.6; color:var(--cf-ink-2); }}
+.cf-pane .gap .dia {{ color:var(--cf-oxide); font-size:9px; margin-right:.4rem; }}
+.cf-pane .kpi {{ display:inline-flex; margin:.6rem 0 .1rem; border:1px solid var(--cf-rule-soft); }}
+.cf-pane .kpi > div {{ padding:.32rem .6rem; border-right:1px solid var(--cf-rule-soft); }}
+.cf-pane .kpi > div:last-child {{ border-right:0; }}
+.cf-pane .kpi .k {{ font-size:10.5px; color:var(--cf-muted); }}
+.cf-pane .kpi .v {{ font-family:var(--cf-mono); font-size:17px; line-height:1.3; color:var(--cf-ink); }}
+.cf-pane .kpi .v.miss {{ color:var(--cf-oxide-ink); }}
+.cf-pane .kpi .v.zero {{ color:var(--cf-muted-2); }}
+.cf-pane .nb {{ margin-top:.7rem; }}
+.cf-pane .nb .nbh {{ font-size:11.5px; color:var(--cf-muted); }}
+.cf-pane .nb ul {{ list-style:none; margin:.2rem 0 0; padding:0; }}
+.cf-pane .nb li {{ display:flex; align-items:baseline; column-gap:.45rem;
+  padding:.22rem 0; border-bottom:1px solid var(--cf-rule-soft); font-size:12.5px;
+  line-height:1.5; color:var(--cf-ink-2); }}
+.cf-pane .nb li .r {{ flex:0 0 58px; font-size:10.5px; color:var(--cf-muted); }}
+.cf-pane .nb li .r.conf {{ color:var(--cf-oxide-ink); font-weight:650; }}
+.cf-pane .nb li .m {{ flex:0 0 auto; font-family:var(--cf-mono); font-size:9px;
+  letter-spacing:.04em; color:var(--cf-muted); border:1px solid var(--cf-rule-soft); padding:0 2px; }}
+.cf-pane .nb li .nn {{ flex:0 0 30px; font-family:var(--cf-mono); font-size:10.5px;
+  color:var(--cf-muted-2); }}
+.cf-pane .nb li .nn::before {{ content:"→"; margin-right:1px; }}
+.cf-pane .nb li .tx {{ flex:1 1 auto; min-width:0; }}
+.cf-pane .foot {{ margin-top:.6rem; font-size:10.5px; color:var(--cf-muted-2); }}
+
 .cf-chip {{
   font-family:var(--cf-mono); font-size:10px; letter-spacing:.08em; padding:0 4px;
   border:1px solid var(--cf-rule); color:var(--cf-muted); white-space:nowrap;
@@ -531,6 +612,8 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
   display:flex; gap:14px; align-items:baseline; border-top:1px solid var(--cf-rule);
   margin-top:1.6rem; padding-top:.4rem; font-family:var(--cf-mono); font-size:9.5px;
   letter-spacing:.06em; color:var(--cf-muted-2);
+  /* 右下角常驻一只折纸鱼（96×70 固定定位），留出它的位置，避免压住版本号 */
+  padding-right:108px;
 }}
 .cf-foot .r {{ margin-left:auto; }}
 
@@ -696,6 +779,15 @@ div[role="dialog"] {{ animation:cf-pop .18s var(--cf-ease) both; }}
     min-width:45%; border-right:0; border-bottom:1px solid var(--cf-rule-soft);
   }}
   .cf-fields {{ grid-template-columns:1fr; }}
+  /* 清单：手机上单栏，索引先给一小窗，面板往下接 */
+  .cf-reader {{ grid-template-columns:1fr; }}
+  .cf-idx {{ max-height:40vh; min-height:0; border-right:0;
+    border-bottom:1px solid var(--cf-rule); }}
+  .cf-pane {{ max-height:none; padding:.6rem .7rem .9rem; }}
+  .cf-pane h2 {{ font-size:16.5px; }}
+  .cf-pane .kpi {{ display:flex; flex-wrap:wrap; }}
+  .cf-pane .kpi > div {{ min-width:42%; }}
+  .cf-pane .nb li {{ grid-template-columns:52px 26px minmax(0,1fr); }}
 }}
 
 </style>

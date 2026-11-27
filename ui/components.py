@@ -229,7 +229,7 @@ def table(
     head = "".join(f"<span>{esc(h)}</span>" for h in headers)
     out = [f'<div class="tr th cf-line"{_line_attr()}>{head}</div>']
 
-    risk_words = ("待核实", "仍有", "驳回", "失败", "未")
+    risk_words = ("待审核", "驳回", "失败", "未")
     for index, row in enumerate(rows):
         cells = []
         for pos, cell in enumerate(row):
@@ -255,14 +255,14 @@ def table(
 # 全部是纯 HTML：不新增控件，就不会打乱「导出按钮必须是页面第一个 button」
 # 这类按元素顺序断言的测试。
 _GUIDE_STEPS: tuple[tuple[str, str, str], ...] = (
-    ("01", "建项目", "填名字 + 一句背景"),
-    ("02", "加资料", "粘贴正文 / 读图 / 检索"),
-    ("03", "出策略", "② 按资料写第一版"),
+    ("01", "导入消息", "粘贴 / 上传 / 示例"),
+    ("02", "AI 提取", "抽实体与关系"),
+    ("03", "人工审核", "逐条采纳或驳回"),
 )
 
 
 def guide_steps(current: int = 1, done: int = 0) -> None:
-    """首屏三步条。只在「还没有资料」时出现，有资料就消失，不需要关闭按钮。"""
+    """首屏三步条。只在「还没有消息」时出现，有消息就消失，不需要关闭按钮。"""
     cells = []
     for index, (no, title, sub) in enumerate(_GUIDE_STEPS, start=1):
         state = "done" if index <= done else ("on" if index == current else "")
@@ -273,9 +273,9 @@ def guide_steps(current: int = 1, done: int = 0) -> None:
         )
     st.markdown(
         f'<div class="cf-guide cf-line"{_line_attr()}>'
-        f'<div class="hd"><i></i>从这里开始 · 三步能出第一版</div>'
+        f'<div class="hd"><i></i>从这里开始 · 三步能出第一张图谱</div>'
         f'<div class="row">{"".join(cells)}</div>'
-        f'<div class="ft">不用把资料攒满再动手：一条资料也能生成，只是能引用的句子少。</div>'
+        f'<div class="ft">一条消息也能走完；消息越多，图谱越像一张网。</div>'
         f"</div>",
         unsafe_allow_html=True,
     )
@@ -326,7 +326,7 @@ def mark_put(claim_id: str, kind: str) -> None:
 
 
 def take_mark(claim_id: str) -> str:
-    """这条主张刚刚被改过吗？返回 "ok"（确认）/ "no"（驳回）/ ""（没动过）。
+    """这条候选刚刚被审过吗？返回 "ok"（采纳）/ "no"（驳回）/ ""（没动过）。
 
     取走即失效，避免每次 rerun 都重播一遍盖章动画。
     """

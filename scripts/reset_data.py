@@ -1,10 +1,9 @@
-"""清空测试/演示数据（收尾用）。
+"""清空测试/演示数据。
 
-用途：把 `data/creatorflow.db` 里所有项目连同其资料、策略、内容、主张、
-审核记录、导出记录一并删掉，回到"空工作台"状态，交给评审或录屏时从零开始。
+用途：把数据库里的消息、候选、图谱、审核记录、导出记录一并删掉，回到"空工作台"
+状态，交给别人演示或录屏时从零开始。
 
-不删的东西：空表结构、`examples/` 里的三份演示 JSON（那是"可载入的示例"，
-不是占位数据——用户想用时再点「载入」）。默认连 `exports/` 里的历史导出文件一起删，
+不删的东西：空表结构。默认连 `exports/` 里的历史导出文件一起删，
 用 `--keep-exports` 保留。
 
 用法：
@@ -29,16 +28,15 @@ from storage import database  # noqa: E402
 
 # 显式按依赖顺序删，不依赖 PRAGMA foreign_keys 是否被打开。
 DELETE_ORDER = (
+    "candidate_relation",
+    "candidate_entity",
     "validation_issue",
+    "extraction",
+    "graph_edge",
+    "graph_node",
     "review_event",
     "export_record",
-    "claim_source",
-    "claim",
-    "content_draft",
-    "strategy_draft",
-    "prompt_run",
-    "source_document",
-    "project",
+    "message",
 )
 
 
@@ -60,14 +58,14 @@ def wipe(db_path: Path, *, keep_exports: bool, export_dir: Path) -> dict[str, in
         conn.close()
 
     if not keep_exports and export_dir.exists():
-        for path in export_dir.glob("*.md"):
-            path.unlink(missing_ok=True)
-
+        for pattern in ("*.md", "*.json", "*.csv", "*.mmd", "*.html", "*.graphml"):
+            for path in export_dir.glob(pattern):
+                path.unlink(missing_ok=True)
     return deleted
 
 
 def _assert_creatorflow_db(db_path: Path) -> None:
-    """拒绝清理"看起来不是 CreatorFlow"的库（S-10：`--db` 曾经能指向任意文件）。"""
+    """拒绝清理"看起来不是 CreatorFlow"的库（`--db` 不该能指向任意文件）。"""
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
@@ -79,7 +77,7 @@ def _assert_creatorflow_db(db_path: Path) -> None:
             conn.close()
     except sqlite3.DatabaseError as exc:
         raise SystemExit(f"{db_path} 不是可读的 SQLite 数据库（{exc}）；为安全起见不清理。") from exc
-    missing = {"project", "source_document"} - tables
+    missing = {"message", "graph_node"} - tables
     if missing:
         raise SystemExit(
             f"{db_path} 看起来不是 CreatorFlow 的数据库（缺少 {'、'.join(sorted(missing))} 表）；"
@@ -88,10 +86,10 @@ def _assert_creatorflow_db(db_path: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="清空 CreatorFlow 的测试/演示项目数据")
+    parser = argparse.ArgumentParser(description="清空 CreatorFlow 的消息与图谱数据")
     parser.add_argument("--db", default=None, help="数据库路径（默认取配置里的 DB_PATH）")
-    parser.add_argument("--keep-exports", action="store_true", help="保留 exports/ 里的历史导出文件")
-    parser.add_argument("--yes", action="store_true", help="不再逐个确认")
+    parser.add_argument("--keep-exports", action="store_true", help="保留 exports/ 里的导出文件")
+    parser.add_argument("--yes", action="store_true", help="不再确认")
     args = parser.parse_args(argv)
 
     settings = load_settings()
@@ -104,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"数据库：{db_path}")
     print(f"导出目录：{settings.export_dir}（{'保留' if args.keep_exports else '一并清空'}）")
     if not args.yes:
-        answer = input("这会删除所有项目及其资料/内容/审核记录，确认继续？[y/N] ").strip().lower()
+        answer = input("这会删除所有消息、候选、图谱与导出记录，确认继续？[y/N] ").strip().lower()
         if answer not in {"y", "yes"}:
             print("已取消。")
             return 1

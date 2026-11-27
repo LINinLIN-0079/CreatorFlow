@@ -1,287 +1,244 @@
-"""事实与来源校验（01 §7）：纯函数，不碰数据库、不碰网络。
+"""抽取结果的确定性校验（不依赖模型，也不依赖网络）。
 
-这是整个项目最该被单独测的部分，因为它是"引用可追溯"的唯一实现处：
-- 模型给的 `source_id` 先做格式检查，再查项目里到底有没有这条资料；
-- 查不到的不写 `claim_source`（数据库外键也会兜底），但**必须留一条 issue**，
-  并且在 UI/导出里保留原文标记——不能悄悄把用户看到的内容改掉；
-- 状态一律 `needs_review`：来源已关联 ≠ 事实已确认（需求书 §7）。
+这一段是整个工具的"底线"：模型可以漏、可以写得糙，但不能**编**。
+所以四条全是可以用代码判定的：
+
+1. `evidence` 必须能在原文里找到（去掉空白与标点后逐字比对）；
+2. 关系的两端必须能对上一个实体，对不上就丢弃并记一条问题；
+3. 同一段消息里同名实体合并（别名并集），不让一个东西在审核页出现两次；
+4. 空白字段直接丢弃，不拿"未命名"占位。
+
+问题不会被静默吞掉：每一条都写进 `validation_issue`，界面上标黄，
+导出时附在末尾——"我们发现了什么"本身就是给人看的结论。
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from typing import Iterable, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Iterable
 
-from core.enums import ClaimKind, IssueCode, LinkStatus, ReviewStatus
-from core.ids import new_id, utcnow
-from core.llm_io import ClaimOut
-from core.schemas import Claim, ClaimSource, ValidationIssue
+from core.enums import IssueCode, parse_entity_type, parse_relation_type
+from core.llm_io import EntityOut, ExtractOut
 
-SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
-_DEDUPE_STRIP = re.compile(r"[。．.!！?？]+$")
-_WHITESPACE = re.compile(r"\s+")
+# 归一化：去掉空白、标点、括号，统一小写。用于"名称/引文是否同一段字"的判定。
+_NOISE = re.compile(
+    r"[\s\u3000\u200b，。；：、！？,.;:!?\"'“”‘’（）()\[\]【】《》〈〉…—–\-·~～|/\\]+"
+)
+_QUOTE_MIN = 4
 
 
-@dataclass(frozen=True, slots=True)
-class ValidationResult:
-    claims: tuple[Claim, ...]
-    links: tuple[ClaimSource, ...]
-    issues: tuple[ValidationIssue, ...]
-    duplicates_merged: int = 0
+def norm(text: str) -> str:
+    """名称/引文归一化：只去掉排版噪声，不改字。"""
+    return _NOISE.sub("", text or "").lower()
 
-    @property
-    def stats(self) -> dict[str, int]:
-        fact = [c for c in self.claims if c.claim_kind is not ClaimKind.missing_info]
-        with_source = [c for c in fact if c.validated_source_ids]
-        return {
-            "fact_claims": len(fact),
-            "with_valid_source": len(with_source),
-            "without_source": len(fact) - len(with_source),
-            "pending": sum(1 for c in self.claims if c.review_status is ReviewStatus.needs_review),
-            "duplicates_merged": self.duplicates_merged,
+
+def merge_key(name: str) -> str:
+    """图谱合并键：同名（去噪后）视为同一个节点。"""
+    return norm(name)
+
+
+def quote_in_text(quote: str, raw_text: str) -> bool:
+    """引文是否真的出自原文。
+
+    过短的引文（<4 字）几乎必然"出现在任何地方"，不算有效证据；
+    但这类引文不给惩罚——它只是没提供证据，不是造假。
+    """
+    cleaned = norm(quote)
+    if len(cleaned) < _QUOTE_MIN:
+        return False
+    return cleaned in norm(raw_text)
+
+
+@dataclass(frozen=True)
+class Issue:
+    code: IssueCode
+    detail: str
+    source_ref: str = ""
+
+
+@dataclass
+class EntityDraft:
+    name: str
+    etype: str
+    description: str = ""
+    aliases: list[str] = field(default_factory=list)
+    evidence: str = ""
+    confidence: float = 0.6
+
+
+@dataclass
+class RelationDraft:
+    from_name: str
+    to_name: str
+    rtype: str
+    description: str = ""
+    evidence: str = ""
+    confidence: float = 0.6
+
+
+@dataclass(frozen=True)
+class ExtractionDraft:
+    """校验之后的、可以落库的东西。名字仍是名字，id 由服务层分配。"""
+
+    summary: str
+    entities: tuple[EntityDraft, ...]
+    relations: tuple[RelationDraft, ...]
+    issues: tuple[Issue, ...]
+
+
+def _clamp(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+def _merge_duplicate(base: EntityDraft, extra: EntityOut) -> EntityDraft:
+    aliases = list(base.aliases)
+    for alias in list(extra.aliases) + [extra.name]:
+        cleaned = alias.strip()
+        if cleaned and cleaned != base.name and cleaned not in aliases:
+            aliases.append(cleaned)
+    # 描述取更长的那个：通常信息更全；证据同理。
+    description = (
+        base.description if len(base.description) >= len(extra.description) else extra.description.strip()
+    )
+    evidence = base.evidence if len(base.evidence) >= len(extra.evidence) else extra.evidence.strip()
+    return EntityDraft(
+        name=base.name,
+        etype=base.etype,
+        description=description,
+        aliases=aliases,
+        evidence=evidence,
+        confidence=max(base.confidence, _clamp(extra.confidence)),
+    )
+
+
+def validate_extraction(
+    payload: ExtractOut, raw_text: str, *, strict_quotes: bool = False
+) -> ExtractionDraft:
+    """把模型输出收敛成可落库的草稿，并记录所有能用代码判定的问题。
+
+    `strict_quotes=True`（设置页可关）：给了引文但对不上原文的条目**直接丢弃**，
+    只留一条问题记录。默认关，因为没给引文的条目仍值得让人看一眼——
+    严格模式惩罚的是"编引文"，不是"没写引文"。
+    """
+    issues: list[Issue] = []
+    by_key: dict[str, EntityDraft] = {}
+    ordered: list[str] = []
+
+    for item in payload.entities:
+        name = item.name.strip()
+        if not name:
+            issues.append(Issue(IssueCode.empty_model_field, "实体名称为空，已丢弃"))
+            continue
+        evidence = item.evidence.strip()
+        if evidence and not quote_in_text(evidence, raw_text):
+            if strict_quotes:
+                issues.append(
+                    Issue(
+                        IssueCode.quote_not_found,
+                        f"「{name}」的引文未在原文中找到，已按严格模式丢弃",
+                        source_ref=name,
+                    )
+                )
+                continue
+            issues.append(
+                Issue(IssueCode.quote_not_found, f"「{name}」的引文未在原文中找到", source_ref=name)
+            )
+        draft = EntityDraft(
+            name=name,
+            etype=parse_entity_type(item.type).value,
+            description=item.description.strip(),
+            aliases=[a.strip() for a in item.aliases if a.strip()],
+            evidence=evidence,
+            confidence=_clamp(item.confidence),
+        )
+        key = merge_key(name)
+        if key in by_key:
+            by_key[key] = _merge_duplicate(by_key[key], item)
+            issues.append(
+                Issue(IssueCode.duplicate_entity_merged, f"「{name}」重复出现，已合并", source_ref=name)
+            )
+            continue
+        by_key[key] = draft
+        ordered.append(key)
+
+    # 关系的两端允许写别名：模型常常前半段叫全名、后半段叫简称。
+    lookup: dict[str, str] = {}
+    for key, draft in by_key.items():
+        lookup[key] = key
+        for alias in draft.aliases:
+            lookup.setdefault(merge_key(alias), key)
+
+    relations: list[RelationDraft] = []
+    seen_pairs: set[tuple[str, str, str]] = set()
+    for item in payload.relations:
+        left = lookup.get(merge_key(item.source))
+        right = lookup.get(merge_key(item.target))
+        if not left or not right:
+            missing = item.source if not left else item.target
+            issues.append(
+                Issue(
+                    IssueCode.relation_endpoint_missing,
+                    f"关系「{item.source} —{item.type}→ {item.target}」的端点「{missing}」没有对应实体，已丢弃",
+                    source_ref=item.source,
+                )
+            )
+            continue
+        if left == right:
+            issues.append(
+                Issue(IssueCode.relation_endpoint_missing, f"「{item.source}」指向自己，已丢弃")
+            )
+            continue
+        rtype = parse_relation_type(item.type).value
+        triple = (left, right, rtype)
+        if triple in seen_pairs:
+            continue
+        seen_pairs.add(triple)
+        evidence = item.evidence.strip()
+        if evidence and not quote_in_text(evidence, raw_text):
+            if strict_quotes:
+                issues.append(
+                    Issue(
+                        IssueCode.quote_not_found,
+                        f"「{item.source} —{item.type}→ {item.target}」的引文未在原文中找到，已按严格模式丢弃",
+                        source_ref=item.source,
+                    )
+                )
+                continue
+            issues.append(
+                Issue(
+                    IssueCode.quote_not_found,
+                    f"「{item.source} —{item.type}→ {item.target}」的引文未在原文中找到",
+                    source_ref=item.source,
+                )
+            )
+        relations.append(
+            RelationDraft(
+                from_name=by_key[left].name,
+                to_name=by_key[right].name,
+                rtype=rtype,
+                description=item.description.strip(),
+                evidence=evidence,
+                confidence=_clamp(item.confidence),
+            )
+        )
+
+    return ExtractionDraft(
+        summary=payload.summary.strip(),
+        entities=tuple(by_key[key] for key in ordered),
+        relations=tuple(relations),
+        issues=tuple(issues),
+    )
+
+
+def issue_rows(issues: Iterable[Issue], message_id: str) -> list[dict[str, Any]]:
+    """问题 → 可以直接喂给仓储的形状。"""
+    return [
+        {
+            "code": issue.code.value,
+            "detail": issue.detail[:300],
+            "source_ref": issue.source_ref[:60],
+            "message_id": message_id,
         }
-
-
-def normalize_source_ids(raw: Iterable[str]) -> list[str]:
-    """去空白、去重、保序；比较用 casefold，但保留登记时的原样大小写。"""
-    seen: set[str] = set()
-    result: list[str] = []
-    for item in raw:
-        cleaned = str(item).strip()
-        if not cleaned:
-            continue
-        key = cleaned.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        result.append(cleaned)
-    return result
-
-
-def _issue(
-    project_id: str,
-    content_id: str,
-    code: IssueCode,
-    *,
-    claim_id: str | None = None,
-    source_id: str = "",
-    detail: str = "",
-) -> ValidationIssue:
-    return ValidationIssue(
-        id=new_id("issue"),
-        project_id=project_id,
-        content_id=content_id,
-        claim_id=claim_id,
-        code=code,
-        source_id=source_id,
-        detail=detail[:300],
-        created_at=utcnow(),
-    )
-
-
-def validate_source_ids(
-    project_id: str,
-    content_id: str,
-    claims: Sequence[Claim],
-    known_source_ids: Iterable[str],
-) -> tuple[list[Claim], list[ClaimSource], list[ValidationIssue]]:
-    """步骤 1–4：归一化 → 格式 → 存在性 → 关联写入。"""
-    known = {item.casefold(): item for item in known_source_ids}
-    out_claims: list[Claim] = []
-    links: list[ClaimSource] = []
-    issues: list[ValidationIssue] = []
-
-    for claim in claims:
-        candidates = normalize_source_ids(claim.candidate_source_ids)
-        validated: list[str] = []
-        for source_id in candidates:
-            if not SOURCE_ID_RE.match(source_id):
-                issues.append(
-                    _issue(
-                        project_id,
-                        content_id,
-                        IssueCode.source_id_malformed,
-                        claim_id=claim.id,
-                        source_id=source_id[:32],
-                        detail="source_id 只能由字母、数字、下划线、短横线组成",
-                    )
-                )
-                continue
-            canonical = known.get(source_id.casefold())
-            if canonical is None:
-                issues.append(
-                    _issue(
-                        project_id,
-                        content_id,
-                        IssueCode.source_id_not_found,
-                        claim_id=claim.id,
-                        source_id=source_id,
-                        detail="项目资料中不存在该来源，已从关联中移除",
-                    )
-                )
-                continue
-            validated.append(canonical)
-            links.append(
-                ClaimSource(
-                    claim_id=claim.id,
-                    project_id=project_id,
-                    source_id=canonical,
-                    link_status=LinkStatus.validated,
-                    created_at=utcnow(),
-                )
-            )
-
-        if not validated and claim.claim_kind is not ClaimKind.missing_info:
-            issues.append(
-                _issue(
-                    project_id,
-                    content_id,
-                    IssueCode.claim_without_source,
-                    claim_id=claim.id,
-                    detail="该主张没有任何可追溯来源，保持待核实",
-                )
-            )
-
-        updated = claim.model_copy(
-            update={
-                "candidate_source_ids": candidates,
-                "validated_source_ids": validated,
-                "updated_at": utcnow(),
-            }
-        )
-        out_claims.append(updated)
-    return out_claims, links, issues
-
-
-def dedupe_key(text: str) -> str:
-    return _DEDUPE_STRIP.sub("", _WHITESPACE.sub("", text)).casefold()
-
-
-def dedupe_claims(
-    project_id: str,
-    content_id: str,
-    claims: Sequence[Claim],
-    links: Sequence[ClaimSource],
-) -> tuple[list[Claim], list[ClaimSource], list[ValidationIssue], int]:
-    """步骤 5：同一条内容内按去空白/去尾标点后的文本合并，保留 seq 最小者。"""
-    kept: list[Claim] = []
-    index_of: dict[str, int] = {}
-    merged_texts: dict[str, list[str]] = {}
-    removed_ids: set[str] = set()
-
-    for claim in sorted(claims, key=lambda item: item.seq):
-        key = dedupe_key(claim.text)
-        if key in index_of:
-            target = index_of[key]
-            merged = kept[target]
-            extra = [sid for sid in claim.validated_source_ids if sid not in merged.validated_source_ids]
-            kept[target] = merged.model_copy(
-                update={
-                    "candidate_source_ids": list(
-                        dict.fromkeys([*merged.candidate_source_ids, *claim.candidate_source_ids])
-                    ),
-                    "validated_source_ids": [*merged.validated_source_ids, *extra],
-                    "updated_at": utcnow(),
-                }
-            )
-            removed_ids.add(claim.id)
-            merged_texts.setdefault(key, []).append(claim.text)
-            continue
-        index_of[key] = len(kept)
-        kept.append(claim)
-
-    new_links: list[ClaimSource] = []
-    seen: set[tuple[str, str, str]] = set()
-    alias = {}
-    for claim in claims:
-        if claim.id in removed_ids:
-            alias[claim.id] = kept[index_of[dedupe_key(claim.text)]].id
-    for link in links:
-        target_claim = alias.get(link.claim_id, link.claim_id)
-        if target_claim != link.claim_id:
-            link = link.model_copy(update={"claim_id": target_claim})
-        key = (link.claim_id, link.project_id, link.source_id)
-        if key in seen:
-            continue
-        seen.add(key)
-        new_links.append(link)
-
-    issues = [
-        _issue(
-            project_id,
-            content_id,
-            IssueCode.duplicate_claim_merged,
-            claim_id=kept[index_of[key]].id,
-            detail="；".join(texts)[:300],
-        )
-        for key, texts in merged_texts.items()
+        for issue in issues
     ]
-    return kept, new_links, issues, len(removed_ids)
-
-
-def adjudicate_review_status(
-    project_id: str, content_id: str, claims: Sequence[Claim]
-) -> tuple[list[Claim], list[ValidationIssue]]:
-    """步骤 6：状态只由程序定。空白文本 → rejected，其余一律 needs_review。"""
-    out: list[Claim] = []
-    issues: list[ValidationIssue] = []
-    for claim in claims:
-        if not claim.text.strip():
-            out.append(claim.model_copy(update={"review_status": ReviewStatus.rejected, "updated_at": utcnow()}))
-            issues.append(
-                _issue(
-                    project_id,
-                    content_id,
-                    IssueCode.empty_model_field,
-                    claim_id=claim.id,
-                    detail="模型给出的主张文本为空，已标为 rejected",
-                )
-            )
-            continue
-        out.append(claim.model_copy(update={"review_status": ReviewStatus.needs_review, "updated_at": utcnow()}))
-    return out, issues
-
-
-def claims_from_model(
-    project_id: str, content_id: str, outs: Sequence[ClaimOut]
-) -> list[Claim]:
-    """把模型输出转成待校验的 Claim：序列号按出现顺序，状态先占 needs_review。"""
-    now = utcnow()
-    claims: list[Claim] = []
-    for seq, out in enumerate(outs, start=1):
-        claims.append(
-            Claim(
-                id=new_id("claim"),
-                content_id=content_id,
-                seq=seq,
-                text=out.text,
-                evidence_text=out.evidence_text,
-                claim_kind=out.claim_kind,
-                review_status=ReviewStatus.needs_review,
-                candidate_source_ids=normalize_source_ids(out.candidate_source_ids),
-                validated_source_ids=[],
-                created_at=now,
-                updated_at=now,
-            )
-        )
-    return claims
-
-
-def run_validation(
-    project_id: str,
-    content_id: str,
-    outs: Sequence[ClaimOut],
-    known_source_ids: Iterable[str],
-) -> ValidationResult:
-    """把步骤 1–6 串起来；重判同一批主张时也走这一条路径。"""
-    claims = claims_from_model(project_id, content_id, outs)
-    claims, links, issues = validate_source_ids(project_id, content_id, claims, known_source_ids)
-    claims, links, dedupe_issues, merged = dedupe_claims(project_id, content_id, claims, links)
-    claims, status_issues = adjudicate_review_status(project_id, content_id, claims)
-    return ValidationResult(
-        claims=tuple(claims),
-        links=tuple(links),
-        issues=tuple([*issues, *dedupe_issues, *status_issues]),
-        duplicates_merged=merged,
-    )

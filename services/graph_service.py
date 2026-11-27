@@ -1,14 +1,16 @@
-"""信息图谱：把「已人工确认」的说法连成一张网。
+"""信息图谱：把人确认过的东西连成一张网。
 
-设计上的三条硬规则：
+三条硬规则：
 
-1. **只收人确认过的**。待核实与已驳回的说法不进图——图谱是"可以拿去用"的清单，
+1. **只收人采纳的**。待审和被驳回的不进图——图谱是"可以拿去用"的清单，
    不是"模型说过的话"的清单。
-2. **连接分两层**：`rule` 层的连接（同一份资料里的两条）不需要模型，随时可算；
-   `model` 层的连接（同类 / 因果 / 对立 / 补充）必须由模型给出，并标注它给的强度。
-3. **不自动改写事实**。模型只能说"这两条有关系"，不能新增节点、不能改文字。
+2. **整建，不增量**。每次点"更新图谱"都从审核结果重新算一遍（清空再写），
+   这样同一批审核结果永远得到同一张图；不会因为点了两次而重复计数。
+3. **跨消息合并同名实体**。同一个人/机构在三条消息里出现，图上只有一个节点，
+   节点上记着它出现在哪几条消息里——这才是"图谱"相对"列表"的价值。
 
-图谱每次整建，因为节点的来源（claim 的审核状态）随时会变。
+节点/边的 id 由内容哈希派生（`nd_<sha1(key)[:16]>`），所以重建后 id 不变，
+界面上的选中、外部引用都不会因为刷新而失效。
 """
 
 from __future__ import annotations
@@ -18,213 +20,228 @@ import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Iterable, Sequence
-from uuid import uuid4
+from datetime import datetime
+from typing import Iterable, Sequence
 
-from core.enums import ReviewStatus
-from core.ids import new_id
-from core.llm_io import GraphLinksOut
+from core.enums import ENTITY_LABEL, RELATION_LABEL, EntityType, RelationType, ReviewStatus
+from core.ids import utcnow
+from core.schemas import CandidateEntity, CandidateRelation, GraphEdge, GraphNode
+from core.validation import merge_key
 from services.errors import ServiceError
-
-MAX_NODES = 60
-MAX_LINK_PAIRS = 40
-RELATIONS = ("same_source", "related", "supports", "conflicts", "extends")
-# 模型按中文作答（prompt 里就要求它说「说法冲突」），这里统一翻成内部码。
-LABEL_TO_RELATION = {
-    "同一份资料": "same_source",
-    "相关": "related",
-    "相互印证": "supports",
-    "说法冲突": "conflicts",
-    "补充细节": "extends",
-}
-RELATION_LABEL = {
-    "same_source": "同一份资料",
-    "related": "相关",
-    "supports": "相互印证",
-    "conflicts": "说法冲突",
-    "extends": "补充细节",
-}
-
-
-class GraphError(Exception):
-    """图谱相关的中文错误。"""
+from storage.repository import Repository
 
 
 @dataclass(frozen=True)
-class GraphNode:
-    id: str
-    claim_id: str
-    source_id: str
-    text: str
-    kind: str
-    hit_count: int = 0
+class BuildResult:
+    nodes: tuple[GraphNode, ...]
+    edges: tuple[GraphEdge, ...]
+    merged: int
+    messages: int
 
     @property
-    def label(self) -> str:
-        return self.text if len(self.text) <= 24 else f"{self.text[:24]}…"
+    def node_count(self) -> int:
+        return len(self.nodes)
+
+    @property
+    def edge_count(self) -> int:
+        return len(self.edges)
 
 
 @dataclass(frozen=True)
-class GraphEdge:
-    id: str
-    from_node: str
-    to_node: str
-    relation: str
-    weight: float
-    origin: str
-    note: str = ""
+class GraphView:
+    nodes: tuple[GraphNode, ...]
+    edges: tuple[GraphEdge, ...]
 
     @property
-    def label(self) -> str:
-        return RELATION_LABEL.get(self.relation, self.relation)
+    def empty(self) -> bool:
+        return not self.nodes
 
 
-def _short_hash(*parts: str) -> str:
-    digest = hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
-    return digest[:12]
+def _node_id(key: str) -> str:
+    return f"nd_{hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]}"
 
 
-def confirmed_claims(repo, project_id: str) -> list[dict[str, Any]]:
-    """取出这个项目里所有「已人工确认」的主张，按内容版本分组。"""
-    rows: list[dict[str, Any]] = []
-    for content in repo.list_contents(project_id):
-        for claim in repo.claims_for_content(content.id):
-            if claim.review_status is not ReviewStatus.human_confirmed:
-                continue
-            links = repo.claim_links(claim.id)
-            rows.append(
-                {
-                    "claim_id": claim.id,
-                    "content_id": content.id,
-                    "text": claim.text,
-                    "kind": claim.claim_kind.value,
-                    "source_id": links[0].source_id if links else "",
-                }
-            )
-    rows.sort(key=lambda item: item["claim_id"])
-    return rows
+def _edge_id(left: str, right: str, rtype: RelationType) -> str:
+    raw = f"{min(left, right)}|{max(left, right)}|{rtype.value}"
+    return f"eg_{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:16]}"
 
 
-def build_nodes(claims: Sequence[dict[str, Any]], limit: int = MAX_NODES) -> list[GraphNode]:
+def _fold_alias_groups(groups: dict[str, list[CandidateEntity]]) -> dict[str, str]:
+    """同名之外再折一层别名：A 组的别名里有 B 的名字，就把 B 并进 A。
+
+    只做一次闭包（最多 3 轮），不做模糊匹配——把两个不同的东西并成一个，
+    比留下两个重复节点更难发现，也更难改回来。
+    """
+    alias_to_key: dict[str, str] = {}
+    for key, members in groups.items():
+        for member in members:
+            alias_to_key.setdefault(merge_key(member.name), key)
+            for alias in member.aliases:
+                alias_to_key.setdefault(merge_key(alias), key)
+
+    mapping: dict[str, str] = {}
+    for key, members in groups.items():
+        target = key
+        for _ in range(3):
+            candidates = {alias_to_key.get(merge_key(alias), target) for alias in _all_names(members)}
+            candidates.add(target)
+            # 取"代表成员最多"的那个组名，避免小组合并大组时把大组改名。
+            target = max(candidates, key=lambda item: (len(groups.get(item, [])), -len(item)))
+            if target == key:
+                break
+        mapping[key] = target
+    return mapping
+
+
+def _all_names(members: Iterable[CandidateEntity]) -> list[str]:
+    names: list[str] = []
+    for member in members:
+        names.append(member.name)
+        names.extend(member.aliases)
+    return names
+
+
+def _build_nodes(groups: dict[str, list[CandidateEntity]]) -> list[GraphNode]:
+    now = utcnow()
     nodes: list[GraphNode] = []
-    for claim in claims[:limit]:
+    for key, members in groups.items():
+        primary = max(members, key=lambda item: (len(item.description), len(item.name)))
+        aliases: list[str] = []
+        for member in members:
+            for name in [member.name, *member.aliases]:
+                cleaned = name.strip()
+                if cleaned and cleaned != primary.name and cleaned not in aliases:
+                    aliases.append(cleaned)
+        message_ids: list[str] = []
+        for member in members:
+            if member.message_id not in message_ids:
+                message_ids.append(member.message_id)
+        # 类型取"多数票"，平票时取 person > organization > ... 之外的稳定顺序
+        votes: dict[EntityType, int] = defaultdict(int)
+        for member in members:
+            votes[member.etype] += 1
+        etype = max(votes.items(), key=lambda item: (item[1], item[0].value))[0]
+        description = max((member.description for member in members), key=len, default="")
         nodes.append(
             GraphNode(
-                id=f"nd_{_short_hash(claim['claim_id'])}",
-                claim_id=claim["claim_id"],
-                source_id=claim.get("source_id", ""),
-                text=claim["text"],
-                kind=claim.get("kind", "factual"),
+                id=_node_id(key),
+                key=key,
+                name=primary.name,
+                etype=etype,
+                description=description,
+                aliases=aliases[:8],
+                message_ids=message_ids,
+                mention_count=max(1, len(members)),
+                created_at=now,
+                updated_at=now,
             )
         )
+    nodes.sort(key=lambda node: (-node.mention_count, ENTITY_LABEL[node.etype], node.name))
     return nodes
 
 
-def rule_edges(nodes: Sequence[GraphNode]) -> list[GraphEdge]:
-    """规则层：同一份资料里的两条说法连起来（不需要模型，随时可算）。"""
-    by_source: dict[str, list[GraphNode]] = defaultdict(list)
-    for node in nodes:
-        if node.source_id:
-            by_source[node.source_id].append(node)
-
-    edges: list[GraphEdge] = []
-    for source_id, group in by_source.items():
-        for i in range(len(group)):
-            for j in range(i + 1, len(group)):
-                a, b = group[i], group[j]
-                edges.append(
-                    GraphEdge(
-                        id=f"eg_{_short_hash(a.id, b.id, 'same_source')}",
-                        from_node=a.id,
-                        to_node=b.id,
-                        relation="same_source",
-                        weight=0.4,
-                        origin="rule",
-                        note=f"都出自 {source_id}",
-                    )
-                )
-    return edges
-
-
-def _pair_key(a: str, b: str) -> tuple[str, str]:
-    return (a, b) if a <= b else (b, a)
-
-
-def model_edges(
-    nodes: Sequence[GraphNode],
-    pairs: Iterable[dict[str, Any]],
-    limit: int = MAX_LINK_PAIRS,
+def _build_edges(
+    relations: Sequence[CandidateRelation],
+    entity_to_key: dict[str, str],
+    key_to_node: dict[str, GraphNode],
 ) -> list[GraphEdge]:
-    """把模型给的「第 i 条 ↔ 第 j 条」翻成边。下标越界、自连、重复一律丢弃。"""
+    now = utcnow()
+    buckets: dict[tuple[str, str, RelationType], list[CandidateRelation]] = defaultdict(list)
+    for relation in relations:
+        left = entity_to_key.get(relation.from_id)
+        right = entity_to_key.get(relation.to_id)
+        if not left or not right or left == right:
+            continue
+        buckets[(left, right, relation.rtype)].append(relation)
+
     edges: list[GraphEdge] = []
-    seen: set[tuple[str, str]] = set()
-    for item in list(pairs)[:limit]:
-        try:
-            left = int(item["left"])
-            right = int(item["right"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if left == right or not (1 <= left <= len(nodes) and 1 <= right <= len(nodes)):
-            continue
-        relation = str(item.get("relation") or "related")
-        relation = LABEL_TO_RELATION.get(str(relation), str(relation))
-        if relation not in RELATIONS:
-            relation = "related"
-        a, b = nodes[left - 1], nodes[right - 1]
-        key = (min(a.id, b.id), max(a.id, b.id), relation)
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            weight = float(item.get("weight", 0.5))
-        except (TypeError, ValueError):
-            weight = 0.5
-        note = str(item.get("note") or "")[:120]
+    for (left, right, rtype), items in buckets.items():
+        from_node = key_to_node[left]
+        to_node = key_to_node[right]
+        description = max((item.description for item in items), key=len, default="")
+        weight = sum(item.confidence for item in items) / len(items)
         edges.append(
             GraphEdge(
-                id=f"eg_{_short_hash(a.id, b.id, relation)}",
-                from_node=a.id,
-                to_node=b.id,
-                relation=relation,
-                weight=min(1.0, max(0.0, weight)),
-                origin="model",
-                note=note,
+                id=_edge_id(from_node.id, to_node.id, rtype),
+                from_node=from_node.id,
+                to_node=to_node.id,
+                rtype=rtype,
+                description=description,
+                weight=round(min(1.0, max(0.0, weight)), 3),
+                support=len(items),
+                created_at=now,
             )
         )
+    edges.sort(key=lambda edge: (-edge.support, edge.id))
     return edges
 
 
-def merge_edges(*groups: Sequence[GraphEdge]) -> list[GraphEdge]:
-    """合并多层边：同一对节点只留一条——模型给的优先，同源则取权重高的。
+def rebuild(repo: Repository) -> BuildResult:
+    """从"已采纳"的候选重建整张图。幂等：同样的审核结果 → 同样的图。"""
+    entities = repo.approved_entities()
+    relations = repo.approved_relations()
+    if not entities:
+        raise ServiceError("还没有已采纳的实体。先去 ② 人工审核页，把要进图谱的条目确认一遍。")
 
-    不按 relation 再分层，否则一对节点之间会画出两条平行线，图上看着像两条不同的关系。
-    """
-    best: dict[tuple[str, str], GraphEdge] = {}
-    for group in groups:
-        for edge in group:
-            key = (min(edge.from_node, edge.to_node), max(edge.from_node, edge.to_node))
-            current = best.get(key)
-            if current is None:
-                best[key] = edge
-                continue
-            if current.origin == "rule" and edge.origin == "model":
-                best[key] = edge
-            elif current.origin == edge.origin and edge.weight > current.weight:
-                best[key] = edge
-    return list(best.values())
+    groups: dict[str, list[CandidateEntity]] = defaultdict(list)
+    for entity in entities:
+        groups[merge_key(entity.name)].append(entity)
+
+    mapping = _fold_alias_groups(groups)
+    merged_groups: dict[str, list[CandidateEntity]] = defaultdict(list)
+    for key, members in groups.items():
+        merged_groups[mapping[key]].extend(members)
+
+    nodes = _build_nodes(merged_groups)
+    key_to_node = {node.key: node for node in nodes}
+    entity_to_key = {entity.id: mapping[merge_key(entity.name)] for entity in entities}
+    edges = _build_edges(relations, entity_to_key, key_to_node)
+
+    repo.clear_graph()
+    for node in nodes:
+        repo.add_node(node)
+    for edge in edges:
+        repo.add_edge(edge)
+
+    message_ids = {entity.message_id for entity in entities}
+    return BuildResult(
+        nodes=tuple(nodes),
+        edges=tuple(edges),
+        merged=len(entities) - len(nodes),
+        messages=len(message_ids),
+    )
 
 
-# ── 布局：环形 + 两次松弛，纯 Python，确定性（同输入同图） ──────────────
+def load(repo: Repository) -> GraphView:
+    return GraphView(nodes=tuple(repo.list_nodes()), edges=tuple(repo.list_edges()))
+
+
+def stats(repo: Repository) -> dict[str, int]:
+    """图谱的四个读数。`messages` 是**图里真正用到**的来源条数，不是库里的消息总数——
+    这两个数在"部分消息还没审核"时必然不同，混用会让人以为漏导了。"""
+    nodes, edges = repo.graph_counts()
+    used = {message_id for node in repo.list_nodes() for message_id in node.message_ids}
+    approved = repo.review_counts()["entity_approved"]
+    return {"nodes": nodes, "edges": edges, "messages": len(used), "approved": approved}
+
+
+# ── 布局：按类型分簇，纯 Python，确定性（同输入同图）───────────────────
 def layout(
     nodes: Sequence[GraphNode],
     edges: Sequence[GraphEdge],
-    width: float = 720.0,
-    height: float = 460.0,
+    width: float = 960.0,
+    height: float = 620.0,
+    *,
+    cluster: str = "type",
 ) -> dict[str, tuple[float, float]]:
-    """按资料来源分簇排布：同源的点围成一圈，簇与簇摊开在画布上。
+    """分簇排布：同一簇的东西围成一圈，簇与簇摊开在画布上。
 
-    为什么不用力导向：说法一多（30 条以上）边就把所有点吸到中心糊成一团，
-    而"哪几条出自同一份资料"恰恰是这张图最该一眼看出来的结构。
+    两种口径（设置页可切）：
+    - `type`（默认）：按实体类型分簇——一眼看出"这批信息里人/机构/地点各占多少"；
+    - `message`：按来源消息分簇——一眼看出"哪条消息贡献了哪一块"。
+
+    为什么不用力导向：实体一多（30 个以上）边就把所有点吸到中心糊成一团，
+    而"分成几块、各有多少"恰恰是这张图最该一眼看出来的结构。
     """
     count = len(nodes)
     if count == 0:
@@ -233,11 +250,16 @@ def layout(
         return {nodes[0].id: (width / 2, height / 2)}
 
     groups: dict[str, list[GraphNode]] = {}
-    for node in nodes:
-        groups.setdefault(node.source_id or "未挂来源", []).append(node)
-
-    keys = sorted(groups)
-    cols = 2 if len(keys) <= 4 else 3
+    if cluster == "message":
+        for node in nodes:
+            key = node.message_ids[0] if node.message_ids else "未记录来源"
+            groups.setdefault(key, []).append(node)
+        keys = sorted(groups, key=lambda item: (-len(groups[item]), item))
+    else:
+        for node in nodes:
+            groups.setdefault(ENTITY_LABEL[node.etype], []).append(node)
+        keys = sorted(groups, key=lambda item: (-len(groups[item]), item))
+    cols = 2 if len(keys) <= 2 else 3
     rows = max(1, math.ceil(len(keys) / cols))
     cell_w = width / cols
     cell_h = height / rows
@@ -251,53 +273,13 @@ def layout(
         if len(members) == 1:
             positions[members[0].id] = (cx, cy)
             continue
-        ring = min(cell_w, cell_h) * 0.34 + 4.0 * min(len(members), 10)
+        ring = min(cell_w, cell_h) * 0.30 + 5.0 * min(len(members), 12)
         for order, node in enumerate(members):
             angle = (2 * math.pi * order / len(members)) - math.pi / 2
-            positions[node.id] = (
-                cx + ring * math.cos(angle),
-                cy + ring * math.sin(angle),
-            )
+            positions[node.id] = (cx + ring * math.cos(angle), cy + ring * math.sin(angle))
 
-    # 只让模型判定的边参与轻微松弛：同源边本来就是簇内关系，不需要再拉。
-    model_edges_only = [edge for edge in edges if edge.origin == "model"]
-    for _ in range(10):
-        for edge in model_edges_only:
-            a = positions.get(edge.from_node)
-            b = positions.get(edge.to_node)
-            if not a or not b:
-                continue
-            dx, dy = b[0] - a[0], b[1] - a[1]
-            distance = math.hypot(dx, dy) or 1.0
-            pull = 0.006 * (distance - 160.0)
-            ax, ay = a[0] + dx / distance * pull, a[1] + dy / distance * pull
-            bx, by = b[0] - dx / distance * pull, b[1] - dy / distance * pull
-            positions[edge.from_node] = (min(width - 46, max(46, ax)), min(height - 40, max(40, ay)))
-            positions[edge.to_node] = (min(width - 46, max(46, bx)), min(height - 40, max(40, by)))
-    return positions
-
-
-def layout_ring(
-    nodes: Sequence[GraphNode],
-    edges: Sequence[GraphEdge],
-    width: float = 720.0,
-    height: float = 460.0,
-) -> dict[str, tuple[float, float]]:
-    count = len(nodes)
-    if count == 0:
-        return {}
-    if count == 1:
-        return {nodes[0].id: (width / 2, height / 2)}
-
-    cx, cy = width / 2, height / 2
-    radius = min(width, height) * 0.36
-    positions: dict[str, tuple[float, float]] = {}
-    for index, node in enumerate(nodes):
-        angle = (2 * math.pi * index / count) - math.pi / 2
-        positions[node.id] = (cx + radius * math.cos(angle), cy + radius * math.sin(angle))
-
-    # 两次轻量松弛：把相连的点拉近一点，避免连线穿过圆心
-    for _ in range(24):
+    # 轻微松弛：把有边的点拉近一点，避免长线穿过整个画布
+    for _ in range(8):
         for edge in edges:
             a = positions.get(edge.from_node)
             b = positions.get(edge.to_node)
@@ -305,14 +287,15 @@ def layout_ring(
                 continue
             dx, dy = b[0] - a[0], b[1] - a[1]
             distance = math.hypot(dx, dy) or 1.0
-            pull = 0.02 * (distance - 90.0)
+            pull = 0.005 * (distance - 170.0)
             ax, ay = a[0] + dx / distance * pull, a[1] + dy / distance * pull
             bx, by = b[0] - dx / distance * pull, b[1] - dy / distance * pull
-            positions[edge.from_node] = (min(width - 40, max(40, ax)), min(height - 30, max(30, ay)))
-            positions[edge.to_node] = (min(width - 40, max(40, bx)), min(height - 30, max(30, by)))
+            positions[edge.from_node] = (min(width - 60, max(60, ax)), min(height - 50, max(50, ay)))
+            positions[edge.to_node] = (min(width - 60, max(60, bx)), min(height - 50, max(50, by)))
     return positions
 
 
+# ── 查询 ────────────────────────────────────────────────────────────────
 _TOKEN = re.compile(r"[0-9]+(?:\.[0-9]+)?|[A-Za-z]+|[\u4e00-\u9fff]")
 
 
@@ -320,17 +303,11 @@ def _tokens(text: str) -> set[str]:
     return set(_TOKEN.findall(text.lower()))
 
 
-def search(
-    nodes: Sequence[GraphNode],
-    query: str,
-    *,
-    edges: Sequence[GraphEdge] = (),
-    limit: int = 8,
-) -> list[GraphNode]:
-    """按关键词找节点：先按覆盖度排序，同分时把"引用过的"排前面。
+def search(nodes: Sequence[GraphNode], query: str, *, limit: int = 12) -> list[GraphNode]:
+    """按关键词找节点：先按覆盖度排序，同分时把提及次数多的排前面。
 
     没有向量模型可用时，这是最诚实的做法——它不会假装懂语义，
-    但它能把"这句话里出现过这个词"这件事说准。
+    但它能把"这个名字里出现过这些字"这件事说准。
     """
     query = query.strip()
     if not query:
@@ -341,128 +318,72 @@ def search(
 
     scored: list[tuple[float, int, GraphNode]] = []
     for node in nodes:
-        hit = wanted & _tokens(node.text)
+        haystack = " ".join([node.name, *node.aliases, node.description])
+        hit = wanted & _tokens(haystack)
         if not hit:
             continue
         score = len(hit) / len(wanted)
-        scored.append((score, node.hit_count, node))
-    scored.sort(key=lambda item: (-item[0], -item[1], item[2].id))
+        if wanted <= _tokens(node.name):
+            score += 0.5  # 名字直接命中优先于只命中说明
+        scored.append((score, node.mention_count, node))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2].name))
     return [node for _, _, node in scored[:limit]]
 
 
-def neighbours(node_id: str, edges: Sequence[GraphEdge]) -> list[tuple[str, GraphEdge]]:
-    out: list[tuple[str, GraphEdge]] = []
+def neighbours(
+    node_id: str, edges: Sequence[GraphEdge]
+) -> list[tuple[str, GraphEdge, str]]:
+    """返回 (邻居节点 id, 边, 方向)。方向 "out" / "in"，界面上箭头要分得清。"""
+    out: list[tuple[str, GraphEdge, str]] = []
     for edge in edges:
         if edge.from_node == node_id:
-            out.append((edge.to_node, edge))
+            out.append((edge.to_node, edge, "out"))
         elif edge.to_node == node_id:
-            out.append((edge.from_node, edge))
+            out.append((edge.from_node, edge, "in"))
     return out
 
 
-def to_rows(nodes: Sequence[dict[str, Any]], edges: Sequence[dict[str, Any]]) -> tuple[list[dict], list[dict]]:
-    """仓储层存的是 dict（SQLite 行）；这里把 dataclass 列表转成可写入的形状。"""
-    node_rows = [
-        {
-            "id": node.id,
-            "claim_id": node.claim_id,
-            "source_id": node.source_id,
-            "text": node.text,
-            "kind": node.kind,
-            "hit_count": node.hit_count,
-        }
-        for node in nodes
-    ]
-    edge_rows = [
-        {
-            "id": edge.id,
-            "from_node": edge.from_node,
-            "to_node": edge.to_node,
-            "relation": edge.relation,
-            "weight": edge.weight,
-            "origin": edge.origin,
-            "note": edge.note,
-        }
-        for edge in edges
-    ]
-    return node_rows, edge_rows
+def edge_label(edge: GraphEdge) -> str:
+    return RELATION_LABEL.get(edge.rtype, edge.rtype.value)
 
 
-def from_rows(
-    node_rows: Sequence[dict[str, Any]], edge_rows: Sequence[dict[str, Any]]
-) -> tuple[list[GraphNode], list[GraphEdge]]:
-    nodes = [
-        GraphNode(
-            id=row["id"],
-            claim_id=row.get("claim_id") or "",
-            source_id=row.get("source_id") or "",
-            text=row["text"],
-            kind=row.get("kind") or "factual",
-            hit_count=int(row.get("hit_count") or 0),
+def node_evidence(repo: Repository, node: GraphNode) -> list[dict[str, str]]:
+    """这个节点在哪些消息里、以什么原话被提到（只取已采纳的候选）。"""
+    from core.validation import merge_key as key_of
+
+    names = {node.key, *(key_of(alias) for alias in node.aliases)}
+    messages = {message.id: message for message in repo.list_messages()}
+    rows: list[dict[str, str]] = []
+    for entity in repo.approved_entities():
+        if key_of(entity.name) not in names:
+            continue
+        message = messages.get(entity.message_id)
+        rows.append(
+            {
+                "message": message.title if message else "（消息已删除）",
+                "name": entity.name,
+                "evidence": entity.evidence or "（模型未给引文）",
+                "description": entity.description,
+                "edited": "是" if entity.edited else "",
+            }
         )
-        for row in node_rows
-    ]
-    edges = [
-        GraphEdge(
-            id=row["id"],
-            from_node=row["from_node"],
-            to_node=row["to_node"],
-            relation=row["relation"],
-            weight=float(row["weight"]),
-            origin=row["origin"],
-            note=row.get("note") or "",
-        )
-        for row in edge_rows
-    ]
-    return nodes, edges
-
-# ── 让模型给「已确认说法」找连接 ────────────────────────────────────────
-MODULE_LINKS = "graph_links"
+    return rows
 
 
-@dataclass(frozen=True)
-class LinkResult:
-    edges: list[GraphEdge]
-    attempts: int
-    elapsed_ms: int
-    note: str = ""
+def remove_node(repo: Repository, node_id: str) -> None:
+    node = repo.get_node(node_id)
+    if node is None:
+        raise ServiceError("这个节点已经不在图里了，刷新看看。")
+    repo.delete_node(node_id)
 
 
-def suggest_links(
-    *,
-    project,
-    nodes: Sequence[GraphNode],
-    llm,
-    limit: int = MAX_LINK_PAIRS,
-) -> LinkResult:
-    """把已确认的节点交给模型，让它说有哪几条彼此相关。
+def remove_edge(repo: Repository, edge_id: str) -> None:
+    repo.delete_edge(edge_id)
 
-    节点是**人确认过的**文本，模型只回答"第 i 条和第 j 条是什么关系"，
-    所以这里不做任何文本改写检查——它根本没有改写的权限。
-    """
-    if len(nodes) < 2:
-        raise GraphError("至少要有两条已人工确认的说法，才谈得上连接。")
 
-    lines = []
-    for index, node in enumerate(nodes, 1):
-        origin = node.source_id or "未挂来源"
-        lines.append(f"{index}. {node.text}｜{origin}")
-    block = "\n".join(lines)
+def moment() -> str:
+    return _fmt(utcnow())
 
-    try:
-        run = llm.generate_json(
-            MODULE_LINKS,
-            out_model=GraphLinksOut,
-            project=project,
-            sources=(),
-            idempotency_key=f"graph-links-{uuid4().hex[:12]}",
-            extra={"nodes_block": block},
-        )
-    except ServiceError as exc:
-        raise GraphError(f"模型没能给出连接（{exc}），可以再点一次。") from exc
 
-    payload = run.data
-    pairs = [item.model_dump() for item in payload.links]  # type: ignore[attr-defined]
-    edges = model_edges(nodes, pairs, limit=limit)
-    note = "" if edges else "模型认为这些说法之间没有值得标出的连接。"
-    return LinkResult(edges=edges, attempts=len(run.attempts), elapsed_ms=run.elapsed_ms, note=note)
+def _fmt(value: datetime) -> str:
+    return value.astimezone().strftime("%Y-%m-%d %H:%M")

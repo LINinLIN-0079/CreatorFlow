@@ -1,11 +1,12 @@
-"""统一枚举：全项目**唯一**的取值口径。
+"""全项目唯一的取值口径。
 
-规则（`docs/plan/05-decisions.md` §2 F2、F7）：
-枚举名与取值自始至终不得改动，也不得新增取值。SQLite 的 CHECK 白名单与本文件
-必须逐字一致——两边任何一处改动都要同步，`tests/test_storage.py` 会交叉核对。
+重构后的域只有一件事：**把一段消息变成可核对的结构化信息，再连成图谱**。
+因此这里的枚举也只剩四类东西——实体类型、关系类型、审核状态、导出格式。
 
-相对 `01 §8` 的 14 类 LLM 错误，单人版按 `06 §4.2` 收敛为 **8 类**；
-被砍掉的那几类由 `classify_llm_error()` 映射到最近的一类，不丢信息。
+规矩：
+- 枚举名与取值一旦落库就不再改；SQLite 的 CHECK 白名单与本文件逐字一致
+  （`tests/test_storage.py` 会交叉核对）。
+- 中文标签只用于显示与提示词，**不落库**；落库的永远是英文码。
 """
 
 from __future__ import annotations
@@ -13,50 +14,164 @@ from __future__ import annotations
 from enum import StrEnum
 
 
-class ProjectType(StrEnum):
-    """场景类型：只影响提示词里的领域提示，不改变流程（三示例共用一套引擎）。"""
+# ── 消息 ────────────────────────────────────────────────────────────────
+class Channel(StrEnum):
+    """消息怎么进来的。只影响界面上的小标签，不改变后续任何一步。"""
 
-    intangible_heritage = "intangible_heritage"
-    local_tourism = "local_tourism"
-    cultural_product = "cultural_product"
+    paste = "paste"      # 粘贴一段文字
+    file = "file"        # 上传 .txt / .md / .json / .csv
+    batch = "batch"      # 一次粘贴多行，每行一条
+    demo = "demo"        # 内置示例（界面会明确标"演示"）
+    manual = "manual"    # 手工新建（预留）
+
+
+class MessageStatus(StrEnum):
+    imported = "imported"    # 已导入，未提取
+    extracted = "extracted"  # 已提取，待人工审核
+    reviewed = "reviewed"    # 审核完成（无论采纳多少条）
+
+
+# ── 实体与关系 ──────────────────────────────────────────────────────────
+class EntityType(StrEnum):
+    person = "person"
+    organization = "organization"
+    place = "place"
+    event = "event"
+    concept = "concept"
+    object = "object"
+    time = "time"
+    quantity = "quantity"
     other = "other"
 
 
-class ContentType(StrEnum):
-    short_video_script = "short_video_script"
-    social_post = "social_post"
-    # 短视频的配套口播文案：一段一段能直接念的稿子，跟分镜一一对应。
-    # 单列一类而不是塞进脚本里，是为了让它自己走一遍来源校验与人工审核。
-    video_copy = "video_copy"
+class RelationType(StrEnum):
+    part_of = "part_of"
+    participates = "participates"
+    located_in = "located_in"
+    owns = "owns"
+    influences = "influences"
+    causes = "causes"
+    related = "related"
+    opposes = "opposes"
 
 
+ENTITY_LABEL: dict[EntityType, str] = {
+    EntityType.person: "人物",
+    EntityType.organization: "组织",
+    EntityType.place: "地点",
+    EntityType.event: "事件",
+    EntityType.concept: "概念",
+    EntityType.object: "物品",
+    EntityType.time: "时间",
+    EntityType.quantity: "数量",
+    EntityType.other: "其他",
+}
+
+RELATION_LABEL: dict[RelationType, str] = {
+    RelationType.part_of: "属于",
+    RelationType.participates: "参与",
+    RelationType.located_in: "位于",
+    RelationType.owns: "拥有",
+    RelationType.influences: "影响",
+    RelationType.causes: "导致",
+    RelationType.related: "相关",
+    RelationType.opposes: "对立",
+}
+
+# 模型更愿意照着中文抄，所以提示词里给的是中文标签，落库前在这里翻回码。
+LABEL_TO_ENTITY: dict[str, EntityType] = {v: k for k, v in ENTITY_LABEL.items()}
+LABEL_TO_RELATION: dict[str, RelationType] = {v: k for k, v in RELATION_LABEL.items()}
+
+# 模型常见同义词（写 "人" 而不是 "人物"）。归一化只做这一层，不做语义猜测。
+ENTITY_ALIASES: dict[str, EntityType] = {
+    "人": EntityType.person,
+    "人名": EntityType.person,
+    "机构": EntityType.organization,
+    "公司": EntityType.organization,
+    "单位": EntityType.organization,
+    "地点": EntityType.place,
+    "地名": EntityType.place,
+    "位置": EntityType.place,
+    "活动": EntityType.event,
+    "概念": EntityType.concept,
+    "术语": EntityType.concept,
+    "物品": EntityType.object,
+    "产品": EntityType.object,
+    "时间": EntityType.time,
+    "日期": EntityType.time,
+    "数字": EntityType.quantity,
+    "数量": EntityType.quantity,
+    "其他": EntityType.other,
+}
+
+RELATION_ALIASES: dict[str, RelationType] = {
+    "属于": RelationType.part_of,
+    "隶属": RelationType.part_of,
+    "参与": RelationType.participates,
+    "参加": RelationType.participates,
+    "位于": RelationType.located_in,
+    "在": RelationType.located_in,
+    "拥有": RelationType.owns,
+    "持有": RelationType.owns,
+    "影响": RelationType.influences,
+    "作用于": RelationType.influences,
+    "导致": RelationType.causes,
+    "引起": RelationType.causes,
+    "相关": RelationType.related,
+    "关联": RelationType.related,
+    "对立": RelationType.opposes,
+    "冲突": RelationType.opposes,
+}
+
+
+def parse_entity_type(raw: str) -> EntityType:
+    """把模型写的中文/英文类型收敛到枚举；认不出来一律 other，不丢实体。"""
+    text = (raw or "").strip()
+    if not text:
+        return EntityType.other
+    lowered = text.lower()
+    for item in EntityType:
+        if item.value == lowered:
+            return item
+    return LABEL_TO_ENTITY.get(text) or ENTITY_ALIASES.get(text) or EntityType.other
+
+
+def parse_relation_type(raw: str) -> RelationType:
+    text = (raw or "").strip()
+    if not text:
+        return RelationType.related
+    lowered = text.lower()
+    for item in RelationType:
+        if item.value == lowered:
+            return item
+    return LABEL_TO_RELATION.get(text) or RELATION_ALIASES.get(text) or RelationType.related
+
+
+# ── 审核 ────────────────────────────────────────────────────────────────
 class ReviewStatus(StrEnum):
-    """三值，不可加值。`human_confirmed` 只能由人产生（见 review_service）。"""
+    """三值，不可加值。`approved` 只能由人产生（模型契约里根本没这个字段）。"""
 
     needs_review = "needs_review"
-    human_confirmed = "human_confirmed"
+    approved = "approved"
     rejected = "rejected"
 
 
-class ClaimKind(StrEnum):
-    factual = "factual"          # 事实性主张：必须有来源
-    inference = "inference"      # 推断：可以没有来源，但必须被标出来
-    missing_info = "missing_info"  # 资料不足、需要补的项
-
-
 class TargetType(StrEnum):
-    project = "project"
-    source = "source"
-    strategy = "strategy"
-    content = "content"
-    claim = "claim"
+    message = "message"
+    entity = "entity"
+    relation = "relation"
+    node = "node"
+    edge = "edge"
     export = "export"
 
 
 class EventAction(StrEnum):
-    generated = "generated"
+    imported = "imported"
+    extracted = "extracted"
     edited = "edited"
-    marked_reviewed = "marked_reviewed"
+    approved = "approved"
+    rejected = "rejected"
+    merged = "merged"
     exported = "exported"
 
 
@@ -67,30 +182,42 @@ class ActorType(StrEnum):
 
 
 class Stage(StrEnum):
-    strategy = "strategy"
-    content = "content"
-    claim_check = "claim_check"
+    extract = "extract"
+    review = "review"
+    graph = "graph"
+    export = "export"
 
 
-class SourceType(StrEnum):
-    user_provided = "user_provided"
-    # 由视觉模型从图片里转录出来的资料；内容需要人工核对后再引用。
-    image_analysis = "image_analysis"
-    # 联网检索后由人勾选入库的候选资料；正文里带出处链接。
-    web_search = "web_search"
-    other = "other"
-
-
-class LinkStatus(StrEnum):
-    candidate = "candidate"
-    validated = "validated"
-
-
+# ── 导出 ────────────────────────────────────────────────────────────────
 class ExportFormat(StrEnum):
     markdown = "markdown"
-    docx = "docx"
+    json = "json"
+    csv = "csv"
+    mermaid = "mermaid"
+    html = "html"
+    graphml = "graphml"
 
 
+EXPORT_LABEL: dict[ExportFormat, str] = {
+    ExportFormat.markdown: "Markdown（人读报告）",
+    ExportFormat.json: "JSON（结构化数据）",
+    ExportFormat.csv: "CSV（表格，可用 Excel 打开）",
+    ExportFormat.mermaid: "Mermaid（可贴进文档的图）",
+    ExportFormat.html: "HTML（单文件交互图谱）",
+    ExportFormat.graphml: "GraphML（Gephi / yEd 可读）",
+}
+
+EXPORT_SUFFIX: dict[ExportFormat, str] = {
+    ExportFormat.markdown: ".md",
+    ExportFormat.json: ".json",
+    ExportFormat.csv: ".csv",
+    ExportFormat.mermaid: ".mmd",
+    ExportFormat.html: ".html",
+    ExportFormat.graphml: ".graphml",
+}
+
+
+# ── 模型错误 ────────────────────────────────────────────────────────────
 class LlmMode(StrEnum):
     live = "live"
     mock = "mock"
@@ -100,17 +227,15 @@ class LlmMode(StrEnum):
 class IssueCode(StrEnum):
     """程序发现的校验问题。**不能**用"静默丢弃"代替记录。"""
 
-    source_id_not_found = "source_id_not_found"
-    source_id_malformed = "source_id_malformed"
-    duplicate_claim_merged = "duplicate_claim_merged"
+    quote_not_found = "quote_not_found"
+    relation_endpoint_missing = "relation_endpoint_missing"
+    duplicate_entity_merged = "duplicate_entity_merged"
     model_emitted_review_status = "model_emitted_review_status"
-    claim_without_source = "claim_without_source"
     empty_model_field = "empty_model_field"
-    missing_information_detected = "missing_information_detected"
 
 
 class LlmErrorClass(StrEnum):
-    """8 类（单人版）。UI 提示与重试策略都按这个分派。"""
+    """8 类。UI 提示与重试策略都按这个分派。"""
 
     CONFIG_MISSING = "CONFIG_MISSING"
     AUTH = "AUTH"
@@ -130,7 +255,7 @@ RETRYABLE_ERRORS = frozenset(
 ERROR_HINTS_ZH: dict[LlmErrorClass, str] = {
     LlmErrorClass.CONFIG_MISSING: "未配置模型密钥，已切换离线演示模式",
     LlmErrorClass.AUTH: "密钥无效或无权限，请检查 CREATORFLOW_LLM_API_KEY",
-    LlmErrorClass.TIMEOUT: "模型响应超时，可重试或缩短资料",
+    LlmErrorClass.TIMEOUT: "模型响应超时，可重试或缩短消息",
     LlmErrorClass.RATE_LIMIT: "调用过于频繁，正在重试",
     LlmErrorClass.INVALID_JSON: "模型输出不是合法 JSON，正在尝试修复",
     LlmErrorClass.SCHEMA_MISMATCH: "模型输出结构不符合要求，正在尝试修复",
@@ -138,7 +263,6 @@ ERROR_HINTS_ZH: dict[LlmErrorClass, str] = {
     LlmErrorClass.UNKNOWN: "未知错误，已记录日志",
 }
 
-# 01 §8 的 14 类 → 本文件 8 类；保留映射便于日志里仍能看到细粒度原因
 _LEGACY_MAP: dict[str, LlmErrorClass] = {
     "CONFIG_MISSING": LlmErrorClass.CONFIG_MISSING,
     "AUTH": LlmErrorClass.AUTH,
@@ -147,7 +271,6 @@ _LEGACY_MAP: dict[str, LlmErrorClass] = {
     "EMPTY_RESPONSE": LlmErrorClass.EMPTY_RESPONSE,
     "INVALID_JSON": LlmErrorClass.INVALID_JSON,
     "SCHEMA_MISMATCH": LlmErrorClass.SCHEMA_MISMATCH,
-    # 以下 6 类在单人版里并入最近的类别
     "NETWORK": LlmErrorClass.TIMEOUT,
     "SERVER_ERROR": LlmErrorClass.UNKNOWN,
     "INVALID_REQUEST": LlmErrorClass.UNKNOWN,

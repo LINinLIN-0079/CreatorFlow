@@ -1,51 +1,62 @@
-"""测试共用夹具。
+"""pytest 公共夹具：一个临时库、一套指向临时目录的配置。
 
-原则：测试里**绝不**读真实 `.env`、绝不联网、绝不写仓库内的 data/logs。
-一律用 `load_settings(dotenv="")` + tmp_path 覆盖路径。
+刻意不用 `CREATORFLOW_DB_PATH` 之外的全局改动：测试之间必须互不影响，
+否则"跑全部通过、单跑失败"这种事故就会从这里长出来。
 """
 
 from __future__ import annotations
 
-import os
+import dataclasses
+import sys
+from pathlib import Path
 
 import pytest
 
-from config.settings import load_settings
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-ENV_PREFIX = "CREATORFLOW_"
-
-
-@pytest.fixture()
-def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
-    """清空所有 CREATORFLOW_* 环境变量，保证用例之间互不污染。"""
-    for name in [n for n in os.environ if n.startswith(ENV_PREFIX)]:
-        monkeypatch.delenv(name, raising=False)
-    return monkeypatch
+from config.settings import load_settings  # noqa: E402
+from core.enums import Channel  # noqa: E402
+from services.ingest_service import Draft, import_messages  # noqa: E402
+from storage.repository import Repository  # noqa: E402
 
 
 @pytest.fixture()
-def settings(clean_env: pytest.MonkeyPatch, tmp_path):
-    """一套完整可用的配置，所有路径都落在 tmp_path。"""
-    clean_env.setenv("CREATORFLOW_DB_PATH", str(tmp_path / "data" / "test.db"))
-    clean_env.setenv("CREATORFLOW_EXPORT_DIR", str(tmp_path / "exports"))
-    clean_env.setenv("CREATORFLOW_LOG_DIR", str(tmp_path / "logs"))
-    return load_settings(dotenv="")
+def settings(tmp_path):
+    """真实配置 + 全部路径改到 tmp：读配置的逻辑照跑，落盘只落在临时目录。"""
+    base = load_settings(dotenv="")
+    return dataclasses.replace(
+        base,
+        db_path=tmp_path / "test.db",
+        export_dir=tmp_path / "exports",
+        log_dir=tmp_path / "logs",
+        upload_dir=tmp_path / "uploads",
+        cassette_dir=tmp_path / "cassettes",
+    )
 
 
 @pytest.fixture()
 def repo(settings):
-    """建好表、指向 tmp_path 的 Repository。"""
-    from storage.repository import Repository
-
     repository = Repository(settings.db_path)
     repository.init()
     return repository
 
 
 @pytest.fixture()
-def db_path(settings):
-    """裸库路径，供需要绕过仓库直写 SQL 的用例使用。"""
-    from storage import database
+def llm(settings):
+    from services.llm_factory import build_llm
 
-    database.init_db(settings.db_path)
-    return settings.db_path
+    return build_llm(settings)
+
+
+@pytest.fixture()
+def sample_message(repo):
+    text = (
+        "云水镇文旅项目推进会（2026年4月12日）\n"
+        "青禾文旅发展有限公司提出「慢行环线」方案，起点在云水镇码头。\n"
+        "林岚老师说，云水镇老街全长3.2公里，沿街有47处清末民居。"
+    )
+    return import_messages(
+        repo, [Draft(text=text, title="推进会纪要", sender="项目组", channel=Channel.demo)]
+    )[0]

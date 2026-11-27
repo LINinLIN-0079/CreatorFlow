@@ -20,7 +20,7 @@ Streamlit 自带的 `index.html` 写着 `<html lang="en">`，Edge/Chrome 因此�
 
 from __future__ import annotations
 
-import streamlit.components.v1 as components
+from ui import embed
 
 _HINT = """
 <script>
@@ -254,7 +254,7 @@ def apply_language_hints() -> None:
 
     每次 rerun 都会插一次，但脚本是幂等的（已有 meta 就不再追加）。
     """
-    components.html(_HINT, height=0, scrolling=False)
+    embed.push_script(_HINT)
 
 
 def apply_live_motion(mood: str = "idle") -> None:
@@ -269,4 +269,4 @@ def apply_live_motion(mood: str = "idle") -> None:
     import json
 
     payload = _SHIM.replace("__ENGINE__", json.dumps(_ENGINE)).replace("__MOOD__", mood)
-    components.html(payload, height=0, scrolling=False)
+    embed.push_script(payload)

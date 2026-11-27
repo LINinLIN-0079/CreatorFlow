@@ -14,7 +14,7 @@ import hashlib
 import json
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -22,17 +22,24 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from config.logging_conf import get_logger, redact
+from config.providers import (
+    ProviderProfile,
+    auth_headers,
+    detect_provider,
+    get_provider,
+    normalize_base_url,
+    parse_extra_headers,
+    profile_of,
+)
 from config.settings import Settings
 from core.enums import (
-    ContentType,
     LlmErrorClass,
-    ProjectType,
     RETRYABLE_ERRORS,
     Stage,
 )
-from core.prompts import DEFAULT_REGISTRY, Message, PromptRegistry
-from core.schemas import Project, SourceDocument, StrategyDraft
+from core.prompts import DEFAULT_REGISTRY, STAGE_BY_MODULE, Message, PromptRegistry
 from services import mock_llm, net_audit
+from services.compat import AdaptAction, diagnose_error, error_class, extract_message
 
 log = get_logger(__name__)
 
@@ -42,6 +49,10 @@ MAX_TRANSIENT_RETRIES = 2  # 网络超时 / 限流 / 空响应：有限重试 + 
 # 截断时最多自动放宽两次上限：2000 → 4000 → 8000
 MAX_TRUNCATION_ESCALATIONS = 2
 MAX_TOKENS_CEILING = 8000
+# 参数适配：一次调用内最多为"服务商不认这个参数"改几轮请求。
+# 3 轮足够覆盖 json_schema→json_object→不发、temperature→不发、max_tokens 减半→不发
+# 这条链；再多就是在替一个根本用不了的配置瞎试。
+MAX_PARAM_ADAPTATIONS = 3
 
 # 失败分类（决定"谁来修"）：
 #   FORMAT_ERRORS      —— 模型自己能改：JSON 不合法、字段/形状不符、内容不达标
@@ -149,6 +160,9 @@ class _CallResult:
     # 服务端明确说"被 max_tokens 截断"时置真：这类失败重问同一句没用，
     # 得先把上限调大（12 镜分镜脚本很容易超过 2000 token）。
     truncated: bool = False
+    # 正文取自 reasoning_content（推理模型只给思考、不给 content）。
+    # 不是错误，但值得记一笔：说明这个模型的输出习惯与 `response_format` 不吻合。
+    used_reasoning: bool = False
 
 
 class _BackendError(Exception):
@@ -181,26 +195,7 @@ def _parse_base_url(url: str) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.host)
 
 
-_STAGE_BY_MODULE: dict[str, Stage] = {
-    "strategy": Stage.strategy,
-    "video_script": Stage.content,
-    "social_post": Stage.content,
-    "video_copy": Stage.content,
-    "claim_repair": Stage.claim_check,
-    "claim_sources": Stage.claim_check,
-    # 编辑保存后从正文重新抽主张：仍属于"核对"阶段，不是内容生成。
-    "claim_extract": Stage.claim_check,
-    # 检索研究属于"用模型加工外部资料"，归到 content 阶段（prompt_run.stage 的 CHECK 只有三值）
-    "research_plan": Stage.content,
-    "research_summary": Stage.content,
-    # 把"普通搜索的标题+摘要"整理成资料：同样是用模型加工外部资料，不是生成正文。
-    "search_digest": Stage.content,
-    # 资料 → 事实卡 / 缺口清单：都是"读懂资料"，不是生成正文。
-    "fact_cards": Stage.content,
-    "fact_gaps": Stage.content,
-    # 已确认说法 → 连接：也是'读懂'，不是生成正文。
-    "graph_links": Stage.content,
-}
+_STAGE_BY_MODULE: dict[str, Stage] = {module: Stage(stage) for module, stage in STAGE_BY_MODULE.items()}
 
 
 _SCHEMA_KEEP = {
@@ -273,6 +268,77 @@ def _apply_no_think(messages: list[Message]) -> list[Message]:
             return patched
     return patched
 
+
+# 通义 / 混元 / DeepSeek 都要求"用了 json_object，提示词里就必须出现 json 字样"，
+# 否则 400。这条提示只在确实缺关键词时才追加（幂等），不会污染本来就合规的提示词。
+_JSON_KEYWORD_HINT = (
+    "【输出格式】本次回复必须是 JSON：只输出一个 JSON 对象，"
+    "不要解释文字、不要 Markdown 代码块。"
+)
+
+
+def _apply_json_keyword(messages: list[Message]) -> list[Message]:
+    """确保 messages 里至少有一处出现「json」字样。
+
+    优先加在 system（那是格式约束该待的地方，权重高）；没有 system 才退到
+    最后一条 user。已经是 json 敏感的服务商就原样返回，不重复追加。
+    """
+    patched = [dict(message) for message in messages]
+
+    def needs(content: str) -> bool:
+        return "json" not in content.lower()
+
+    for message in patched:
+        if message.get("role") == "system":
+            content = str(message.get("content") or "")
+            if needs(content):
+                message["content"] = f"{content}\n{_JSON_KEYWORD_HINT}" if content else _JSON_KEYWORD_HINT
+            return patched
+    for message in reversed(patched):
+        if message.get("role") == "user":
+            content = str(message.get("content") or "")
+            if needs(content):
+                message["content"] = f"{content}\n{_JSON_KEYWORD_HINT}" if content else _JSON_KEYWORD_HINT
+            return patched
+    return patched
+
+
+# 请求体里"可选参数"的当前状态。一次调用内可被服务商的 4xx 逐步降级。
+# 用不可变对象而不是可变 dict：每次降级产生新值，`caps != caps` 就能判断
+# "这一步能不能降"，不必另外维护一个"已试过哪些参数"的集合。
+@dataclass(frozen=True, slots=True)
+class _RequestCaps:
+    # "" | "json_object" | "json_schema"。降级顺序是 json_schema → json_object → 不发。
+    response_format: str = ""
+    temperature: bool = True
+    # 1.0 = 用配置值；0.5 = 减半；0.0 = 干脆不发（服务端有默认值）。
+    max_tokens_scale: float = 1.0
+    # 是否已确认"提示词里必须有 json 字样"
+    json_keyword: bool = False
+
+    def without(self, action: AdaptAction) -> "_RequestCaps":
+        """按诊断结果退让一步；退无可退时原样返回（调用方据此停止重试）。"""
+        if action == "response_format":
+            if self.response_format == "json_schema":
+                # 先降一级：很多服务商支持 json_object 但不支持 json_schema，
+                # 一步退回"完全不发"会白白丢掉结构化输出。
+                return replace(self, response_format="json_object")
+            if self.response_format == "json_object":
+                return replace(self, response_format="")
+            return self
+        if action == "json_keyword":
+            return self if self.json_keyword else replace(self, json_keyword=True)
+        if action == "temperature":
+            return replace(self, temperature=False) if self.temperature else self
+        if action == "max_tokens":
+            if self.max_tokens_scale <= 0:
+                return self
+            return replace(
+                self, max_tokens_scale=0.0 if self.max_tokens_scale <= 0.5 else 0.5
+            )
+        return self
+
+
 class LLMClient:
     def __init__(
         self,
@@ -297,27 +363,12 @@ class LLMClient:
         module: str,
         *,
         out_model: type[BaseModel],
-        project: Project,
-        sources: Sequence[SourceDocument],
         idempotency_key: str,
-        strategy: StrategyDraft | None = None,
-        content_type: ContentType | None = None,
-        platform: str = "",
-        user_note: str = "",
         extra: dict[str, str] | None = None,
         check: Callable[[object], None] | None = None,
     ) -> LlmResult:
         mode = self.settings.effective_mode
-        messages = self.registry.render(
-            module,
-            project=project,
-            sources=list(sources),
-            strategy=strategy,
-            content_type=content_type,
-            platform=platform,
-            user_note=user_note,
-            extra=extra,
-        )
+        messages = self.registry.render(module, extra=extra)
         prompt_version = self.registry.version(module)
         prompt_sha256 = self.registry.fingerprint(module)
         # 注意：哈希只由"影响输出的输入"决定，**不含 mode**——否则 live 录下的
@@ -342,7 +393,7 @@ class LLMClient:
         retries_left = min(MAX_TRANSIENT_RETRIES, max(1, self.settings.max_attempts) - 1)
         repairs_left = MAX_REPAIR_ATTEMPTS
         # 输出被 max_tokens 截断时可以自动放宽上限重问（不解 JSON、不占用修复预算）：
-        # 12 镜分镜脚本 + 逐镜口播很容易超过 2000 token，截断则 JSON 必然是不完整的。
+        # 一条长消息能抽出几十个实体，很容易超过 2000 token，截断则 JSON 必然是不完整的。
         escalate_left = MAX_TRUNCATION_ESCALATIONS
         call_max_tokens: int | None = None
         working_messages = list(messages)
@@ -355,10 +406,6 @@ class LLMClient:
                     mode,
                     module=module,
                     schema=out_model.model_json_schema() if self.settings.json_schema else None,
-                    project=project,
-                    sources=list(sources),
-                    content_type=content_type,
-                    strategy=strategy,
                     messages=working_messages,
                     request_hash=request_hash,
                     extra=extra,
@@ -620,10 +667,6 @@ class LLMClient:
         *,
         module: str,
         schema: dict[str, Any] | None = None,
-        project: Project,
-        sources: list[SourceDocument],
-        content_type: ContentType | None,
-        strategy: StrategyDraft | None,
         messages: list[Message],
         request_hash: str,
         extra: dict[str, str] | None = None,
@@ -635,26 +678,15 @@ class LLMClient:
             )
         if mode == "replay":
             return self._call_replay(request_hash)
-        return self._call_mock(
-            module,
-            project=project,
-            sources=sources,
-            content_type=content_type,
-            strategy=strategy,
-            extra=extra,
-        )
+        return self._call_mock(module, extra=extra)
 
     def _call_mock(
         self,
         module: str,
         *,
-        project: Project,
-        sources: list[SourceDocument],
-        content_type: ContentType | None,
-        strategy: StrategyDraft | None,
         extra: dict[str, str] | None = None,
     ) -> _CallResult:
-        fixture = self._fixture_path(module, project.project_type, content_type)
+        fixture = self._fixture_path(module)
         if fixture.is_file():
             try:
                 payload = json.loads(fixture.read_text(encoding="utf-8"))
@@ -665,14 +697,7 @@ class LLMClient:
                     f"离线夹具 {fixture.name} 已损坏",
                     detail=str(exc),
                 ) from exc
-        data = mock_llm.synthesize(
-            module,
-            project=project,
-            sources=sources,
-            content_type=content_type,
-            strategy=strategy,
-            extra=extra,
-        )
+        data = mock_llm.synthesize(module, extra=extra)
         return _CallResult(text=data.model_dump_json())
 
     def _call_replay(self, request_hash: str) -> _CallResult:
@@ -705,46 +730,171 @@ class LLMClient:
             raise _BackendError(
                 LlmErrorClass.CONFIG_MISSING, "未配置模型密钥，已切换离线演示模式"
             )
-        url = f"{self.settings.base_url.rstrip('/')}/chat/completions"
+        profile = self._profile()
+        # 地址先规范化再校验：漏写 /v1、粘了 /chat/completions、重复 /v1
+        # 这三类事故都到不了网络层，在这里就地修正。
+        base = normalize_base_url(self.settings.base_url, provider_key=self.settings.llm_provider)
+        url = f"{base.rstrip('/')}/chat/completions"
         # 地址校验放在发请求之前：漏写 http:// 时 httpx 要等到拼 URL 才抛
         # UnsupportedProtocol/ValueError，而且会被下面的 HTTPError 分支误诊成"网络不可用"。
-        parsed = _parse_base_url(url)
-        if not parsed:
+        if not _parse_base_url(url):
             raise _BackendError(
                 LlmErrorClass.CONFIG_MISSING,
-                f"模型服务地址无效：{url or '（空）'}。地址要以 http:// 或 https:// 开头，"
-                "例如 http://127.0.0.1:11434/v1 或 https://api.deepseek.com/v1。",
+                f"模型服务地址无效：{self.settings.base_url or '（空）'}。地址要以 http:// 或 "
+                "https:// 开头，例如 http://127.0.0.1:11434/v1 或 https://api.deepseek.com/v1。",
                 detail="base_url 缺少可识别的 scheme/host",
             )
+
+        working = list(messages)
         if self.settings.no_think:
-            messages = _apply_no_think(messages)
-        body: dict[str, Any] = {
-            "model": self.settings.model,
-            "messages": messages,
-            "temperature": self.settings.temperature,
-            "max_tokens": max_tokens or self.settings.max_tokens,
-        }
-        if schema is not None:
+            working = _apply_no_think(working)
+        caps = self._initial_caps(profile, schema)
+        if caps.json_keyword:
+            working = _apply_json_keyword(working)
+        headers = self._auth_headers(profile)
+
+        # 出网审计 + 「完全本机」守卫都挂在这唯一一处出口上：
+        # 换任何调用方都绕不过去，这比在界面里写「不会外传」可信。
+        net_audit.check(url, "模型")
+        net_audit.record("llm", url, note=self.settings.model)
+
+        # 参数适配循环：只处理"改请求就能过"的 4xx（response_format 不被接受、
+        # temperature 超范围、提示词缺 json 关键词）。它与上面的重试预算是两码事——
+        # 重试解决"服务端一时坏了"，适配解决"我们发的请求它根本不认"。
+        adaptations = 0
+        while True:
+            body = self._build_body(caps, working, max_tokens, schema)
+            response = self._post(url, headers, body)
+            status = response.status_code
+            if 200 <= status < 300:
+                break
+
+            diag = diagnose_error(status, response.text, model=self.settings.model)
+            if diag.adapt is not None and adaptations < MAX_PARAM_ADAPTATIONS:
+                next_caps = caps.without(diag.adapt)
+                if next_caps != caps:
+                    adaptations += 1
+                    if diag.adapt == "json_keyword":
+                        working = _apply_json_keyword(working)
+                    log.warning(
+                        "llm adapt status=%s action=%s response_format=%s temperature=%s scale=%s",
+                        status,
+                        diag.adapt,
+                        next_caps.response_format,
+                        next_caps.temperature,
+                        next_caps.max_tokens_scale,
+                    )
+                    caps = next_caps
+                    continue
+
+            raise _BackendError(
+                error_class(diag.kind),
+                diag.hint_zh,
+                http_status=status,
+                detail=diag.message[:300],
+            )
+
+        try:
+            payload = response.json()
+        except json.JSONDecodeError as exc:
+            raise _BackendError(
+                LlmErrorClass.INVALID_JSON, "模型服务返回了非 JSON 响应", detail=response.text[:300]
+            ) from exc
+
+        # 统一解析：content 可能是字符串或分块数组；推理模型可能只给
+        # reasoning_content（旧实现会把这种响应误判成"空内容"然后白重试）。
+        message = extract_message(payload)
+        if message.finish_reason == "content_filter":
+            raise _BackendError(
+                LlmErrorClass.UNKNOWN,
+                "模型拒绝生成该内容，请调整资料或限制条件",
+                detail="content_filter",
+            )
+        if not message.text.strip():
+            raise _BackendError(LlmErrorClass.EMPTY_RESPONSE, "模型返回空内容")
+        if message.used_reasoning:
+            log.warning("llm 正文取自推理通道 model=%s", self.settings.model)
+
+        text = message.text
+        if self.settings.cassette_mode == "record":
+            self._record_cassette(request_hash, working, text, payload)
+        return _CallResult(
+            text=text,
+            http_status=status,
+            input_tokens=message.input_tokens,
+            output_tokens=message.output_tokens,
+            truncated=message.truncated,
+            used_reasoning=message.used_reasoning,
+        )
+
+    def _profile(self) -> ProviderProfile:
+        """当前生效的服务商档案：显式声明优先，`auto` 时按地址反推。"""
+        declared = get_provider(self.settings.llm_provider)
+        if declared is not None and declared.key != "auto":
+            return declared
+        return profile_of(detect_provider(self.settings.base_url))
+
+    def _auth_headers(self, profile: ProviderProfile) -> dict[str, str]:
+        return auth_headers(
+            profile,
+            self.settings.api_key,
+            style_override=self.settings.llm_auth_style,
+            extra=parse_extra_headers(self.settings.llm_extra_headers),
+        )
+
+    def _initial_caps(
+        self, profile: ProviderProfile, schema: dict[str, Any] | None
+    ) -> _RequestCaps:
+        """首次请求该带哪些可选参数。
+
+        三值能力的用法就在这里：`no` 直接不发（省一次必然失败的往返），
+        `unknown` 先发（被拒了再由适配循环退让）——反过来做会让能用的服务商退化。
+        """
+        if schema is not None and profile.json_schema != "no":
+            fmt = "json_schema"
+        elif self.settings.json_mode and profile.json_object != "no":
+            fmt = "json_object"
+        else:
+            fmt = ""
+        return _RequestCaps(
+            response_format=fmt,
+            temperature=profile.temperature != "no",
+            json_keyword=fmt == "json_object" and profile.needs_json_keyword,
+        )
+
+    def _build_body(
+        self,
+        caps: _RequestCaps,
+        messages: list[Message],
+        max_tokens: int | None,
+        schema: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"model": self.settings.model, "messages": messages}
+        if caps.temperature:
+            body["temperature"] = self.settings.temperature
+        if caps.max_tokens_scale > 0:
+            limit = max_tokens or self.settings.max_tokens
+            body["max_tokens"] = max(256, int(limit * caps.max_tokens_scale))
+        if caps.response_format == "json_schema" and schema is not None:
             # 结构化输出：把 schema 直接交给服务端约束解码（Ollama 支持）。
             # 小模型靠提示词约束不住 key 名，交给语法约束才稳。
             body["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {"name": "CreatorFlowOut", "schema": _strip_schema(schema)},
             }
-        elif self.settings.json_mode:
+        elif caps.response_format == "json_object":
             body["response_format"] = {"type": "json_object"}
-        headers = {"Authorization": f"Bearer {self.settings.api_key}"}
-        # 出网审计 + 「完全本机」守卫都挂在这唯一一处出口上：
-        # 换任何调用方都绕不过去，这比在界面里写「不会外传」可信。
-        net_audit.check(url, "模型")
-        net_audit.record("llm", url, note=self.settings.model)
+        return body
+
+    def _post(self, url: str, headers: dict[str, str], body: dict[str, Any]) -> httpx.Response:
+        """发一次请求，只把"传输层"的失败翻译成带分类的错误。"""
         try:
             with httpx.Client(
                 timeout=httpx.Timeout(self.settings.timeout_s, connect=5.0),
                 transport=self._transport,
                 headers=headers,
             ) as client:
-                response = client.post(url, json=body)
+                return client.post(url, json=body)
         except httpx.TimeoutException as exc:
             raise _BackendError(
                 LlmErrorClass.TIMEOUT, "模型响应超时，可重试或缩短资料", detail=str(exc)
@@ -762,64 +912,6 @@ class LLMClient:
                 LlmErrorClass.TIMEOUT, "网络不可用；离线演示模式下仍可继续", detail=str(exc)
             ) from exc
 
-        self._raise_for_status(response.status_code, response.text)
-        try:
-            payload = response.json()
-        except json.JSONDecodeError as exc:
-            raise _BackendError(
-                LlmErrorClass.INVALID_JSON, "模型服务返回了非 JSON 响应", detail=response.text[:300]
-            ) from exc
-
-        choice = (payload.get("choices") or [{}])[0] if isinstance(payload.get("choices"), list) else {}
-        finish_reason = choice.get("finish_reason")
-        content = (choice.get("message") or {}).get("content") or ""
-        usage = payload.get("usage") or {}
-        if finish_reason == "content_filter":
-            raise _BackendError(
-                LlmErrorClass.UNKNOWN,
-                "模型拒绝生成该内容，请调整资料或限制条件",
-                detail="content_filter",
-            )
-        if not str(content).strip():
-            raise _BackendError(LlmErrorClass.EMPTY_RESPONSE, "模型返回空内容")
-
-        text = str(content)
-        if self.settings.cassette_mode == "record":
-            self._record_cassette(request_hash, messages, text, payload)
-        return _CallResult(
-            text=text,
-            http_status=response.status_code,
-            input_tokens=usage.get("prompt_tokens"),
-            output_tokens=usage.get("completion_tokens"),
-            truncated=(finish_reason == "length"),
-        )
-
-    @staticmethod
-    def _raise_for_status(status: int, body: str) -> None:
-        if status in (401, 403):
-            raise _BackendError(
-                LlmErrorClass.AUTH,
-                "密钥无效或无权限，请检查 CREATORFLOW_LLM_API_KEY",
-                http_status=status,
-                detail=body[:300],
-            )
-        if status == 429:
-            raise _BackendError(
-                LlmErrorClass.RATE_LIMIT, "调用过于频繁，正在重试", http_status=status
-            )
-        if status >= 500:
-            raise _BackendError(
-                LlmErrorClass.TIMEOUT,
-                f"模型服务暂时不可用（HTTP {status}），正在重试",
-                http_status=status,
-            )
-        if status in (400, 422):
-            raise _BackendError(
-                LlmErrorClass.UNKNOWN,
-                f"请求被模型服务拒绝（HTTP {status}），请报告此错误码",
-                http_status=status,
-                detail=body[:300],
-            )
 
     # ── 辅助 ────────────────────────────────────────────────
     def _request_hash(self, prompt_version: str, messages: list[Message]) -> str:
@@ -836,11 +928,8 @@ class LLMClient:
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-    def _fixture_path(
-        self, module: str, project_type: ProjectType, content_type: ContentType | None
-    ) -> Path:
-        suffix = content_type.value if content_type else "none"
-        return self.settings.cassette_dir / f"{module}__{project_type.value}__{suffix}.json"
+    def _fixture_path(self, module: str) -> Path:
+        return self.settings.cassette_dir / f"{module}.json"
 
     def _backoff(self, attempt: int) -> float:
         return min(self.settings.backoff_base_s * 2 ** (attempt - 1), BACKOFF_CAP_S) + self._rng.uniform(0, 0.3)
@@ -859,13 +948,13 @@ class LLMClient:
         """把"上一次为什么没过"整理成可操作的摘要，随修复指令一起回喂给模型。
 
         只喂 pydantic 的英文报错不够——模型看不懂就不改（真实案例：它一直写
-        `claim/source_ids/fact` 这套自己的字段名，52 条校验错误重试两次全照旧）。
+        `nodes/edges/from/to` 这套自己的字段名，几十条校验错误重试两次全照旧）。
         所以这里先给出失败分类，再给出逐条原因，最后用硬约束锁住"不许改业务"。
         """
         kind = "格式/字段不符合约定" if error_class is LlmErrorClass.SCHEMA_MISMATCH else "输出不是合法 JSON"
         hints = {
             LlmErrorClass.INVALID_JSON: "整份输出必须是单个合法 JSON 对象，不要有解释文字、不要用 ```json 包裹。",
-            LlmErrorClass.SCHEMA_MISMATCH: "字段名、字段类型、枚举取值必须与契约一致；不要自造字段名（如 claim/source_ids）。",
+            LlmErrorClass.SCHEMA_MISMATCH: "字段名、字段类型、枚举取值必须与契约一致；不要自造字段名（如 nodes/edges，应为 entities/relations）。",
         }
         lines = [f"【上一次输出未通过校验】第 {attempt}/{limit} 次自动修复"]
         if thin:
@@ -875,11 +964,10 @@ class LLMClient:
                 "【失败类型】内容太单薄（格式没问题，是写少了）",
                 "【修正要求】保留已经写对的结构与事实，把被点名的那几处写满——不是换个说法，是把缺的信息补进去。",
                 "【怎么补】",
-                "- 分镜/镜头类：每镜补齐画面、口播、屏幕文字，口播要能直接念；",
-                "- 四条块/清单类：逐条写结论，每条至少一句完整的话，不许写「通过」两个字就完；",
-                "- 时间分配类：写清每一段的秒数与这一段的具体动作；",
-                "- 没有资料支撑的地方写「（待补：XX 未提供）」，不要因为缺数据就整段省略。",
-                "【必须保持】业务目标、项目资料、事实与来源约束一律不改，不要新增字段。",
+                "- 实体类：每条补齐 type、description 与 evidence（evidence 必须是原文逐字片段）；",
+                "- 关系类：source / target 必须是 entities 里出现过的 name，type 用约定的中文标签；",
+                "- 原文里没有依据的东西不要写，宁可不抽——编出来的实体比漏抽更糟。",
+                "【必须保持】已有的实体与关系、原文约束一律不改，不要新增字段。",
                 "【具体问题】",
                 str(exc)[:1200],
             ]
@@ -887,7 +975,7 @@ class LLMClient:
             lines += [
                 f"【失败类型】{error_class}（{kind}）",
                 f"【修正要求】{hints.get(error_class, '严格按契约输出。')}",
-                "【必须保持】业务目标、项目资料、事实与来源约束一律不改；只修正被点名的字段或句子，其余内容原样保留。",
+                "【必须保持】原文约束与已抽对的条目一律不改；只修正被点名的字段，其余内容原样保留。",
                 "【具体问题】",
                 str(exc)[:1200],
             ]

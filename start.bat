@@ -5,8 +5,8 @@ cd /d "%~dp0"
 title CreatorFlow
 
 echo ============================================
-echo   CreatorFlow - AI chuanbo gongzuotai
-echo   offline demo mode / no API key needed
+echo   CreatorFlow - message to knowledge graph
+echo   1 import  2 extract  3 review  4 graph  5 export
 echo ============================================
 echo.
 

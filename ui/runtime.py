@@ -1,4 +1,4 @@
-"""页面共用的运行期对象：数据库连接、LLM 客户端、当前项目。
+"""页面共用的运行期对象：数据库连接、LLM 客户端、流程进度。
 
 Streamlit 每次交互都会重跑整个脚本，所以这里用 `st.cache_resource`
 把 Repository 与 LLMClient 缓存住；数据库本身每方法开关连接，
@@ -16,11 +16,11 @@ from dataclasses import dataclass
 import streamlit as st
 
 from config.settings import Settings
-from services.example_service import ExampleSpec, list_examples, load_into_repo
+from services.example_service import demo_drafts
 from services.llm_factory import build_llm
 from storage.repository import Repository
 
-PROJECT_KEY = "creatorflow_project_id"
+SELECTED_MESSAGE = "cf_selected_message"
 
 
 @st.cache_resource(show_spinner=False)
@@ -32,21 +32,16 @@ def repo_for(db_path: str) -> Repository:
 
 @st.cache_resource(show_spinner=False)
 def llm_for(mode: str, base_url: str, model: str, key_fp: str, flags: str, _settings: Settings):
-    """模式/地址/模型/key 指纹/本地开关 任一变化都会重建客户端。
+    """模式/地址/模型/key 指纹/开关 任一变化都会重建客户端。
 
     缓存键里只放 **key 的指纹**（sha256 前 12 位），不放 key 本身；
     参数带前导下划线的 `_settings` 不参与哈希，用来把真正要用的设置传进去
     —— 否则「换了一个 key」会被判成同一个缓存条目，继续用旧客户端。
-
-    `flags` 是本地模型的三个开关（关思考/schema/挂来源）拼成的短指纹：
-    它们不改变地址与模型名，但换一组开关就必须换成新客户端，否则点了
-    「一键切到本机」之后真正跑的仍是带旧开关的那个实例。
     """
     return build_llm(_settings)
 
 
 def key_fingerprint(api_key: str) -> str:
-    """key 变了就要重建客户端，但 key 本身不进缓存键。"""
     if not api_key:
         return ""
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:12]
@@ -57,19 +52,17 @@ def get_repo(settings: Settings) -> Repository:
 
 
 def flag_fingerprint(settings: Settings) -> str:
-    """进缓存键的"请求参数"短指纹：任何一项变了都要重建客户端（含视觉模型与超时）。
-
-    不含密钥——密钥只以 sha256 指纹形式进 key_fp。
-    """
+    """进缓存键的"请求参数"短指纹：任何一项变了都要重建客户端。"""
     raw = "|".join(
         str(value)
         for value in (
             settings.llm_mode,
+            settings.llm_provider,
+            settings.llm_auth_style,
+            settings.llm_extra_headers,
             settings.no_think,
             settings.json_schema,
             settings.json_mode,
-            settings.attach_sources,
-            settings.vision_model,
             settings.temperature,
             settings.max_tokens,
             settings.timeout_s,
@@ -91,48 +84,29 @@ def get_llm(settings: Settings):
     )
 
 
-def selected_project_id(repo: Repository) -> str | None:
-    """记住用户选中的项目；没选过时默认第一个项目，项目被删掉时自动失效。
-
-    ① 页的下拉框本来就默认显示第一个项目，如果这里返回 None，② 页会提示
-    「请先在①页新建项目」——同一次会话里两页说法打架，这是真实的体验 bug。
-    """
-    project_id = st.session_state.get(PROJECT_KEY)
-    if project_id and repo.get_project(project_id) is not None:
-        return project_id
-    st.session_state.pop(PROJECT_KEY, None)
-    projects = repo.list_projects()
-    if not projects:
+def selected_message_id(repo: Repository) -> str | None:
+    """记住用户在 ① 页选中的消息；被删掉时自动失效，回到最近一条。"""
+    message_id = st.session_state.get(SELECTED_MESSAGE)
+    if message_id and repo.get_message(message_id) is not None:
+        return message_id
+    st.session_state.pop(SELECTED_MESSAGE, None)
+    messages = repo.list_messages(limit=1)
+    if not messages:
         return None
-    st.session_state[PROJECT_KEY] = projects[0].id
-    return projects[0].id
+    st.session_state[SELECTED_MESSAGE] = messages[0].id
+    return messages[0].id
 
 
-def set_selected_project(project_id: str) -> None:
-    st.session_state[PROJECT_KEY] = project_id
+def set_selected_message(message_id: str) -> None:
+    st.session_state[SELECTED_MESSAGE] = message_id
 
 
-def require_project(repo: Repository):
-    """返回 (project_id, project)；没有选中项目时返回 (None, None)。"""
-    project_id = selected_project_id(repo)
-    if not project_id:
-        return None, None
-    project = repo.get_project(project_id)
-    if project is None:
-        return None, None
-    return project_id, project
-
-
-FLOW_TOTAL = 4
+FLOW_TOTAL = 5
 
 
 @dataclass(frozen=True)
 class Journey:
-    """「走到第几步」：只描述事实，不预设用户该做什么。
-
-    done 是已经走完的步数（0–4）；next_label 是下一句该干什么的话，
-    由页面自己决定放在哪（侧栏 / 页脚上方），这里不碰渲染。
-    """
+    """「走到第几步」：只描述事实，不预设用户该做什么。"""
 
     done: int
     next_label: str
@@ -142,28 +116,33 @@ class Journey:
 def journey(repo: Repository) -> Journey:
     """数一遍库里现在有什么，换算成进度。
 
-    只看「有没有」不看「好不好」：没有资料就别谈策略，这条顺序是数据本身
+    只看「有没有」不看「好不好」：没有消息就别谈提取，这条顺序是数据本身
     决定的，不是我们编的流程。只读，不改任何状态。
     """
-    project_id = selected_project_id(repo)
-    if not project_id:
-        return Journey(0, "先建一个项目", "① 页上半截：填名字 + 一句背景")
-    if not repo.list_sources(project_id):
-        return Journey(0, "加一条资料", "① 页下半截：粘贴正文、读一张图，或联网检索")
-    if not repo.list_strategies(project_id):
-        return Journey(1, "去 ② 生成第一版策略", "资料已经在了，策略台会按资料写")
-    if not repo.list_contents(project_id):
-        return Journey(2, "去 ③ 生成一版内容", "策略有了，下一步是把它写成能发的东西")
-    if not repo.list_exports(project_id):
-        return Journey(3, "去 ⑤ 导出", "导出会把待核实清单一起写进文件")
-    return Journey(FLOW_TOTAL, "四步都走完了", "「⑤ 历史与审核记录」里能回看每次导出了什么")
+    if repo.count_messages() == 0:
+        return Journey(0, "先导入一条消息", "① 页：粘贴 / 上传 / 载入示例")
+    if repo.count_extractions() == 0:
+        return Journey(1, "去 ① 跑一次 AI 提取", "有消息了，下一步让模型抽实体与关系")
+    counts = repo.review_counts()
+    approved = counts["entity_approved"]
+    if counts["entity_needs_review"] + counts["relation_needs_review"] > 0:
+        return Journey(2, "去 ② 人工审核", f"还有待审条目；已采纳 {approved} 个实体")
+    if repo.graph_counts()[0] == 0:
+        return Journey(3, "去 ③ 更新图谱", "审核结果还没录进图谱")
+    if repo.count_exports() == 0:
+        return Journey(4, "去 ④ 导出", "图谱有了，下一步是变成别人能打开的文件")
+    return Journey(FLOW_TOTAL, "五步都走完了", "④ 页的历史里能回看每次导出了什么")
 
 
-def examples() -> list[ExampleSpec]:
-    return list_examples()
+def load_demo(repo: Repository) -> int:
+    """载入三条示例消息。返回新增条数（同一批重复载入不重复插入）。"""
+    from services.ingest_service import import_messages
 
-
-def load_example(spec: ExampleSpec, repo: Repository) -> str:
-    project = load_into_repo(spec, repo)
-    set_selected_project(project.id)
-    return project.id
+    drafts = demo_drafts()
+    existing = {message.title for message in repo.list_messages()}
+    fresh = [draft for draft in drafts if draft.title not in existing]
+    if not fresh:
+        return 0
+    messages = import_messages(repo, fresh)
+    set_selected_message(messages[0].id)
+    return len(messages)

@@ -16,7 +16,21 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+from config.providers import AUTH_STYLES, PROVIDER_KEYS, get_provider
+
+# 两个根目录：一个可写、一个只读。
+# 源码运行时它们是同一个；打包成 exe（PyInstaller）后不一样——`__file__` 落在
+# 临时解压目录（_MEIPASS），进程一退就删。若拿它当 ROOT，用户的 data/ 每次启动
+# 都是新的，等于每次都丢库。所以：
+#   ROOT   —— 可写：data/ exports/ logs/ .env 都落在这里（exe 旁边的文件夹）
+#   BUNDLE —— 只读：examples/*.json 这类随包发布的资源
+if getattr(sys, "frozen", False):
+    ROOT = Path(sys.executable).resolve().parent
+    BUNDLE = Path(getattr(sys, "_MEIPASS", ROOT))
+else:
+    ROOT = Path(__file__).resolve().parent.parent
+    BUNDLE = ROOT
+
 REQUIRED_PYTHON = (3, 12)
 LLM_MODES = ("live", "mock", "replay")
 CASSETTE_MODES = ("replay", "record", "off")
@@ -100,6 +114,20 @@ def _choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
     )
 
 
+def _optional_choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
+    """同 `_choice`，但**允许留空**，空串表示"不覆盖、按服务商档案走"。"""
+    raw = _get(name, default)
+    if raw == "":
+        return ""
+    lowered = raw.lower()
+    for option in allowed:
+        if option.lower() == lowered:
+            return option
+    raise SettingsError(
+        f"{_key(name)} 只能是 {'/'.join(allowed)} 之一（或留空），当前值：{raw!r}"
+    )
+
+
 def _load_dotenv(path: Path) -> None:
     """极简 .env 解析：KEY=VALUE、支持 # 注释与两端引号。
 
@@ -159,6 +187,13 @@ class Settings:
     # 模型
     llm_mode: str
     base_url: str
+    # 服务商档案 key（见 config/providers.py）。`auto` = 按 base_url 的域名反推。
+    # 它决定三件事：地址补全用哪段路径、首次请求带哪些可选参数、认证头怎么写。
+    llm_provider: str
+    # 认证头覆盖：留空 = 按服务商档案（国内基本都是 Bearer）。
+    llm_auth_style: str
+    # 额外请求头，`k1:v1,k2:v2` 形式（给需要 Referer/Title 之类的中转网关用）。
+    llm_extra_headers: str
     # 密钥不进 repr（日志/调试里折叠对象时不会顺带打出来）。
     api_key: str = field(repr=False)
     model: str
@@ -183,7 +218,9 @@ class Settings:
     log_level: str
     debug: bool
 
-    # 联网检索（可选能力；默认关闭，关闭时一切走"粘贴/手填"的离线路径）
+    # 以下三组是通用 OpenAI 兼容网关的预留位（视觉模型 / 联网检索）。
+    # 当前版本只有"消息 → 图谱"这一条链路，界面不再暴露它们；保留是为了不改动
+    # 700 行的连接面板与 llm_probe，也让以后接多模态时有地方挂。
     search_provider: str
     search_endpoint: str
     search_api_key: str = field(repr=False)
@@ -253,15 +290,34 @@ def load_settings(dotenv: Path | str | None = None) -> Settings:
         value = Path(_get(name, default))
         return value if value.is_absolute() else (ROOT / value)
 
+    # 先定服务商，再定"没写地址/模型时用什么默认值"：只配
+    # `CREATORFLOW_LLM_PROVIDER=zhipu` + 密钥 就应该能跑，不必再记住
+    # 智谱的地址是 `/api/paas/v4` 而不是 `/v1`。
+    provider_key = _choice("LLM_PROVIDER", "auto", PROVIDER_KEYS)
+    profile = get_provider(provider_key)
+    default_base = (
+        profile.base_url
+        if profile is not None and profile.base_url
+        else "https://api.deepseek.com/v1"
+    )
+    default_model = (
+        profile.chat_models[0]
+        if profile is not None and profile.chat_models
+        else "deepseek-chat"
+    )
+
     settings = Settings(
         root=ROOT,
         python_version=".".join(str(p) for p in sys.version_info[:3]),
         llm_mode=_choice("LLM_MODE", "mock", LLM_MODES),
-        base_url=_get("LLM_BASE_URL", "https://api.deepseek.com/v1").rstrip("/"),
+        llm_provider=provider_key,
+        llm_auth_style=_optional_choice("LLM_AUTH_STYLE", "", AUTH_STYLES),
+        llm_extra_headers=_get("LLM_EXTRA_HEADERS"),
+        base_url=_get("LLM_BASE_URL", default_base).rstrip("/"),
         api_key=_get("LLM_API_KEY"),
-        model=_get("LLM_MODEL", "deepseek-chat"),
+        model=_get("LLM_MODEL", default_model),
         vision_model=_get("VISION_MODEL"),
-        timeout_s=_int("LLM_TIMEOUT_S", 30),
+        timeout_s=_int("LLM_TIMEOUT_S", 60),
         max_attempts=_int("LLM_MAX_ATTEMPTS", 3),
         backoff_base_s=_float("LLM_BACKOFF_BASE_S", 0.8),
         temperature=_float("LLM_TEMPERATURE", 0.4),

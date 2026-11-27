@@ -1,7 +1,7 @@
-"""L5 冒烟：用 Streamlit 官方 AppTest 真跑一遍 `app.py`。
+"""界面冒烟：四个页面在没有数据时都能打开，不抛异常。
 
-这比 `curl` 首页更强——它执行脚本、渲染页面、能捕获异常。
-门禁 G0 的"进首页且显示离线提示"就靠这几条断言来证明。
+用 Streamlit 的 AppTest 跑真实脚本：它抓的是"页面渲染时到底有没有炸"，
+比 import 一下模块强得多（大部分 Streamlit 崩溃发生在渲染路径上）。
 """
 
 from __future__ import annotations
@@ -10,68 +10,201 @@ import os
 from pathlib import Path
 
 import pytest
+
 from streamlit.testing.v1 import AppTest
 
-APP = Path(__file__).resolve().parent.parent / "app.py"
+ROOT = Path(__file__).resolve().parents[1]
+PAGES = ["① 导入与提取", "② 人工审核", "③ 信息图谱", "④ 导出"]
 
 
-def _fresh_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AppTest:
-    for name in [n for n in os.environ if n.startswith("CREATORFLOW_")]:
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("CREATORFLOW_DB_PATH", str(tmp_path / "data" / "test.db"))
+@pytest.fixture()
+def app_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("CREATORFLOW_DB_PATH", str(tmp_path / "ui.db"))
     monkeypatch.setenv("CREATORFLOW_EXPORT_DIR", str(tmp_path / "exports"))
     monkeypatch.setenv("CREATORFLOW_LOG_DIR", str(tmp_path / "logs"))
-    app = AppTest.from_file(str(APP), default_timeout=30)
-    app.run()
-    return app
+    monkeypatch.setenv("CREATORFLOW_UPLOAD_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setenv("CREATORFLOW_LLM_MODE", "mock")
+    yield
+    os.environ.pop("CREATORFLOW_DB_PATH", None)
 
 
-def test_无密钥启动不抛异常且进首页(monkeypatch, tmp_path) -> None:
-    app = _fresh_app(monkeypatch, tmp_path)
-
-    assert not app.exception, [e.value for e in app.exception]
-    assert app.title, "首页应有标题"
-    assert "项目与资料" in app.title[0].value
-
-
-def test_首页显示离线演示提示(monkeypatch, tmp_path) -> None:
-    app = _fresh_app(monkeypatch, tmp_path)
-
-    infos = " ".join(element.value for element in app.info)
-    assert "离线演示" in infos, f"应提示离线演示模式，实际：{infos!r}"
+def _run(page: str) -> AppTest:
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30)
+    at.query_params["page"] = page
+    at.run()
+    return at
 
 
-def test_四个页面都能渲染(monkeypatch, tmp_path) -> None:
-    app = _fresh_app(monkeypatch, tmp_path)
-
-    for label, expected in [
-        ("② 策略工作台", "策略工作台"),
-        ("③ 内容编辑与审核", "内容编辑与审核"),
-        ("④ 信息图谱", "信息图谱"),
-    ("⑤ 导出与历史", "导出与历史"),
-        ("① 项目与资料", "项目与资料"),
-    ]:
-        # 每轮重新取控件：AppTest 的元素绑定在上一棵树上的 widget id，
-        # 页面切换后旧对象可能指向已不存在的 id（stale element）。
-        app.sidebar.radio[0].set_value(label).run()
-        assert not app.exception, f"{label} 渲染异常：{[e.value for e in app.exception]}"
-        assert expected in app.title[0].value
+@pytest.mark.parametrize("page", PAGES)
+def test_pages_render_without_data(app_env, page):
+    at = _run(page)
+    assert not at.exception, f"{page} 渲染时抛异常：{at.exception}"
+    assert at.title, f"{page} 没有渲染标题"
 
 
-def test_侧栏展示当前模式与模型(monkeypatch, tmp_path) -> None:
-    app = _fresh_app(monkeypatch, tmp_path)
+def test_sidebar_lists_all_pages(app_env):
+    at = _run(PAGES[0])
+    assert not at.exception
+    labels = [radio.options for radio in at.radio]
+    assert any(PAGES[0] in (options or []) for options in labels)
 
-    captions = " ".join(c.value for c in app.sidebar.caption)
-    assert "mock" in captions
-    assert "deepseek-chat" in captions
+
+SETTINGS_PAGE = "设置"
 
 
-def test_重复的页面参数不会让整页崩掉() -> None:
-    """?page=a&page=b 在 Streamlit 里是 list；直接查 dict 会 TypeError。"""
-    import app as app_module
+def test_sidebar_only_has_flow_items(app_env):
+    """侧栏只有流程四项：模型/密钥/出网/版本都搬进设置页了。"""
+    at = _run(PAGES[0])
+    assert not at.exception
+    flow_radios = [radio for radio in at.radio if len(radio.options) == len(PAGES)]
+    assert flow_radios, "侧栏应该是一个四步流程的单选"
+    assert set(flow_radios[0].options) == set(PAGES)
+    assert any("设置" in str(button.label) for button in at.button)
 
-    assert app_module._page_index(["① 项目与资料", "② 策略工作台"]) == 0
-    assert app_module._page_index(["③ 内容编辑与审核"]) == 2
-    assert app_module._page_index([]) == 0
-    assert app_module._page_index("⑤ 导出与历史") == 4
-    assert app_module._page_index("不存在的页") == 0
+
+def test_settings_page_renders(app_env):
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
+    at.query_params["page"] = SETTINGS_PAGE
+    at.run()
+    assert not at.exception, f"设置页渲染失败：{at.exception}"
+    assert at.title and "设置" in at.title[0].value
+    # 默认落在「01 模型连接」：右侧的「当前生效」卡片是这一段的标志
+    text = " ".join(str(item.value) for item in at.markdown)
+    assert "当前生效" in text
+    assert any("应用" in str(button.label) for button in at.button)
+
+
+SETTINGS_PAGE = "设置"
+
+
+def test_sidebar_only_has_flow_items(app_env):
+    """侧栏只有流程四项：模型/密钥/出网/版本都搬进设置页了。"""
+    at = _run(PAGES[0])
+    assert not at.exception
+    flow_radios = [radio for radio in at.radio if len(radio.options) == len(PAGES)]
+    assert flow_radios, "侧栏应该是一个四步流程的单选"
+    assert set(flow_radios[0].options) == set(PAGES)
+    assert any("设置" in str(button.label) for button in at.button)
+
+
+def test_settings_page_renders(app_env):
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
+    at.query_params["page"] = SETTINGS_PAGE
+    at.run()
+    assert not at.exception, f"设置页渲染失败：{at.exception}"
+    assert at.title and "设置" in at.title[0].value
+    # 默认落在「01 模型连接」：右侧的「当前生效」卡片是这一段的标志
+    text = " ".join(str(item.value) for item in at.markdown)
+    assert "当前生效" in text
+    assert any("应用" in str(button.label) for button in at.button)
+
+
+def test_settings_page_has_key_persistence_block(app_env):
+    """01 模型连接下面必须有「密钥持久化」：默认关闭、说明是明文。"""
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
+    at.query_params["page"] = SETTINGS_PAGE
+    at.run()
+    assert not at.exception
+    text = " ".join(str(item.value) for item in at.markdown)
+    assert "密钥持久化" in text
+    assert "明文" in text
+    labels = [str(toggle.label) for toggle in at.toggle]
+    assert any("记住 API Key" in label for label in labels)
+    # 默认没有保存过 → 开关是关的
+    persist = next(toggle for toggle in at.toggle if "记住 API Key" in str(toggle.label))
+    assert persist.value is False
+
+
+def test_settings_page_has_key_persistence_block(app_env):
+    """01 模型连接下面必须有「密钥持久化」：默认关闭、说明是明文。"""
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
+    at.query_params["page"] = SETTINGS_PAGE
+    at.run()
+    assert not at.exception
+    text = " ".join(str(item.value) for item in at.markdown)
+    assert "密钥持久化" in text
+    assert "明文" in text
+    labels = [str(toggle.label) for toggle in at.toggle]
+    assert any("记住 API Key" in label for label in labels)
+    # 默认没有保存过 → 开关是关的
+    persist = next(toggle for toggle in at.toggle if "记住 API Key" in str(toggle.label))
+    assert persist.value is False
+
+
+def test_saved_key_is_used_on_next_start(app_env, tmp_path):
+    """本机保存的密钥：重开页面就能用，且自动切到 live。"""
+    from services import credentials
+
+    credentials.save(tmp_path, "sk-demo-1234567890abcdef")
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
+    at.query_params["page"] = SETTINGS_PAGE
+    at.run()
+    assert not at.exception
+    text = " ".join(
+        str(item.value) for item in [*at.markdown, *at.caption]
+    )
+    assert "本机已保存密钥" in text
+    # 面板那句"模式：live（密钥来自本机保存）"是这条链路是否真正生效的判据
+    assert "模式：`live`（密钥来自本机保存）" in text
+
+
+def test_saved_key_is_used_on_next_start(app_env, tmp_path):
+    """本机保存的密钥：重开页面就能用，且自动切到 live。"""
+    from services import credentials
+
+    credentials.save(tmp_path, "sk-demo-1234567890abcdef")
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
+    at.query_params["page"] = SETTINGS_PAGE
+    at.run()
+    assert not at.exception
+    text = " ".join(
+        str(item.value) for item in [*at.markdown, *at.caption]
+    )
+    assert "本机已保存密钥" in text
+    # 面板那句"模式：live（密钥来自本机保存）"是这条链路是否真正生效的判据
+    assert "模式：`live`（密钥来自本机保存）" in text
+
+
+def test_settings_expose_timeout_control(app_env):
+    """超时/重试是设置页里的可改项：默认值来自 .env（默认 60s）。"""
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
+    at.query_params["page"] = SETTINGS_PAGE
+    at.run()
+    assert not at.exception
+    nums = [num for num in at.number_input if "超时" in str(num.label)]
+    assert nums, "设置页应该有「超时（秒）」输入框"
+    assert nums[0].value == 60
+    assert any("重试" in str(num.label) for num in at.number_input)
+
+
+def test_settings_expose_timeout_control(app_env):
+    """超时/重试是设置页里的可改项：默认值来自 .env（默认 60s）。"""
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
+    at.query_params["page"] = SETTINGS_PAGE
+    at.run()
+    assert not at.exception
+    nums = [num for num in at.number_input if "超时" in str(num.label)]
+    assert nums, "设置页应该有「超时（秒）」输入框"
+    assert nums[0].value == 60
+    assert any("重试" in str(num.label) for num in at.number_input)
+
+
+def test_timeout_override_applies_via_session(app_env):
+    """设置页把超时改成 120 → 应用 → 会话里记住，后续请求用 120s。"""
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
+    at.query_params["page"] = SETTINGS_PAGE
+    at.run()
+    assert not at.exception
+
+    target = next(num for num in at.number_input if "超时" in str(num.label))
+    target.set_value(120)
+    apply_button = next(button for button in at.button if str(button.label) == "应用")
+    apply_button.click()
+    at.run()
+    assert not at.exception
+    assert at.session_state["cf_session_timeout"] == 120
+
+    # 第二次运行：「当前生效」事实卡里应显示 120s（effective_settings 真的吃到了）
+    at.run()
+    markdown = " ".join(str(item.value) for item in at.markdown)
+    assert "120s / 3 次" in markdown

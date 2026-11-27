@@ -1,7 +1,7 @@
 """ID 与时间：全项目唯一的生成方式。
 
-- **ID**：`{prefix}_{uuid4().hex[:16]}`。文本主键而非自增，好处是示例 JSON、日志、
-  导出文件名里出现同一个 ID 时可以直接对照，也不依赖插入顺序。
+- **ID**：`{prefix}_{uuid4().hex[:16]}`。文本主键而非自增，好处是导出文件、
+  日志、界面里出现同一个 ID 时可以直接对照，也不依赖插入顺序。
 - **时间**：库里一律存 ISO-8601 **UTC 文本**（`2026-10-29T11:45:54+00:00`），
   字典序即时间序，导出与 SQL 排序都不用转换。
 """
@@ -12,13 +12,13 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 ID_PREFIX: dict[str, str] = {
-    "project": "prj",
-    "source": "src",
-    "strategy": "stg",
-    "content": "cnt",
-    "claim": "clm",
+    "message": "msg",
+    "extraction": "ext",
+    "entity": "ent",
+    "relation": "rel",
+    "node": "nd",
+    "edge": "eg",
     "review": "rev",
-    "prompt": "prm",
     "export": "exp",
     "issue": "iss",
 }
@@ -57,3 +57,9 @@ def from_db_time(value: str) -> datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+def short_id(value: str, keep: int = 6) -> str:
+    """界面/文件名里用的短号：`msg_1a2b3c…` → `1a2b3c`。"""
+    head, _, tail = value.partition("_")
+    return (tail or head)[:keep]

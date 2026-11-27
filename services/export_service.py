@@ -1,853 +1,629 @@
-"""导出：把项目导出成一份**带着风险**的 Markdown。
+"""导出：把图谱变成别人能打开、能继续用的文件。
 
-这一层最容易被做成"生成好看的文件"，所以这里刻意反着做：
+六种格式，各有各的用途，没有一种是"陪衬"：
 
-1. 待核实项在文件**开头**就要报数，不是塞在附录里等人翻；
-2. 每条主张都带状态与已关联来源，"来源已关联"和"人工已确认"在文件里是两列；
-3. 演示数据必须显式标注，避免虚构资料被当成真实调研；
-4. 导出动作本身写进 `export_record` 与 `review_event`，可回溯是谁在什么时候导出的。
+| 格式 | 谁用 | 为什么是它 |
+|---|---|---|
+| Markdown | 写报告、交作业 | 人读，带引文核对表 |
+| JSON | 二次开发、喂给别的模型 | 结构完整，字段稳定 |
+| CSV | Excel 里筛、排序 | 一行一条，实体与关系用"记录类型"区分 |
+| Mermaid | 贴进文档 / 语雀 / GitHub | 文本即图，改字就能改图 |
+| HTML | 发给别人看 | 单文件、离线可开、能点节点看详情 |
+| GraphML | Gephi / yEd / Cytoscape | 图分析工具的标准入口 |
+
+规矩：
+1. 导出内容只来自图谱（人采纳过的），**不掺候选里被驳回的东西**。
+2. 每次导出都记 `export_record`（含 sha256），事后能确认"发出去的是哪一版"。
+3. 文件名带时间戳与序号，不覆盖旧文件——导出是留痕行为，不是"另存为"。
 """
 
 from __future__ import annotations
 
+import csv
 import hashlib
-import re
+import io
+import json
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Iterable
+from xml.sax.saxutils import escape as xml_escape
 
+from config.settings import Settings
 from core.enums import (
+    ENTITY_LABEL,
+    EXPORT_LABEL,
+    EXPORT_SUFFIX,
+    RELATION_LABEL,
     ActorType,
-    ContentType,
+    EntityType,
     EventAction,
     ExportFormat,
-    ReviewStatus,
     TargetType,
 )
 from core.ids import new_id, utcnow
-from core.schemas import (
-    Claim,
-    ContentDraft,
-    ExportRecord,
-    Project,
-    ReviewEvent,
-    SourceDocument,
-    StrategyDraft,
-    as_dict,
-)
-from config.settings import ROOT
+from core.schemas import ExportRecord, GraphEdge, GraphNode, Message, ReviewEvent
+from services import graph_service, redact_service
 from services.errors import ServiceError
+from storage.repository import Repository
 
-DEFAULT_ACTOR_LABEL = "local_user"
-FILE_SAFE = re.compile(r"[^A-Za-z0-9._-]")
-
-TYPE_ZH = {
-    "intangible_heritage": "非遗",
-    "local_tourism": "文旅",
-    "cultural_product": "文创",
-    "other": "其他",
-}
-# 导出部件：让用户在 ④ 页勾选"这次要哪些"，而不是只能整包导出。
-# 章节号仍按固定槽位（2 脚本 / 3 口播 / 4 社交 / 5 来源 / 6 待核实 / 7 审核 / 8 说明），
-# 少勾一类就空着，不同项目的导出件章节号一致，便于横向比对。
-PART_STRATEGY = "strategy"
-PART_VIDEO = "video"
-PART_COPY = "copy"
-PART_POST = "post"
-PART_SOURCES = "sources"
-PART_PENDING = "pending"
-PART_EVENTS = "events"
-
-PARTS: tuple[str, ...] = (
-    PART_STRATEGY,
-    PART_VIDEO,
-    PART_COPY,
-    PART_POST,
-    PART_SOURCES,
-    PART_PENDING,
-    PART_EVENTS,
-)
-PARTS_ZH = {
-    PART_STRATEGY: "传播策略",
-    PART_VIDEO: "短视频脚本",
-    PART_COPY: "配套口播文案",
-    PART_POST: "社交文案",
-    PART_SOURCES: "来源清单",
-    PART_PENDING: "待核实清单",
-    PART_EVENTS: "审核记录",
-}
-DEFAULT_PARTS: frozenset[str] = frozenset(PARTS)
-
-CONTENT_ZH = {
-    "short_video_script": "短视频脚本",
-    "video_copy": "视频口播文案",
-    "social_post": "社交平台文案",
-}
-STATUS_ZH = {
-    "needs_review": "待核实",
-    "human_confirmed": "已人工确认",
-    "rejected": "已驳回",
-}
-ACTION_ZH = {
-    "generated": "生成",
-    "edited": "人工编辑",
-    "marked_reviewed": "审核",
-    "exported": "导出",
-}
-ACTOR_ZH = {"ai": "AI", "human": "人工", "system": "系统"}
-TARGET_ZH = {
-    "project": "项目",
-    "source": "资料",
-    "strategy": "策略",
-    "content": "内容",
-    "claim": "主张",
-    "export": "导出文件",
-}
+TITLE = "信息图谱"
 
 
-@dataclass(frozen=True, slots=True)
-class ExportDoc:
-    """导出文档的内存形态：先能预览，再决定落盘。"""
+@dataclass(frozen=True)
+class Bundle:
+    """一次导出需要的全部材料。先取一次快照，避免导出到一半数据变了。"""
 
-    project: Project
-    markdown: str
-    sources: tuple[SourceDocument, ...]
-    strategy_version: int | None
-    video_version: int | None
-    copy_version: int | None
-    post_version: int | None
-    pending: tuple[tuple[str, int, Claim], ...]
-    total_claim_count: int
-    has_demo_source: bool
-    parts: tuple[str, ...] = ()
+    nodes: tuple[GraphNode, ...]
+    edges: tuple[GraphEdge, ...]
+    messages: tuple[Message, ...]
+    generated_at: datetime
 
     @property
-    def pending_count(self) -> int:
-        return len(self.pending)
-
-
-@dataclass(frozen=True, slots=True)
-class ExportResult:
-    doc: ExportDoc
-    record: ExportRecord
-    event: ReviewEvent
-    path: Path
+    def node_by_id(self) -> dict[str, GraphNode]:
+        return {node.id: node for node in self.nodes}
 
     @property
-    def filename(self) -> str:
-        return self.path.name
+    def message_by_id(self) -> dict[str, Message]:
+        return {message.id: message for message in self.messages}
+
+    @property
+    def type_counts(self) -> Counter[str]:
+        return Counter(ENTITY_LABEL[node.etype] for node in self.nodes)
 
 
-def safe_filename(
-    project_id: str,
-    *,
-    strategy: int | None,
-    video: int | None,
-    copy: int | None = None,
-    post: int | None = None,
-    ts: str | None = None,
-) -> str:
-    """`{project_id}_{YYYYMMDD-HHMMSS}_s{sv}-v{vv}-c{cv}-p{pv}.md`（01 §11 文件名规则）。
-
-    四个版本都进文件名：只写三个时，两版口播稿会撞成同名（F-19）。
-    `ts` 只为测试注入固定时间用（真实调用不传，取当前时间）。
-    """
-    stamp = ts or datetime.now().strftime("%Y%m%d-%H%M%S")
-
-    def num(value: int | None) -> str:
-        return str(value) if value else "0"
-
-    raw = (
-        f"{project_id}_{stamp}_s{num(strategy)}-v{num(video)}"
-        f"-c{num(copy)}-p{num(post)}.md"
+def snapshot(repo: Repository) -> Bundle:
+    view = graph_service.load(repo)
+    if view.empty:
+        raise ServiceError("图谱还是空的：先去 ③ 信息图谱页点「更新图谱」，把已采纳的条目录进去。")
+    messages = repo.list_messages()
+    used = {message_id for node in view.nodes for message_id in node.message_ids}
+    return Bundle(
+        nodes=view.nodes,
+        edges=view.edges,
+        messages=tuple(message for message in messages if message.id in used),
+        generated_at=utcnow(),
     )
-    return FILE_SAFE.sub("_", raw)[:96]
 
 
-def _fmt_time(value: datetime) -> str:
+def _stamp(value: datetime) -> str:
     return value.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
-def _cell(text: str) -> str:
-    """表格单元格：竖线会拆列、换行会拆行，统一压平。"""
-    return (text or "").replace("|", "／").replace("\n", " ").strip()
+def _file_stamp(value: datetime) -> str:
+    return value.astimezone().strftime("%Y%m%d-%H%M%S")
 
 
-def _as_dict(item: object) -> dict:
-    return as_dict(item)
+def _source_titles(bundle: Bundle, node: GraphNode) -> str:
+    by_id = bundle.message_by_id
+    titles = [by_id[item].title for item in node.message_ids if item in by_id]
+    if not titles:
+        return "—"
+    head = "、".join(titles[:3])
+    return head if len(titles) <= 3 else f"{head} 等 {len(titles)} 条"
 
 
-def _claims_table(claims: list[Claim], sources: dict[str, str]) -> str:
-    if not claims:
-        return "_本版没有提取到事实性主张。_\n"
-    lines = [
-        "| 序号 | 主张 | 状态 | 已关联来源 | 备注 |",
-        "| --- | --- | --- | --- | --- |",
-    ]
-    for claim in claims:
-        refs = "、".join(
-            f"{sid}《{sources.get(sid, '来源已删除')}》" for sid in claim.candidate_source_ids
-        ) or "—"
-        note = _cell(claim.reviewer_note) or "—"
-        mark = {"needs_review": "🟡", "human_confirmed": "🟢", "rejected": "🔴"}[claim.review_status.value]
+def _cell(text: str, limit: int = 80) -> str:
+    cleaned = " ".join(str(text or "").split()).replace("|", "／")
+    return cleaned if len(cleaned) <= limit else f"{cleaned[:limit]}…"
+
+
+def build_markdown(bundle: Bundle, *, include_full_sources: bool = False) -> str:
+    lines: list[str] = [f"# {TITLE}", ""]
+    lines.append(
+        f"> 生成时间：{_stamp(bundle.generated_at)}　·　"
+        f"{len(bundle.nodes)} 个实体　·　{len(bundle.edges)} 条关系　·　"
+        f"来自 {len(bundle.messages)} 条消息"
+    )
+    lines += ["", "> 本文件只包含**人工采纳**的条目；模型原始输出与被驳回项不在其中。", ""]
+
+    lines += ["## 一、概览", "", "| 实体类型 | 数量 |", "| --- | --- |"]
+    for label, count in bundle.type_counts.most_common():
+        lines.append(f"| {label} | {count} |")
+    lines.append(f"| **合计** | **{len(bundle.nodes)}** |")
+    lines.append("")
+
+    lines += ["## 二、实体", ""]
+    by_type: dict[str, list[GraphNode]] = {}
+    for node in bundle.nodes:
+        by_type.setdefault(ENTITY_LABEL[node.etype], []).append(node)
+    for label, items in by_type.items():
+        lines += [f"### {label}（{len(items)}）", ""]
+        lines += ["| 名称 | 说明 | 提及 | 别名 | 来源消息 |", "| --- | --- | --- | --- | --- |"]
+        for node in items:
+            lines.append(
+                f"| **{_cell(node.name, 24)}** | {_cell(node.description, 90)} | "
+                f"{node.mention_count} | {_cell('、'.join(node.aliases), 40) or '—'} | "
+                f"{_cell(_source_titles(bundle, node), 60)} |"
+            )
+        lines.append("")
+
+    lines += ["## 三、关系", ""]
+    node_by_id = bundle.node_by_id
+    if bundle.edges:
+        lines += [
+            "| 起点 | 关系 | 终点 | 说明 | 置信度 | 支持 |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for edge in bundle.edges:
+            left = node_by_id.get(edge.from_node)
+            right = node_by_id.get(edge.to_node)
+            lines.append(
+                f"| {_cell(left.name if left else '?', 24)} | "
+                f"{RELATION_LABEL[edge.rtype]} | "
+                f"{_cell(right.name if right else '?', 24)} | "
+                f"{_cell(edge.description, 80)} | {edge.weight:.2f} | {edge.support} |"
+            )
+    else:
+        lines.append("（没有已采纳的关系。实体之间还没有连起来，不影响实体本身可用。）")
+    lines.append("")
+
+    lines += ["## 四、实体速查", "", "| 实体 | 类型 | 说明 |", "| --- | --- | --- |"]
+    for node in bundle.nodes:
         lines.append(
-            f"| {claim.seq} | {_cell(claim.text)} | {mark} {STATUS_ZH[claim.review_status.value]} "
-            f"| {_cell(refs)} | {note} |"
+            f"| {_cell(node.name, 24)} | {ENTITY_LABEL[node.etype]} | {_cell(node.description, 90) or '—'} |"
         )
-    return "\n".join(lines) + "\n"
+    lines.append("")
 
-
-def _strategy_section(strategy: StrategyDraft | None) -> str:
-    if strategy is None:
-        return "## 1 传播策略\n\n_尚未生成策略。_\n"
-    parts = [f"## 1 传播策略（v{strategy.version}）\n"]
-
-    parts.append("\n### 1.1 传播目标\n")
-    parts.append(f"{strategy.objective.strip() or '—'}\n")
-
-    parts.append("\n### 1.2 受众洞察\n")
-    parts.append("> 带〔假设〕标记的条目是推断，未经真实受众访谈验证。\n\n")
-    if strategy.audience_insights:
-        for item in strategy.audience_insights:
-            data = _as_dict(item)
-            tag = "〔假设，待验证〕 " if data.get("is_assumption", True) else ""
-            parts.append(f"- {tag}{data.get('text', '')}\n")
-    else:
-        parts.append("_无_\n")
-
-    parts.append("\n### 1.3 核心信息\n")
-    if strategy.key_messages:
-        for item in strategy.key_messages:
-            data = _as_dict(item)
-            priority = data.get("priority")
-            tail = f"（优先级 {priority}）" if priority not in (None, "") else ""
-            parts.append(f"- {data.get('text', '')}{tail}\n")
-    else:
-        parts.append("_无_\n")
-
-    parts.append("\n### 1.4 内容支柱\n")
-    if strategy.content_pillars:
-        for item in strategy.content_pillars:
-            data = _as_dict(item)
-            parts.append(f"- **{data.get('name', '')}**：{data.get('angle', '')}\n")
-    else:
-        parts.append("_无_\n")
-
-    parts.append("\n### 1.5 渠道计划\n")
-    if strategy.channel_plan:
-        for item in strategy.channel_plan:
-            data = _as_dict(item)
-            parts.append(
-                f"- **{data.get('platform', '')}** · 频次 {data.get('cadence', '')}："
-                f"{data.get('note', '')}\n"
-            )
-    else:
-        parts.append("_无_\n")
-
-    parts.append("\n### 1.6 执行清单\n")
-    if strategy.execution_checklist:
-        for i, item in enumerate(strategy.execution_checklist, start=1):
-            data = _as_dict(item)
-            parts.append(
-                f"{i}. {data.get('step', '')} — 责任：{data.get('owner', '')}；"
-                f"时间：{data.get('due_hint', '')}\n"
-            )
-    else:
-        parts.append("_无_\n")
-
-    parts.append("\n### 1.7 仍需补充的信息\n")
-    if strategy.missing_information:
-        for item in strategy.missing_information:
-            parts.append(f"- {item}\n")
-    else:
-        parts.append("_无（模型未声明缺口，不代表资料已充分）_\n")
-    return "".join(parts)
-
-
-def _content_section(index: int, draft: ContentDraft | None, claims: list[Claim], sources: dict[str, str]) -> str:
-    title = f"## {index} {CONTENT_ZH[draft.content_type.value]}" if draft else ""
-    if draft is None:
-        return f"{title}\n\n_尚未生成。_\n"
-    parts = [f"{title}（v{draft.version}）\n"]
-    parts.append(f"\n### {index}.1 标题\n\n{draft.title.strip() or '—'}\n")
-    parts.append(f"\n### {index}.2 正文\n\n{draft.body.strip()}\n")
-
-    sections = draft.structured_sections or {}
-    if draft.content_type.value == "short_video_script" and sections.get("shots"):
-        parts.append(f"\n### {index}.3 分镜\n")
-        # 列与预设文档的「分镜表最小字段集」一致：镜号 / 时间码 / 景别 / 画面 / 口播 / 音效 / 时长
-        parts.append(
-            "| 镜号 | 时间码 | 景别 | 画面 | 口播 | 音效/BGM | 时长(s) |\n"
-            "| --- | --- | --- | --- | --- | --- | --- |\n"
+    lines += ["## 五、来源消息", ""]
+    for message in bundle.messages:
+        when = (
+            message.sent_at.astimezone().strftime("%Y-%m-%d %H:%M")
+            if message.sent_at
+            else "时间未记录"
         )
-        for shot in sections["shots"]:
-            data = _as_dict(shot)
-            parts.append(
-                f"| {data.get('no', '')} | {_cell(str(data.get('timecode', '') or '—'))} "
-                f"| {_cell(str(data.get('shot_size', '') or '—'))} "
-                f"| {_cell(str(data.get('visual', '')))} "
-                f"| {_cell(str(data.get('vo', '')))} "
-                f"| {_cell(str(data.get('audio', '') or '—'))} "
-                f"| {data.get('duration_s', '')} |\n"
-            )
-    if draft.content_type.value == "video_copy" and sections.get("segments"):
-        parts.append(f"\n### {index}.3 分段口播\n")
-        rows = [f"| 段 | 对应镜号 | 时长(s) | 口播 |", "| --- | --- | --- | --- |"]
-        for segment in sections["segments"]:
-            data = segment if isinstance(segment, dict) else {}
-            rows.append(
-                "| "
-                + " | ".join(
-                    [
-                        _cell(str(data.get("no", ""))),
-                        _cell(str(data.get("shot_no", ""))),
-                        _cell(str(data.get("duration_s", ""))),
-                        _cell(str(data.get("speech", ""))),
-                    ]
-                )
-                + " |"
-            )
-        parts.append("\n".join(rows) + "\n")
+        sender = f"　·　{message.sender}" if message.sender else ""
+        lines += [f"### {message.title}", "", f"> {when}{sender}　·　{message.channel.value}", ""]
+        excerpt = " ".join(message.raw_text.split())
+        if include_full_sources:
+            lines += [excerpt, ""]
+        else:
+            lines += [excerpt[:300] + ("…" if len(excerpt) > 300 else ""), ""]
 
-    if draft.content_type.value == "social_post" and sections.get("hashtags"):
-        tags = " ".join(f"#{tag.lstrip('#')}" for tag in sections["hashtags"])
-        parts.append(f"\n### {index}.3 话题标签\n\n{tags}\n")
-
-    parts.append(f"\n### {index}.4 主张、来源与审核状态\n\n")
-    parts.append(_claims_table(claims, sources))
-    return "".join(parts)
-
-
-def _sources_section(sources: tuple[SourceDocument, ...], index: int = 4) -> str:
-    parts = [f"## {index} 来源清单\n\n"]
-    if not sources:
-        return "".join(parts) + "_没有录入任何资料——本文件的所有主张都无从核实。_\n"
-    parts.append("| source_id | 标题 | 类型 | 演示数据 |\n| --- | --- | --- | --- |\n")
-    for source in sources:
-        demo = "是（虚构演示资料）" if source.is_demo_data else "否"
-        parts.append(f"| {source.source_id} | {_cell(source.title)} | {source.source_type.value} | {demo} |\n")
-    return "".join(parts)
-
-
-def _pending_section(
-    doc_claims: list[tuple[str, int, Claim]], index: int = 5
-) -> str:
-    parts = [f"## {index} 待核实清单\n\n"]
-    if not doc_claims:
-        return "".join(parts) + "本版无待核实项。\n"
-    parts.append(
-        f"**本版仍有 {len(doc_claims)} 条主张未经人工确认**，不得作为事实依据对外引用。\n\n"
-    )
-    parts.append("| 内容类型 | 版本 | 序号 | 主张 | 已关联来源 | 备注 |\n| --- | --- | --- | --- | --- | --- |\n")
-    for type_zh, version, claim in doc_claims:
-        refs = "、".join(claim.candidate_source_ids) or "—"
-        parts.append(
-            f"| {type_zh} | v{version} | {claim.seq} | {_cell(claim.text)} | {_cell(refs)} "
-            f"| {_cell(claim.reviewer_note) or '—'} |\n"
-        )
-    return "".join(parts)
-
-
-def _code(value: object) -> str:
-    """枚举取 .value，普通字符串原样返回。
-
-    `ReviewEvent.before_status/after_status` 在领域模型里是 `str`（不是枚举），
-    而其它字段是 StrEnum——渲染层如果一律 `x.value`，一遇到审核事件就崩。
-    """
-    return value.value if hasattr(value, "value") else str(value)
-
-
-def _events_section(
-    events: list[ReviewEvent],
-    content_names: dict[str, str] | None = None,
-    index: int = 6,
-) -> str:
-    content_names = content_names or {}
-    parts = [f"## {index} 审核记录\n\n"]
-    if not events:
-        return "".join(parts) + "_无记录。_\n"
-    parts.append("| 时间 | 动作 | 目标 | 状态变化 | 执行者 | 备注 |\n| --- | --- | --- | --- | --- | --- |\n")
-    for event in events:
-        change = ""
-        if event.before_status or event.after_status:
-            before = STATUS_ZH.get(_code(event.before_status), "—") if event.before_status else "—"
-            after = STATUS_ZH.get(_code(event.after_status), "—") if event.after_status else "—"
-            change = f"{before} → {after}"
-        target = _code(event.target_type)
-        if target == "content":
-            target = content_names.get(event.target_id, "content")
-        actor = ACTOR_ZH.get(_code(event.actor_type), _code(event.actor_type))
-        if event.actor_type is ActorType.human:
-            actor = f"{actor}（{_cell(event.actor_label)}）"
-        parts.append(
-            f"| {_fmt_time(event.created_at)} | {ACTION_ZH.get(_code(event.action), _code(event.action))} "
-            f"| {target} v{event.target_version or '-'} "
-            f"| {change or '—'} | {actor} | {_cell(event.note) or '—'} |\n"
-        )
-    return "".join(parts)
-
-
-def _pick_versioned(items, version: int | None, label: str):
-    """按版本号挑一版；None 表示最新。挑不到就报中文错，不做静默回退。"""
-    if version is None:
-        return items[0] if items else None
-    for item in items:
-        if item.version == version:
-            return item
-    raise ServiceError(f"{label}没有 v{version} 这一版，请刷新页面重新选择。")
-
-
-def build_markdown(
-    project_id: str,
-    *,
-    repo,
-    parts: frozenset[str] | None = None,
-    strategy_version: int | None = None,
-    video_version: int | None = None,
-    copy_version: int | None = None,
-    post_version: int | None = None,
-) -> ExportDoc:
-    """组装导出文档（不落盘）。UI 预览与真正导出共用这一个函数。
-
-    `parts` 决定导出哪些部件（默认全含）；章节号是固定槽位，少一类就空着。
-    四个 `*_version` 决定每一块取哪一版（None = 最新）——导出"上周那一版脚本"是
-    真实需求：文案改坏了要能拿回上一版去发，所以版本必须可选、且要选得对。
-    """
-    chosen = frozenset(parts) if parts is not None else DEFAULT_PARTS
-    # 待核实清单不是可选项：它是这份文件的底线，永远附在正文之后。
-    # 用 `rendered` 判断渲染哪些节，`doc.parts` 也按它如实回填——读者打开文件就能看到第 6 节。
-    rendered = chosen | {PART_PENDING}
-    project = repo.get_project(project_id)
-    if project is None:
-        raise ServiceError(f"项目不存在：{project_id}")
-
-    sources = tuple(repo.list_sources(project_id))
-    source_titles = {s.source_id: s.title for s in sources}
-    strategies = repo.list_strategies(project_id)
-    strategy = _pick_versioned(strategies, strategy_version, "传播策略")
-
-    contents = repo.list_contents(project_id)
-    by_type: dict[ContentType, list] = {}
-    for draft in sorted(contents, key=lambda d: d.version, reverse=True):
-        by_type.setdefault(draft.content_type, []).append(draft)
-
-    video = _pick_versioned(by_type.get(ContentType.short_video_script, []), video_version, "短视频脚本")
-    video_copy = _pick_versioned(by_type.get(ContentType.video_copy, []), copy_version, "视频文案")
-    post = _pick_versioned(by_type.get(ContentType.social_post, []), post_version, "社交文案")
-    video_claims = repo.claims_for_content(video.id) if video else []
-    copy_claims = repo.claims_for_content(video_copy.id) if video_copy else []
-    post_claims = repo.claims_for_content(post.id) if post else []
-    wanted = {
-        ContentType.short_video_script: PART_VIDEO,
-        ContentType.video_copy: PART_COPY,
-        ContentType.social_post: PART_POST,
-    }
-    blocks = [
-        (draft, claims)
-        for draft, claims in (
-            (video, video_claims),
-            (video_copy, copy_claims),
-            (post, post_claims),
-        )
-        if draft is not None and wanted[draft.content_type] in chosen
+    lines += [
+        "## 六、说明",
+        "",
+        "- 实体与关系均由模型从消息中抽取，并经人工逐条采纳后才进入本图谱。",
+        "- 「提及」是同一个实体在已采纳条目里出现的次数，不是原文词频。",
+        "- 关系方向按原文语义保留；「相关」类关系不区分方向。",
+        "",
     ]
-
-    pending: list[tuple[str, int, Claim]] = []
-    for draft, claims in blocks:
-        if draft is None:
-            continue
-        for claim in claims:
-            if claim.review_status is ReviewStatus.needs_review:
-                pending.append((CONTENT_ZH[draft.content_type.value], draft.version, claim))
-    pending.sort(key=lambda item: (item[0], item[1], item[2].seq))
-
-    # 事实状态只统计**本文实际渲染**的主张：没勾的内容块不进文件，也不该进分母；
-    # 「已驳回」是人工处理过的负面结论，不是"已确认"，必须单独计。
-    rendered_claims = [claim for _draft, claims in blocks for claim in claims]
-    confirmed_n = sum(
-        1 for claim in rendered_claims if claim.review_status is ReviewStatus.human_confirmed
-    )
-    rejected_n = sum(
-        1 for claim in rendered_claims if claim.review_status is ReviewStatus.rejected
-    )
-    total_claims = len(rendered_claims)
-    has_demo = any(s.is_demo_data for s in sources)
-
-    # 只列出本文真正包含的块：没勾的部件不该出现在"当前版本"里误导读者。
-    version_bits: list[str] = []
-    if PART_STRATEGY in chosen and strategy is not None:
-        version_bits.append(f"策略 v{strategy.version}")
-    if PART_VIDEO in chosen and video is not None:
-        version_bits.append(f"短视频 v{video.version}")
-    if PART_COPY in chosen and video_copy is not None:
-        version_bits.append(f"视频文案 v{video_copy.version}")
-    if PART_POST in chosen and post is not None:
-        version_bits.append(f"文案 v{post.version}")
-    if total_claims:
-        fact_line = (
-            f"- 事实状态：已确认 {confirmed_n} 条 / 待核实 {len(pending)} 条 / 已驳回 {rejected_n} 条"
-            f"（共 {total_claims} 条，只统计本文实际导出的内容）\n"
-        )
-    else:
-        fact_line = "- 事实状态：本次没有导出内容稿，文件内没有需要核对的主张\n"
-
-    head = [f"# {project.name} 传播方案\n\n"]
-    if pending:
-        head.append(
-            f"> ⚠️ 本次导出含 **{len(pending)} 条待核实主张**，未作为事实依据；"
-            "引用前请逐条核对来源。\n\n"
-        )
-    if has_demo:
-        head.append("> 🧪 本项目的资料为**虚构演示数据**，仅用于展示工作流，不可当作真实调研结论。\n\n")
-    head.append(
-        f"- 项目类型：{TYPE_ZH.get(project.project_type.value, project.project_type.value)}\n"
-        f"- 传播目标：{project.goals.strip() or '—'}\n"
-        f"- 目标受众：{project.audiences.strip() or '—'}\n"
-        f"- 当前版本：{' / '.join(version_bits) or '—'}\n"
-        f"{fact_line}"
-        f"- 导出时间：{datetime.now().astimezone().strftime('%Y-%m-%d %H:%M')}\n"
-        f"- 生成方式：CreatorFlow（AI 生成 + 人工审核留痕）\n\n"
-    )
+    return "\n".join(lines)
 
 
-    # 章节号固定按"内容类型槽位"分配，缺哪类就空着——这样不同项目的导出件
-    # 章节号一致，评委/队友横向比对时不会错位。
-    SLOTS = {
-        ContentType.short_video_script: 2,
-        ContentType.video_copy: 3,
-        ContentType.social_post: 4,
+def build_json(bundle: Bundle) -> str:
+    payload = {
+        "title": TITLE,
+        "generated_at": bundle.generated_at.isoformat(),
+        "counts": {
+            "nodes": len(bundle.nodes),
+            "edges": len(bundle.edges),
+            "messages": len(bundle.messages),
+        },
+        "nodes": [
+            {
+                "id": node.id,
+                "name": node.name,
+                "type": node.etype.value,
+                "type_label": ENTITY_LABEL[node.etype],
+                "description": node.description,
+                "aliases": node.aliases,
+                "message_ids": node.message_ids,
+                "mention_count": node.mention_count,
+            }
+            for node in bundle.nodes
+        ],
+        "edges": [
+            {
+                "id": edge.id,
+                "from": edge.from_node,
+                "to": edge.to_node,
+                "type": edge.rtype.value,
+                "type_label": RELATION_LABEL[edge.rtype],
+                "description": edge.description,
+                "weight": edge.weight,
+                "support": edge.support,
+            }
+            for edge in bundle.edges
+        ],
+        "messages": [
+            {
+                "id": message.id,
+                "title": message.title,
+                "channel": message.channel.value,
+                "sender": message.sender,
+                "sent_at": message.sent_at.isoformat() if message.sent_at else None,
+                "raw_text": message.raw_text,
+            }
+            for message in bundle.messages
+        ],
     }
-    sections_html: list[str] = []
-    for draft, claims in blocks:
-        sections_html.append(
-            _content_section(SLOTS[draft.content_type], draft, claims, source_titles)
-        )
-        sections_html.append("\n")
+    return json.dumps(payload, ensure_ascii=False, indent=2)
 
-    body: list[str] = []
-    if PART_STRATEGY in chosen:
-        body.extend([_strategy_section(strategy), "\n"])
-    body.extend(sections_html)
-    if PART_SOURCES in chosen:
-        body.extend([_sources_section(sources, 5), "\n"])
-    # 第 6 节不可省略：即使没有待核实项也要写出"本版无待核实项"，
-    # 否则读者无法区分"确实没有"与"这一节被漏掉了"。
-    body.extend([_pending_section(pending, 6), "\n"])
-    if PART_EVENTS in chosen:
-        body.extend([
-            _events_section(
-                list(repo.list_events(project_id, limit=200)),
-                {
-                    d.id: CONTENT_ZH[d.content_type.value]
-                    for d in (video, video_copy, post)
-                    if d is not None
-                },
-                7,
-            ),
-            "\n",
-        ])
-    body.extend([
-        "## 8 说明\n\n"
-        "- 本文件的策略与文案由大模型基于项目资料生成，`llm_mode` 见项目内运行记录。\n"
-        "- 主张与来源的关联由程序校验（来源必须真实存在），但**来源存在 ≠ 事实已确认**。\n"
-        "- 审核状态只能由人工在应用内点击确认，模型无法自行写入。\n"
-        "- 未确认的主张在本文中以 🟡 标注，并**始终**汇总在第 6 节「待核实清单」；"
-        "请勿将其改写为既定事实。\n",
-    ])
 
-    return ExportDoc(
-        project=project,
-        markdown="".join(head + body),
-        sources=sources,
-        strategy_version=strategy.version if strategy else None,
-        video_version=video.version if video else None,
-        copy_version=video_copy.version if video_copy else None,
-        post_version=post.version if post else None,
-        pending=tuple(pending),
-        total_claim_count=total_claims,
-        has_demo_source=has_demo,
-        parts=tuple(p for p in PARTS if p in rendered),
+def build_csv(bundle: Bundle) -> str:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(
+        ["记录类型", "ID", "名称/起点", "类型/关系", "终点", "说明", "提及/支持", "来源消息"]
     )
-
-
-def allowed_export_roots() -> tuple[Path, ...]:
-    """导出目标只允许落在项目目录或用户主目录下。
-
-    导出目录曾经是随手指定的绝对路径（审计 S-04）：一个填错的位置就能
-    在系统盘任意目录建文件夹、写 .md。这里把边界收窄到"项目里"和
-    "自己的用户目录里"（桌面/文档/下载都在其下），既不挡正常交付，也
-    不会往 C:/Windows、Program Files 这类地方写东西。
-    """
-    return (Path(ROOT).resolve(), Path.home().resolve())
-
-
-def resolve_export_dir(export_dir: str | Path) -> Path:
-    """把用户填的目录变成绝对路径，并检查它确实落在允许的根下面。
-
-    相对路径按项目根目录解释（不按当前工作目录，避免双击启动时位置不同）；
-    .. 会在 resolve() 里展开，所以 exports/../../Windows 也会被拦下。
-    """
-    raw = Path(str(export_dir)).expanduser()
-    if not str(raw).strip():
-        raise ServiceError("导出目录不能为空：先填一个文件夹，或直接用默认的 exports/。")
-    if not raw.is_absolute():
-        raw = Path(ROOT) / raw
-    folder = raw.resolve()
-    roots = allowed_export_roots()
-    if not any(folder == root or root in folder.parents for root in roots):
-        shown = "、".join(str(root) for root in roots)
-        raise ServiceError(
-            f"导出目录只能放在项目目录或用户目录下（{shown}），收到：{folder}。"
-            "换一个位置再试，例如项目里的 exports/，或桌面上的一个文件夹。"
+    for node in bundle.nodes:
+        writer.writerow(
+            [
+                "实体",
+                node.id,
+                node.name,
+                ENTITY_LABEL[node.etype],
+                "",
+                node.description,
+                node.mention_count,
+                _source_titles(bundle, node),
+            ]
         )
-    if folder.exists() and not folder.is_dir():
-        raise ServiceError(f"导出目录指向的是一个文件，不是文件夹：{folder}")
-    return folder
+    node_by_id = bundle.node_by_id
+    for edge in bundle.edges:
+        left = node_by_id.get(edge.from_node)
+        right = node_by_id.get(edge.to_node)
+        writer.writerow(
+            [
+                "关系",
+                edge.id,
+                left.name if left else "",
+                RELATION_LABEL[edge.rtype],
+                right.name if right else "",
+                edge.description,
+                edge.support,
+                "",
+            ]
+        )
+    return buffer.getvalue()
 
 
-def export_markdown(
-    project_id: str,
+def build_mermaid(bundle: Bundle) -> str:
+    """Mermaid：文本即图。节点用 id（保证唯一），标签里放中文名与类型。"""
+
+    def label(text: str) -> str:
+        return text.replace('"', "＂").replace("\n", " ")
+
+    lines = ["%% 信息图谱（仅含人工采纳的条目）", "graph LR"]
+    for node in bundle.nodes:
+        lines.append(
+            f'  {node.id}["{label(node.name)}<br/>{ENTITY_LABEL[node.etype]}"]'
+        )
+    node_by_id = bundle.node_by_id
+    for edge in bundle.edges:
+        if edge.from_node not in node_by_id or edge.to_node not in node_by_id:
+            continue
+        lines.append(f"  {edge.from_node} -->|{RELATION_LABEL[edge.rtype]}| {edge.to_node}")
+    for node in bundle.nodes:
+        lines.append(f"  class {node.id} {node.etype.value};")
+    lines += [
+        "  classDef person fill:#f6e7c1,stroke:#8a6d3b,color:#2b2b2b;",
+        "  classDef organization fill:#dce9f5,stroke:#3b5f8a,color:#2b2b2b;",
+        "  classDef place fill:#dff0e0,stroke:#3c7a4a,color:#2b2b2b;",
+        "  classDef event fill:#f5dede,stroke:#8a3b3b,color:#2b2b2b;",
+        "  classDef concept fill:#e8e2f5,stroke:#5f4a8a,color:#2b2b2b;",
+        "  classDef object fill:#f2ecd9,stroke:#7a6a3a,color:#2b2b2b;",
+        "  classDef time fill:#e6e6e6,stroke:#666666,color:#2b2b2b;",
+        "  classDef quantity fill:#e6e6e6,stroke:#666666,color:#2b2b2b;",
+        "  classDef other fill:#eeeeee,stroke:#777777,color:#2b2b2b;",
+    ]
+    return "\n".join(lines)
+
+
+def build_graphml(bundle: Bundle) -> str:
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<graphml xmlns="http://graphml.graphdrawing.org/xmlns" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:schemaLocation="http://graphml.graphdrawing.org/xmlns '
+        'http://graphml.graphdrawing.org/xmlns/1.0/graphml.xsd">',
+        '  <key id="label" for="all" attr.name="label" attr.type="string"/>',
+        '  <key id="type" for="all" attr.name="type" attr.type="string"/>',
+        '  <key id="description" for="all" attr.name="description" attr.type="string"/>',
+        '  <key id="mentions" for="node" attr.name="mentions" attr.type="int"/>',
+        '  <key id="weight" for="edge" attr.name="weight" attr.type="double"/>',
+        '  <key id="support" for="edge" attr.name="support" attr.type="int"/>',
+        '  <graph id="info-graph" edgedefault="directed">',
+    ]
+    for node in bundle.nodes:
+        lines.append(
+            f'    <node id="{node.id}">'
+            f'<data key="label">{xml_escape(node.name)}</data>'
+            f'<data key="type">{node.etype.value}</data>'
+            f'<data key="description">{xml_escape(node.description)}</data>'
+            f'<data key="mentions">{node.mention_count}</data>'
+            "</node>"
+        )
+    for edge in bundle.edges:
+        lines.append(
+            f'    <edge id="{edge.id}" source="{edge.from_node}" target="{edge.to_node}">'
+            f'<data key="label">{xml_escape(RELATION_LABEL[edge.rtype])}</data>'
+            f'<data key="type">{edge.rtype.value}</data>'
+            f'<data key="description">{xml_escape(edge.description)}</data>'
+            f'<data key="weight">{edge.weight}</data>'
+            f'<data key="support">{edge.support}</data>'
+            "</edge>"
+        )
+    lines += ["  </graph>", "</graphml>"]
+    return "\n".join(lines)
+
+
+_PALETTE: dict[EntityType, str] = {
+    EntityType.person: "#c8973f",
+    EntityType.organization: "#4a7ba7",
+    EntityType.place: "#4f9a63",
+    EntityType.event: "#b45f5f",
+    EntityType.concept: "#7c68a8",
+    EntityType.object: "#a08950",
+    EntityType.time: "#8a8a8a",
+    EntityType.quantity: "#8a8a8a",
+    EntityType.other: "#9a9a9a",
+}
+
+
+def build_html(bundle: Bundle) -> str:
+    """单文件交互图谱：离线可开，点节点看详情，不依赖任何外部脚本。"""
+    positions = graph_service.layout(bundle.nodes, bundle.edges, width=960.0, height=620.0)
+    nodes_payload = [
+        {
+            "id": node.id,
+            "name": node.name,
+            "type_label": ENTITY_LABEL[node.etype],
+            "description": node.description,
+            "aliases": node.aliases,
+            "mentions": node.mention_count,
+            "sources": _source_titles(bundle, node),
+            "x": round(positions.get(node.id, (480.0, 310.0))[0], 1),
+            "y": round(positions.get(node.id, (480.0, 310.0))[1], 1),
+            "color": _PALETTE.get(node.etype, "#9a9a9a"),
+        }
+        for node in bundle.nodes
+    ]
+    edges_payload = [
+        {
+            "from": edge.from_node,
+            "to": edge.to_node,
+            "label": RELATION_LABEL[edge.rtype],
+            "description": edge.description,
+            "support": edge.support,
+        }
+        for edge in bundle.edges
+    ]
+    data = json.dumps({"nodes": nodes_payload, "edges": edges_payload}, ensure_ascii=False).replace(
+        "</", "<\\/"
+    )
+    generated = _stamp(bundle.generated_at)
+    legend = "".join(
+        f'<span class="lg"><i style="background:{_PALETTE[etype]}"></i>{ENTITY_LABEL[etype]}</span>'
+        for etype in sorted({node.etype for node in bundle.nodes}, key=lambda item: item.value)
+    )
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{TITLE} · {generated}</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; background:#f4f1e9; color:#23211d;
+         font-family: "Songti SC", "Noto Serif SC", Georgia, serif; }}
+  header {{ padding:24px 32px 10px; border-bottom:1px solid #d8d2c2; }}
+  h1 {{ margin:0 0 6px; font-size:25px; letter-spacing:.06em; font-weight:600; }}
+  .meta {{ font-family: ui-monospace, Menlo, Consolas, monospace; font-size:12px; color:#6d6759; }}
+  .legend {{ display:flex; gap:14px; flex-wrap:wrap; margin-top:10px; font-size:12px; color:#55503f; }}
+  .lg {{ display:inline-flex; align-items:center; gap:6px; }}
+  .lg i {{ width:9px; height:9px; border-radius:50%; display:inline-block; }}
+  main {{ display:grid; grid-template-columns:minmax(0,1fr) 320px; }}
+  #stage {{ position:relative; height:calc(100vh - 152px); min-height:460px; }}
+  svg {{ width:100%; height:100%; display:block; }}
+  aside {{ border-left:1px solid #d8d2c2; padding:20px 22px; overflow:auto;
+           height:calc(100vh - 152px); background:#faf8f1; }}
+  aside h2 {{ font-size:16px; margin:4px 0 8px; }}
+  aside .type {{ font-size:11px; letter-spacing:.14em; color:#8a8271; }}
+  aside p {{ font-size:13px; line-height:1.7; color:#4a463c; }}
+  aside .k {{ font-size:11px; color:#8a8271; margin-top:14px; line-height:1.7; }}
+  footer {{ padding:8px 32px; border-top:1px solid #d8d2c2; font-size:11px; color:#8a8271;
+            font-family: ui-monospace, Menlo, Consolas, monospace; }}
+  .edge {{ stroke:#b9b2a0; stroke-width:1; }}
+  .node circle {{ stroke:#faf8f1; stroke-width:2; cursor:pointer; }}
+  .node text {{ font-size:11px; fill:#2b2820; pointer-events:none; }}
+  .dim {{ opacity:.15; }}
+</style>
+</head>
+<body>
+<header>
+  <h1>{TITLE}</h1>
+  <div class="meta">生成 {generated} · {len(bundle.nodes)} 实体 · {len(bundle.edges)} 关系 · {len(bundle.messages)} 条来源消息</div>
+  <div class="legend">{legend}</div>
+</header>
+<main>
+  <div id="stage"><svg id="canvas" viewBox="0 0 960 620" preserveAspectRatio="xMidYMid meet"></svg></div>
+  <aside>
+    <div class="type" id="d-type">节点详情</div>
+    <h2 id="d-name">点一个节点</h2>
+    <p id="d-desc">图上的每一条都经过人工采纳；被驳回的条目不在其中。</p>
+    <div class="k" id="d-meta"></div>
+  </aside>
+</main>
+<footer>CreatorFlow · 消息信息图谱 · 仅含人工采纳条目</footer>
+<script>
+const DATA = {data};
+const NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("canvas");
+const byId = Object.fromEntries(DATA.nodes.map(n => [n.id, n]));
+const adj = {{}};
+DATA.edges.forEach(e => {{
+  (adj[e.from] = adj[e.from] || new Set()).add(e.to);
+  (adj[e.to] = adj[e.to] || new Set()).add(e.from);
+}});
+function el(tag, attrs) {{
+  const node = document.createElementNS(NS, tag);
+  for (const key in attrs) node.setAttribute(key, attrs[key]);
+  return node;
+}}
+const gEdges = el("g", {{}});
+const gNodes = el("g", {{}});
+svg.append(gEdges, gNodes);
+DATA.edges.forEach(e => {{
+  const a = byId[e.from], b = byId[e.to];
+  if (!a || !b) return;
+  const line = el("line", {{x1:a.x, y1:a.y, x2:b.x, y2:b.y, class:"edge"}});
+  line.dataset.from = e.from; line.dataset.to = e.to;
+  gEdges.append(line);
+}});
+DATA.nodes.forEach(n => {{
+  const g = el("g", {{class:"node", transform:`translate(${{n.x}},${{n.y}})`}});
+  g.dataset.id = n.id;
+  const r = 7 + Math.min(9, n.mentions);
+  g.append(el("circle", {{r:r, fill:n.color}}));
+  const t = el("text", {{x:r+5, y:4}});
+  t.textContent = n.name;
+  g.append(t);
+  gNodes.append(g);
+}});
+function clearSelection() {{
+  document.querySelectorAll(".node").forEach(n => n.classList.remove("dim"));
+  document.querySelectorAll(".edge").forEach(e => e.classList.remove("dim"));
+}}
+function select(id) {{
+  clearSelection();
+  const keep = adj[id] || new Set();
+  document.querySelectorAll(".node").forEach(n => {{
+    if (n.dataset.id !== id && !keep.has(n.dataset.id)) n.classList.add("dim");
+  }});
+  document.querySelectorAll(".edge").forEach(e => {{
+    if (e.dataset.from !== id && e.dataset.to !== id) e.classList.add("dim");
+  }});
+  const n = byId[id];
+  document.getElementById("d-type").textContent = n.type_label;
+  document.getElementById("d-name").textContent = n.name;
+  document.getElementById("d-desc").textContent = n.description || "（模型未给说明）";
+  document.getElementById("d-meta").textContent =
+    `提及 ${{n.mentions}} 次 · 来源：${{n.sources}}` +
+    (n.aliases && n.aliases.length ? ` · 别名：${{n.aliases.join("、")}}` : "");
+}}
+gNodes.addEventListener("click", ev => {{
+  const g = ev.target.closest(".node");
+  if (g) select(g.dataset.id);
+}});
+svg.addEventListener("click", ev => {{
+  if (!ev.target.closest(".node")) clearSelection();
+}});
+</script>
+</body>
+</html>"""
+
+
+_BUILDERS = {
+    ExportFormat.markdown: build_markdown,
+    ExportFormat.json: build_json,
+    ExportFormat.csv: build_csv,
+    ExportFormat.mermaid: build_mermaid,
+    ExportFormat.html: build_html,
+    ExportFormat.graphml: build_graphml,
+}
+
+
+def _target_path(settings: Settings, fmt: ExportFormat, generated_at: datetime) -> Path:
+    settings.export_dir.mkdir(parents=True, exist_ok=True)
+    base = f"graph-{_file_stamp(generated_at)}"
+    candidate = settings.export_dir / f"{base}{EXPORT_SUFFIX[fmt]}"
+    index = 2
+    while candidate.exists():
+        candidate = settings.export_dir / f"{base}-{index}{EXPORT_SUFFIX[fmt]}"
+        index += 1
+    return candidate
+
+
+def mapping_path_for(path: Path) -> Path:
+    """反查表的固定命名：与导出件同目录、同前缀，UI 不用再记状态。"""
+    return path.with_name(f"{path.stem}-反查表.txt")
+
+
+def write_one(
+    repo: Repository,
+    settings: Settings,
+    fmt: ExportFormat,
+    bundle: Bundle,
     *,
-    repo,
-    export_dir: Path,
-    parts: frozenset[str] | None = None,
-    strategy_version: int | None = None,
-    video_version: int | None = None,
-    copy_version: int | None = None,
-    post_version: int | None = None,
-    actor_label: str = DEFAULT_ACTOR_LABEL,
-    now: datetime | None = None,
-) -> ExportResult:
-    """落盘 + 写 `export_record` + 写 `exported` 事件。
-
-    四个 `*_version` 与 `build_markdown` 同义（None = 最新）；文件名里的
-    s/v/p 三个数字就是这里选定的版本，事后能一眼看出导出的是哪一版。
-    `now` 只为测试注入固定时间用；真实调用不传。
-    """
-    doc = build_markdown(
-        project_id,
-        repo=repo,
-        parts=parts,
-        strategy_version=strategy_version,
-        video_version=video_version,
-        copy_version=copy_version,
-        post_version=post_version,
-    )
-    folder = resolve_export_dir(export_dir)
+    include_full_sources: bool = False,
+    redact_export: bool = False,
+    terms: tuple[str, ...] = (),
+) -> ExportRecord:
     try:
-        folder.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise ServiceError(f"导出目录创建失败：{folder}（{exc}）。换一个位置再试。") from exc
+        if fmt is ExportFormat.markdown:
+            content = build_markdown(bundle, include_full_sources=include_full_sources)
+        else:
+            content = _BUILDERS[fmt](bundle)
+    except Exception as exc:  # pragma: no cover - 生成器自身的意外
+        raise ServiceError(f"{EXPORT_LABEL[fmt]} 生成失败：{exc}") from exc
 
-    name = safe_filename(
-        project_id,
-        strategy=doc.strategy_version,
-        video=doc.video_version,
-        copy=doc.copy_version,
-        post=doc.post_version,
-        ts=(now or datetime.now()).strftime("%Y%m%d-%H%M%S"),
-    )
-    path = folder / name
-    counter = 1
-    while path.exists():
-        stem = Path(name).stem
-        path = folder / f"{stem}_{counter}.md"
-        counter += 1
-
-    with open(path, "w", encoding="utf-8", newline="") as fh:
-        fh.write(doc.markdown)
-
-    digest = hashlib.sha256(doc.markdown.encode("utf-8")).hexdigest()
-    now = utcnow()
+    path = _target_path(settings, fmt, bundle.generated_at)
+    # 脱敏只作用在**离开本机的那份文本**上：库里、界面里仍然是原文，
+    # 否则审核时看到 〔电话1〕 根本没法判断这条信息对不对。
+    if redact_export:
+        redaction = redact_service.redact(content, extra=terms)
+        content = redaction.text
+        if redaction.changed:
+            try:
+                mapping_path_for(path).write_text(
+                    redact_service.redact_mapping_text(redaction.mapping), encoding="utf-8"
+                )
+            except OSError as exc:  # pragma: no cover - 磁盘写失败极少见
+                raise ServiceError(f"反查表写入失败：{exc}") from exc
+    path.write_text(content, encoding="utf-8")
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     record = ExportRecord(
         id=new_id("export"),
-        project_id=project_id,
-        export_format=ExportFormat.markdown,
+        export_format=fmt,
         file_path=str(path),
         file_sha256=digest,
-        strategy_version=doc.strategy_version,
-        video_version=doc.video_version,
-        copy_version=doc.copy_version,
-        post_version=doc.post_version,
-        pending_claim_count=doc.pending_count,
-        total_claim_count=doc.total_claim_count,
-        created_at=now,
+        node_count=len(bundle.nodes),
+        edge_count=len(bundle.edges),
+        message_count=len(bundle.messages),
+        created_at=utcnow(),
     )
-    event = ReviewEvent(
-        id=new_id("review"),
-        project_id=project_id,
-        target_type=TargetType.export,
-        target_id=record.id,
-        action=EventAction.exported,
-        actor_type=ActorType.human,
-        actor_label=actor_label,
-        note=f"{path.name}（待核实 {doc.pending_count} 条）",
-        created_at=now,
-    )
-    # 先落盘、再写库：写库失败就把刚写的文件删掉，别留下一条"系统里没有记录、
-    # 磁盘上却有文件"的孤儿（审计 F-11）。
-    try:
-        repo.add_export(record)
-        repo.add_event(event)
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
-    return ExportResult(doc=doc, record=record, event=event, path=path)
-
-@dataclass(frozen=True, slots=True)
-class StrategyExportDoc:
-    """只有策略的导出（策略工作台用）：不写正文、不写审核，只把这一版策略落成可发的文档。"""
-
-    project: Project
-    strategy: StrategyDraft
-    markdown: str
-
-
-@dataclass(frozen=True, slots=True)
-class StrategyExportResult:
-    doc: StrategyExportDoc
-    record: ExportRecord
-    event: ReviewEvent
-    path: Path
-
-    @property
-    def filename(self) -> str:
-        return self.path.name
-
-
-def build_strategy_markdown(
-    project_id: str, *, repo, strategy_id: str | None = None
-) -> StrategyExportDoc:
-    project = repo.get_project(project_id)
-    if project is None:
-        raise ServiceError(f"项目不存在：{project_id}")
-    strategy = (
-        repo.get_strategy(strategy_id) if strategy_id else repo.latest_strategy(project_id)
-    )
-    if strategy is None:
-        raise ServiceError("还没有传播策略：先在「② 策略工作台」生成一版，再导出。")
-
-    lines: list[str] = [f"# {project.name} · 传播策略 v{strategy.version}", ""]
-    lines += [
-        f"- 项目类型：{TYPE_ZH.get(project.project_type.value, project.project_type.value)}",
-        f"- 生成时间：{_fmt_time(strategy.created_at)}",
-        f"- 来源：AI 生成（资料 {len(repo.list_sources(project_id))} 条）",
-        "",
-        "> 本文件是策略稿，不是事实核查结论。策略中的受众判断凡标注「假设」的均未经调研验证；"
-        "对外使用前请按资料核实。",
-        "",
-    ]
-
-    lines += ["## 1 传播目标", "", strategy.objective or "（空）", ""]
-
-    lines += ["## 2 受众洞察（标注为假设）", ""]
-    for item in strategy.audience_insights:
-        data = _as_dict(item)
-        text = str(data.get("text", "")).strip()
-        if str(data.get("is_assumption")).lower() in ("true", "1"):
-            lines.append(f"- 〔假设，待验证〕 {text}")
-        else:
-            # 模型有时把"资料里的事实"也塞进受众洞察；这里如实标成依据，
-            # 免得读者把"没有标假设"误读成"已经验证过"。
-            lines.append(f"- （依据资料）{text}")
-    lines.append("")
-
-    lines += ["## 3 核心信息", ""]
-    for item in strategy.key_messages:
-        data = _as_dict(item)
-        lines.append(f"- {data.get('text', '')}（优先级 {data.get('priority', '')}）")
-    lines.append("")
-
-    lines += ["## 4 内容支柱", ""]
-    for item in strategy.content_pillars:
-        data = _as_dict(item)
-        lines.append(f"- **{data.get('name', '')}**：{data.get('angle', '')}")
-    lines.append("")
-
-    lines += ["## 5 渠道计划", ""]
-    for item in strategy.channel_plan:
-        data = _as_dict(item)
-        lines.append(
-            f"- **{data.get('platform', '')}** · 频次 {data.get('cadence', '')}：{data.get('note', '')}"
+    repo.add_export(record)
+    repo.add_event(
+        ReviewEvent(
+            id=new_id("review"),
+            target_type=TargetType.export,
+            target_id=record.id,
+            action=EventAction.exported,
+            after_text=path.name,
+            actor_type=ActorType.human,
+            actor_label="local_user",
+            note=f"{EXPORT_LABEL[fmt]} · {len(bundle.nodes)} 实体 / {len(bundle.edges)} 关系",
+            created_at=utcnow(),
         )
-    lines.append("")
-
-    lines += ["## 6 执行清单", ""]
-    for index, item in enumerate(strategy.execution_checklist, start=1):
-        data = _as_dict(item)
-        lines.append(
-            f"{index}. {data.get('step', '')} — 责任：{data.get('owner', '')}；时间：{data.get('due_hint', '')}"
-        )
-    lines.append("")
-
-    lines += ["## 7 还缺什么信息", ""]
-    if strategy.missing_information:
-        lines += [f"- {item}" for item in strategy.missing_information]
-    else:
-        lines.append("- 本版没有标记缺口，但不代表信息已完备。")
-    lines.append("")
-    lines += ["## 8 说明", "", "本文由 CreatorFlow 依据项目资料生成，未经人工逐条核实；决策前请回到资料原文核对。", ""]
-
-    return StrategyExportDoc(project=project, strategy=strategy, markdown="\n".join(lines))
+    )
+    return record
 
 
-def export_strategy(
-    project_id: str,
+def export_formats(
+    repo: Repository,
+    settings: Settings,
+    formats: Iterable[ExportFormat],
     *,
-    repo,
-    export_dir: Path,
-    strategy_id: str | None = None,
-    actor_label: str = DEFAULT_ACTOR_LABEL,
-    now: datetime | None = None,
-) -> StrategyExportResult:
-    doc = build_strategy_markdown(project_id, repo=repo, strategy_id=strategy_id)
-    folder = resolve_export_dir(export_dir)
-    try:
-        folder.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise ServiceError(f"导出目录创建失败：{folder}（{exc}）。换一个位置再试。") from exc
-    name = safe_filename(
-        project_id,
-        strategy=doc.strategy.version,
-        video=None,
-        post=None,
-        ts=(now or datetime.now()).strftime("%Y%m%d-%H%M%S"),
-    )
-    path = folder / name
-    counter = 1
-    while path.exists():
-        stem = Path(name).stem
-        path = folder / f"{stem}_{counter}.md"
-        counter += 1
-    with open(path, "w", encoding="utf-8", newline="") as fh:
-        fh.write(doc.markdown)
-
-    stamp = utcnow()
-    record = ExportRecord(
-        id=new_id("export"),
-        project_id=project_id,
-        export_format=ExportFormat.markdown,
-        file_path=str(path),
-        file_sha256=hashlib.sha256(doc.markdown.encode("utf-8")).hexdigest(),
-        strategy_version=doc.strategy.version,
-        created_at=stamp,
-    )
-    event = ReviewEvent(
-        id=new_id("review"),
-        project_id=project_id,
-        target_type=TargetType.strategy,
-        target_id=doc.strategy.id,
-        target_version=doc.strategy.version,
-        action=EventAction.exported,
-        actor_type=ActorType.human,
-        actor_label=actor_label,
-        note=f"策略导出：{path.name}",
-        created_at=stamp,
-    )
-    try:
-        repo.add_export(record)
-        repo.add_event(event)
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
-    return StrategyExportResult(doc=doc, record=record, event=event, path=path)
+    include_full_sources: bool = False,
+    redact_export: bool = False,
+    terms: tuple[str, ...] = (),
+) -> list[ExportRecord]:
+    chosen = list(dict.fromkeys(formats))
+    if not chosen:
+        raise ServiceError("至少选一种导出格式。")
+    bundle = snapshot(repo)
+    return [
+        write_one(
+            repo,
+            settings,
+            fmt,
+            bundle,
+            include_full_sources=include_full_sources,
+            redact_export=redact_export,
+            terms=terms,
+        )
+        for fmt in chosen
+    ]

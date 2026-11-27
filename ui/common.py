@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import streamlit as st
 
+from config.providers import get_provider
 from config.settings import Settings
 from ui import components
 
@@ -46,8 +47,16 @@ def mode_banner(settings: Settings) -> None:
             icon="",
         )
     elif mode == "live":
+        # 接第二家之后，"用的是哪一家"和"用的哪个模型"一样重要：
+        # 同样的模型名在不同服务商上可能是两个不同的东西。
+        profile = get_provider(settings.llm_provider)
+        where = (
+            f"（{profile.label}）"
+            if profile is not None and profile.key not in ("auto", "custom")
+            else ""
+        )
         st.success(
-            f"**{_NO_EMOJI['live']}** — 模型 `{settings.model}`，"
+            f"**{_NO_EMOJI['live']}** — 模型 `{settings.model}`{where}，"
             f"接口 `{settings.base_url}`，超时 {settings.timeout_s}s。",
             icon="",
         )

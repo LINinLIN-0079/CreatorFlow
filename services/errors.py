@@ -1,6 +1,6 @@
 """服务层统一错误类型。
 
-放在单独模块里，避免 `strategy_service` / `content_service` / `review_service`
+放在单独模块里，避免 `extract_service` / `review_service` / `graph_service`
 互相为了一行异常定义而循环 import。
 """
 

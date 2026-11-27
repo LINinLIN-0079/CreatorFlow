@@ -1,159 +1,94 @@
-"""示例资料装载：把 `examples/*.json` 变成与真实输入**结构完全相同**的项目与资料。
+"""内置示例：三条不同形态的消息（会议纪要 / 聊天记录 / 邮件）。
 
-三个示例共用这一个装载器，因此"三场景共用一套引擎"不是口号：
-后面 P2 的工作流拿到的入参，和用户自己填表得到的入参是同一个形状。
+为什么要有示例：
+- 第一次打开的人不知道该粘什么，三条样例能让他 30 秒内走完整条流程；
+- 它们覆盖了三种典型写法，用来验证"提取 → 审核 → 图谱"在真实文本下是否站得住。
 
-一条硬规则在这里落地：示例资料的 `is_demo_data` 恒为 `True`，
-不读取 JSON 里的值——因为示例文件的真实性不该由示例文件自己声明。
+**全部为虚构内容**，人名、机构、地名都不指向任何真实对象；
+导入时会打上 `note="演示数据（虚构）"`，导出的 Markdown 里也会注明。
 """
 
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass, field
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 
-from config.settings import ROOT
-from core.enums import ProjectType
-from core.ids import new_id, utcnow
-from core.schemas import Project, SourceDocument
+from core.enums import Channel
+from services.ingest_service import Draft
 
-EXAMPLES_DIR: Path = ROOT / "examples"
-REQUIRED_TOP_KEYS = frozenset({"key", "display_name", "disclaimer", "project", "sources"})
-REQUIRED_PROJECT_KEYS = frozenset(
-    {
-        "name",
-        "project_type",
-        "background",
-        "goals",
-        "audiences",
-        "platforms",
-        "tone",
-        "content_constraints",
-    }
+_NOTE = "演示数据（虚构）"
+
+
+def _at(days_ago: int, hour: int, minute: int) -> datetime:
+    now = datetime.now(timezone.utc)
+    return (now - timedelta(days=days_ago)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+
+_DEMOS: tuple[Draft, ...] = (
+    Draft(
+        title="云水镇文旅项目推进会纪要",
+        sender="项目组",
+        sent_at=_at(6, 2, 30),
+        channel=Channel.demo,
+        note=_NOTE,
+        text=(
+            "云水镇文旅项目推进会纪要（2026年4月12日）\n"
+            "参会：青禾文旅发展有限公司、云水镇人民政府、设计团队。\n"
+            "林岚老师介绍，云水镇老街全长3.2公里，沿街有47处清末民居，"
+            "其中11处已完成修缮。\n"
+            "青禾文旅发展有限公司提出「慢行环线」方案：以云水镇码头为起点，"
+            "串联老街、陶艺工坊和河滩营地，全程步行约90分钟。\n"
+            "云水镇人民政府表示，码头停车场可在五一前增加到120个车位。\n"
+            "设计团队负责《云水镇导视系统》的深化设计，5月底交第一版。"
+        ),
+    ),
+    Draft(
+        title="和博物馆周主任的聊天记录",
+        sender="周明",
+        sent_at=_at(3, 9, 10),
+        channel=Channel.demo,
+        note=_NOTE,
+        text=(
+            "周明主任：临江市博物馆下个月想做一场「陶与日常」特展，"
+            "能不能请你们的陶艺工作室来做展陈？\n"
+            "我：可以，但需要先看藏品清单。\n"
+            "周明主任：清单周三发你，共86件，主要是民国时期的日用陶器。\n"
+            "我：展期多久？\n"
+            "周明主任：初步定在6月15日到8月20日，临江市博物馆二层临展厅。\n"
+            "我：那我们这周先出一版动线草图。"
+        ),
+    ),
+    Draft(
+        title="高校研学合作邮件",
+        sender="王越",
+        sent_at=_at(1, 1, 5),
+        channel=Channel.demo,
+        note=_NOTE,
+        text=(
+            "主题：关于联合开发研学课程的初步想法\n"
+            "你好，我是齐鲁工业大学设计学院的王越教授。\n"
+            "我们学院计划在秋季学期开设一门「地方文化调研与设计」课程，"
+            "希望与青禾文旅发展有限公司共建实践基地。\n"
+            "初步设想是带20名学生到云水镇驻地两周，完成3套导视方案和1份调研报告。\n"
+            "如果可行，我下周带两位助教来云水镇看现场。"
+        ),
+    ),
 )
-REQUIRED_SOURCE_KEYS = frozenset({"source_id", "source_type", "title", "content"})
 
 
-class ExampleError(RuntimeError):
-    """示例文件缺失或不合规；消息本身可直接展示给使用者。"""
-
-
-@dataclass(frozen=True, slots=True)
-class ExampleSpec:
-    """一个示例场景：元信息 + 可直接进入工作流的项目与资料。"""
-
-    key: str
-    display_name: str
-    disclaimer: str
-    project: Project
-    sources: tuple[SourceDocument, ...] = field(default_factory=tuple)
-
-    @property
-    def project_type(self) -> ProjectType:
-        return self.project.project_type
-
-    def pipeline_input(self) -> dict[str, object]:
-        """工作流入参。三个示例走的是同一套键，测试会断言这一点。"""
-        return {
-            "project": self.project,
-            "sources": list(self.sources),
-            "known_source_ids": {s.source_id for s in self.sources},
-        }
-
-
-def example_paths() -> list[Path]:
-    if not EXAMPLES_DIR.is_dir():
-        return []
-    return sorted(EXAMPLES_DIR.glob("*.json"))
-
-
-def example_keys() -> list[str]:
-    return [path.stem for path in example_paths()]
-
-
-def _fail(path: Path, message: str) -> ExampleError:
-    return ExampleError(f"示例文件 {path.name} 不合规：{message}")
-
-
-def _require(mapping: object, keys: frozenset[str], *, path: Path, where: str) -> dict:
-    if not isinstance(mapping, dict):
-        raise _fail(path, f"{where} 必须是对象")
-    missing = sorted(keys - mapping.keys())
-    if missing:
-        raise _fail(path, f"{where} 缺少字段 {'、'.join(missing)}")
-    unknown = sorted(mapping.keys() - keys)
-    if unknown:
-        raise _fail(path, f"{where} 有未知字段 {'、'.join(unknown)}（拼错字段名会被这里拦住）")
-    return mapping
-
-
-def load_example(key: str) -> ExampleSpec:
-    """按 key 加载；任何不合规都抛 `ExampleError`，绝不"尽力而为"地猜。"""
-    path = EXAMPLES_DIR / f"{key}.json"
-    if not path.is_file():
-        known = "、".join(example_keys()) or "（无）"
-        raise ExampleError(f"找不到示例 {key}，可用示例：{known}")
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise _fail(path, f"不是合法 JSON（第 {exc.lineno} 行：{exc.msg}）") from exc
-
-    top = _require(raw, REQUIRED_TOP_KEYS, path=path, where="根对象")
-    if top["key"] != key:
-        raise _fail(path, f"key 字段是 {top['key']}，与文件名 {key} 不一致")
-
-    project_raw = _require(top["project"], REQUIRED_PROJECT_KEYS, path=path, where="project")
-    if project_raw["project_type"] != key:
-        raise _fail(path, f"project_type 是 {project_raw['project_type']}，与示例 key {key} 不一致")
-
-    now = utcnow()
-    project = Project(
-        id=new_id("project"),
-        created_at=now,
-        updated_at=now,
-        **project_raw,
-    )
-
-    if not isinstance(top["sources"], list) or not top["sources"]:
-        raise _fail(path, "sources 必须是非空数组")
-
-    sources: list[SourceDocument] = []
-    seen: set[str] = set()
-    for index, item in enumerate(top["sources"], start=1):
-        source_raw = _require(item, REQUIRED_SOURCE_KEYS, path=path, where=f"sources[{index}]")
-        source = SourceDocument(
-            project_id=project.id,
-            created_at=now,
-            is_demo_data=True,  # 不读文件里的值：示例资料永远是演示数据
-            **source_raw,
+def demo_drafts() -> list[Draft]:
+    """每次返回新对象，避免调用方改动污染模块级常量。"""
+    return [
+        Draft(
+            text=draft.text,
+            title=draft.title,
+            sender=draft.sender,
+            sent_at=draft.sent_at,
+            note=draft.note,
+            channel=draft.channel,
         )
-        folded = source.source_id.casefold()
-        if folded in seen:
-            raise _fail(path, f"source_id {source.source_id} 重复")
-        seen.add(folded)
-        sources.append(source)
-
-    disclaimer = top["disclaimer"]
-    if not isinstance(disclaimer, str) or len(disclaimer.strip()) < 10:
-        raise _fail(path, "disclaimer 必须写清「这些资料是演示用虚构内容」")
-
-    return ExampleSpec(
-        key=key,
-        display_name=str(top["display_name"]),
-        disclaimer=disclaimer.strip(),
-        project=project,
-        sources=tuple(sources),
-    )
+        for draft in _DEMOS
+    ]
 
 
-def list_examples() -> list[ExampleSpec]:
-    return [load_example(key) for key in example_keys()]
-
-
-def load_into_repo(spec: ExampleSpec, repo) -> Project:  # noqa: ANN001 - 避免 services 直接依赖 storage
-    """把一个示例写进库（项目 + 资料），返回落库后的 Project。"""
-    project = repo.create_project(spec.project)
-    for source in spec.sources:
-        repo.add_source(source)
-    return project
+def demo_count() -> int:
+    return len(_DEMOS)

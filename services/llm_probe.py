@@ -17,8 +17,18 @@ from dataclasses import dataclass, replace
 import httpx
 
 from config.logging_conf import redact
+from config.providers import (
+    ProviderProfile,
+    auth_headers,
+    detect_provider,
+    get_provider,
+    normalize_base_url,
+    parse_extra_headers,
+    profile_of,
+)
 from config.settings import Settings
 from core.enums import ERROR_HINTS_ZH, LlmErrorClass
+from services.compat import diagnose_error, error_class, extract_message
 
 __all__ = [
     "LOCAL_DEFAULT_BASE_URL",
@@ -193,7 +203,7 @@ def mask_key(key: str) -> str:
 
 
 def _fail(
-    settings: Settings, error_class: LlmErrorClass, message: str, *, http_status: int | None = None,
+    settings: Settings, klass: LlmErrorClass, message: str, *, http_status: int | None = None,
     latency_ms: int = 0,
 ) -> ProbeResult:
     return ProbeResult(
@@ -201,9 +211,30 @@ def _fail(
         mode=settings.effective_mode,
         message_zh=redact(message, settings.api_key),
         latency_ms=latency_ms,
-        error_class=error_class.value,
+        error_class=klass.value,
         http_status=http_status,
     )
+
+
+def _endpoint(settings: Settings) -> tuple[str, ProviderProfile, dict[str, str]]:
+    """把 Settings 解析成 `(规范化地址, 服务商档案, 认证头)`。
+
+    自检、拉清单、读图三处都要这套判断，集中一份避免各写一遍而漂移。
+    密钥只出现在返回的 headers 里，不参与任何文案拼接。
+    """
+    base = normalize_base_url(settings.base_url, provider_key=settings.llm_provider)
+    declared = get_provider(settings.llm_provider)
+    if declared is not None and declared.key != "auto":
+        profile = declared
+    else:
+        profile = profile_of(detect_provider(base))
+    headers = auth_headers(
+        profile,
+        settings.api_key,
+        style_override=settings.llm_auth_style,
+        extra=parse_extra_headers(settings.llm_extra_headers),
+    )
+    return base, profile, headers
 
 
 def probe_connection(
@@ -220,16 +251,13 @@ def probe_connection(
             message_zh="当前是离线演示模式（没有可用密钥），不需要连接；填入密钥并应用后可测试。",
         )
 
-    url = settings.base_url.rstrip("/") + "/chat/completions"
+    base, _profile, headers = _endpoint(settings)
+    url = base.rstrip("/") + "/chat/completions"
     payload = {
         "model": settings.model,
         "messages": [{"role": "user", "content": "回复 OK 两个字母即可"}],
         "max_tokens": PROBE_MAX_TOKENS,
         "stream": False,
-    }
-    headers = {
-        "Authorization": f"Bearer {settings.api_key}",
-        "Content-Type": "application/json",
     }
 
     started = time.perf_counter()
@@ -257,9 +285,9 @@ def probe_connection(
 
     if status == 200:
         try:
-            data = resp.json()
-            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
-        except Exception:  # noqa: BLE001 - 返回体不是 JSON 也说明"能连通但不对"
+            # 统一解析：正文可能在 content，也可能只在 reasoning_content。
+            content = extract_message(resp.json()).text
+        except ValueError:  # 返回体不是 JSON 也说明"能连通但不对"
             content = ""
         if not content:
             return _fail(
@@ -277,42 +305,22 @@ def probe_connection(
             http_status=status,
         )
 
-    if status in (401, 403):
-        return _fail(
-            settings,
-            LlmErrorClass.AUTH,
-            f"密钥无效或无权限（HTTP {status}）。请到模型控制台确认密钥是否可用、是否欠费。",
-            http_status=status,
-            latency_ms=latency,
-        )
-    if status == 429:
-        return _fail(
-            settings,
-            LlmErrorClass.RATE_LIMIT,
-            f"被限流或额度用尽（HTTP 429）。等一会儿再试，或换一个密钥。",
-            http_status=status,
-            latency_ms=latency,
-        )
     if status == 404:
+        # 404 单独说清"地址 / 模型名"两个嫌疑人，比通用诊断更有指向性。
         return _fail(
             settings,
             LlmErrorClass.UNKNOWN,
-            f"地址或模型名不对（HTTP 404）：{settings.base_url} / {settings.model}。",
+            f"地址或模型名不对（HTTP 404）：{base} / {settings.model}。",
             http_status=status,
             latency_ms=latency,
         )
-    if 400 <= status < 500:
-        return _fail(
-            settings,
-            LlmErrorClass.UNKNOWN,
-            f"请求被拒绝（HTTP {status}）：多为模型名不存在或参数不被接受。",
-            http_status=status,
-            latency_ms=latency,
-        )
+    # 其余交给统一诊断：余额不足、模型未开通、参数不支持这些都写在错误体里，
+    # 只看状态码会把它们统统说成"请求被拒绝"。
+    diag = diagnose_error(status, resp.text, model=settings.model)
     return _fail(
         settings,
-        LlmErrorClass.UNKNOWN,
-        f"服务端返回 {status}，稍后重试；若持续出现请更换地址。",
+        error_class(diag.kind),
+        diag.hint_zh,
         http_status=status,
         latency_ms=latency,
     )
@@ -335,8 +343,8 @@ def list_models(
     """
     if not settings.api_key:
         return [], "还没有密钥：填入后可以拉取模型列表；也可以直接手填模型名。"
-    url = settings.base_url.rstrip("/") + "/models"
-    headers = {"Authorization": f"Bearer {settings.api_key}"}
+    base, _profile, headers = _endpoint(settings)
+    url = base.rstrip("/") + "/models"
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
             resp = client.get(url, headers=headers)
@@ -354,16 +362,30 @@ def list_models(
     except ValueError:
         return [], "模型列表不是合法 JSON；可以直接手填模型名。"
 
-    items = payload.get("data") if isinstance(payload, dict) else payload
+    # 形状不一：OpenAI 是 {"data":[...]}，vLLM/KServe 网关常见 {"items":[...]}，
+    # 也有直接给数组或 {"models":[...]} 的。都认，别让"刷新模型"在这种网关上失灵。
+    items: object = None
+    if isinstance(payload, dict):
+        for key in ("data", "items", "models"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                items = value
+                break
+    else:
+        items = payload
     if not isinstance(items, list):
-        return [], "模型列表格式不认识（不是 OpenAI 的 data 数组）；可以直接手填模型名。"
+        return [], "模型列表格式不认识（既不是 data 也不是 items 数组）；可以直接手填模型名。"
 
     ids: list[str] = []
     for item in items:
         if isinstance(item, str):
             ids.append(item)
         elif isinstance(item, dict):
-            value = item.get("id") or item.get("name")
+            # `id` 可能不是字符串：有的网关给自增整数（1、2…），真正的模型名在 name 里。
+            # 先取字符串 id，取不到再退回 name——否则整份清单会被当成"空的"。
+            value = item.get("id")
+            if not isinstance(value, str) or not value.strip():
+                value = item.get("name")
             if isinstance(value, str) and value.strip():
                 ids.append(value.strip())
     # 去重但保留服务商给的顺序（通常新模型在前）。
