@@ -5,7 +5,9 @@
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA user_version = 1;
+-- 注意：user_version 必须写在文件末尾（见最后一行）。
+-- 它写在这里的话，只要下面的建表中途失败，库里就留下"版本是 1、表却缺一半"的假象，
+-- 之后 init_db 一看版本够就永远早退，坏库再也修不回来。
 
 -- ① 导入的消息 --------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS message (
@@ -150,7 +152,7 @@ CREATE TABLE IF NOT EXISTS review_event (
   target_id     TEXT NOT NULL,
   action        TEXT NOT NULL
                 CHECK (action IN ('imported', 'extracted', 'edited', 'approved',
-                                  'rejected', 'merged', 'exported')),
+                                  'rejected', 'merged', 'exported', 'reset')),
   before_status TEXT,
   after_status  TEXT,
   before_text   TEXT,
@@ -177,3 +179,52 @@ CREATE TABLE IF NOT EXISTS export_record (
 );
 
 CREATE INDEX IF NOT EXISTS idx_export_created ON export_record(created_at DESC);
+
+-- ⑩ 节点档案：用户直接改的那部分 ---------------------------------------------
+-- 图是从候选算出来的，用户改的东西不能写进 graph_node（下次重建就丢了），
+-- 所以覆盖项单独存一份：重建时盖在自动结果上，没填的字段继续跟着模型走。
+CREATE TABLE IF NOT EXISTS node_profile (
+  node_key    TEXT PRIMARY KEY,
+  name        TEXT NOT NULL DEFAULT '',
+  etype       TEXT DEFAULT NULL
+              CHECK (etype IS NULL OR etype IN ('person', 'organization', 'place',
+                                                'event', 'concept', 'object')),
+  description TEXT NOT NULL DEFAULT '',
+  aliases     TEXT DEFAULT NULL,          -- JSON 数组；NULL = 不覆盖，[] = 明确清空
+  extras      TEXT NOT NULL DEFAULT '{}', -- JSON 对象：自定义键值字段
+  updated_at  TEXT NOT NULL
+);
+
+-- ⑪ 版本快照：整张图的一个副本 -----------------------------------------------
+-- 只存 JSON 快照，不存明细行：快照是"回看和还原用"的，不需要参与查询与联表。
+CREATE TABLE IF NOT EXISTS graph_version (
+  id         TEXT PRIMARY KEY,
+  label      TEXT NOT NULL CHECK (length(trim(label)) > 0),
+  note       TEXT NOT NULL DEFAULT '',
+  node_count INTEGER NOT NULL DEFAULT 0 CHECK (node_count >= 0),
+  edge_count INTEGER NOT NULL DEFAULT 0 CHECK (edge_count >= 0),
+  payload    TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_version_created ON graph_version(created_at DESC);
+
+-- ⑫ 导入原件：用户上传的文件本身 -------------------------------------------
+-- 只记相对路径：数据目录整体搬走时附件跟着走，不用改任何一行记录。
+CREATE TABLE IF NOT EXISTS attachment (
+  id           TEXT PRIMARY KEY,
+  message_id   TEXT NOT NULL REFERENCES message(id) ON DELETE CASCADE,
+  filename     TEXT NOT NULL,
+  stored_name  TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  size_bytes   INTEGER NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+  kind         TEXT NOT NULL DEFAULT '',
+  created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attachment_message ON attachment(message_id);
+-- 同一个文件重复导入同一条消息时不该多出一行（按内容寻址，改个文件名也算同一个）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attachment_unique ON attachment(message_id, sha256);
+
+-- 结构全部就位之后才打版本号：这一步就是"建库成功"的提交点。
+PRAGMA user_version = 3;

@@ -57,8 +57,13 @@ def test_approve_message_then_graph(repo, sample_message, extracted):
     assert repo.get_message(sample_message.id).status is MessageStatus.reviewed
 
     result = graph_service.rebuild(repo)
-    assert result.node_count == len(extracted.entities)
-    assert result.edge_count == len(extracted.relations)
+    # 时间 / 数量 / 其他 是属性：它们能出现在候选里，但不单独成点。
+    from core.enums import GRAPH_ENTITY_TYPES, is_graph_type
+
+    expected = [entity for entity in extracted.entities if is_graph_type(entity.etype)]
+    assert result.node_count == len(expected)
+    assert {node.etype for node in result.nodes} <= set(GRAPH_ENTITY_TYPES)
+    assert result.edge_count <= len(extracted.relations)
     assert all(node.id.startswith("nd_") for node in result.nodes)
     assert all(edge.id.startswith("eg_") for edge in result.edges)
 
@@ -205,54 +210,3 @@ def test_layout_cluster_modes_differ(repo, sample_message, extracted):
     assert by_type != by_message
 
 
-def test_export_can_include_full_sources(repo, settings, sample_message, extracted):
-    review_service.approve_message(repo, sample_message.id)
-    graph_service.rebuild(repo)
-    bundle = export_service.snapshot(repo)
-    short = export_service.build_markdown(bundle)
-    full = export_service.build_markdown(bundle, include_full_sources=True)
-    assert len(full) >= len(short)
-
-
-def test_export_redacts_and_writes_mapping(repo, settings, sample_message, llm):
-    extract_service.extract_message(repo, sample_message, llm)
-    second = import_messages(
-        repo,
-        [
-            Draft(
-                text="青禾文旅发展有限公司的联系电话13800138000，邮箱zhang@example.com。",
-                title="联系方式",
-            )
-        ],
-    )[0]
-    extract_service.extract_message(repo, second, llm)
-    review_service.approve_message(repo, sample_message.id)
-    review_service.approve_message(repo, second.id)
-    graph_service.rebuild(repo)
-
-    records = export_service.export_formats(
-        repo,
-        settings,
-        [ExportFormat.markdown],
-        redact_export=True,
-        terms=("青禾",),
-    )
-    path = Path(records[0].file_path)
-    text = path.read_text(encoding="utf-8")
-    assert "13800138000" not in text
-    assert "zhang@example.com" not in text
-    mapping = export_service.mapping_path_for(path)
-    assert mapping.is_file()
-    mapping_text = mapping.read_text(encoding="utf-8")
-    assert "13800138000" in mapping_text
-
-
-def test_layout_cluster_modes_differ(repo, sample_message, extracted):
-    review_service.approve_message(repo, sample_message.id)
-    view = graph_service.load(repo)
-    graph_service.rebuild(repo)
-    view = graph_service.load(repo)
-    by_type = graph_service.layout(view.nodes, view.edges, cluster="type")
-    by_message = graph_service.layout(view.nodes, view.edges, cluster="message")
-    assert set(by_type) == set(by_message)
-    assert by_type != by_message

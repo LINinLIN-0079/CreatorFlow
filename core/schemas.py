@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -32,6 +31,7 @@ from core.enums import (
     RelationType,
     ReviewStatus,
     TargetType,
+    is_graph_type,
 )
 
 _ID_PATTERNS: dict[str, str] = {
@@ -44,6 +44,8 @@ _ID_PATTERNS: dict[str, str] = {
     "rev": r"^rev_[0-9a-f]{16}$",
     "exp": r"^exp_[0-9a-f]{16}$",
     "iss": r"^iss_[0-9a-f]{16}$",
+    "at": r"^at_[0-9a-f]{16}$",
+    "ver": r"^ver_[0-9a-f]{16}$",
 }
 
 
@@ -93,6 +95,33 @@ class Message(_Base):
     def preview(self) -> str:
         text = " ".join(self.raw_text.split())
         return text if len(text) <= 60 else f"{text[:60]}…"
+
+
+# ── 导入原件 ────────────────────────────────────────────────────────────
+class Attachment(_Base):
+    """导入时留下的原文件。
+
+    数据库里存的是**相对 `upload_dir` 的路径**：整个数据目录搬走之后，附件跟着
+    一起搬，不需要改任何一行记录。
+    """
+
+    id: str = Field(pattern=_ID_PATTERNS["at"])
+    message_id: str = Field(pattern=_ID_PATTERNS["msg"])
+    filename: str = Field(max_length=200)
+    stored_name: str = Field(max_length=400)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size_bytes: int = Field(default=0, ge=0)
+    kind: str = Field(default="", max_length=20)
+    created_at: datetime
+
+    @property
+    def size_label(self) -> str:
+        size = self.size_bytes
+        if size < 1024:
+            return f"{size} B"
+        if size < 1024 * 1024:
+            return f"{size / 1024:.0f} KB"
+        return f"{size / (1024 * 1024):.1f} MB"
 
 
 # ── 提取（一次模型调用的留痕）──────────────────────────────────────────
@@ -212,6 +241,39 @@ class GraphEdge(_Base):
         if self.from_node == self.to_node:
             raise ValueError("图谱边的两端不能是同一个节点")
         return self
+
+
+# ── 节点档案：用户直接改的节点信息 ------------------------------------------
+# 图和候选是"从消息算出来的"，用户改的东西如果写进 graph_node，下次重建就没了。
+# 所以覆盖项单独存：重建时把它们盖在自动结果上，用户不填的字段仍然跟着模型走。
+class NodeProfile(_Base):
+    node_key: str = Field(min_length=1)
+    name: str = ""                              # 空串 = 不覆盖
+    etype: EntityType | None = None             # None = 不覆盖
+    description: str = ""
+    aliases: list[str] | None = None            # None = 不覆盖；[] = 明确的清空
+    extras: dict[str, str] = Field(default_factory=dict)
+    updated_at: datetime
+
+    @model_validator(mode="after")
+    def _only_graph_types(self) -> NodeProfile:
+        if self.etype is not None and not is_graph_type(self.etype):
+            raise ValueError("时间、数量、其他是属性，不能作为节点类型")
+        return self
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.name or self.etype or self.description or self.aliases is not None or self.extras)
+
+
+# ── 版本快照：整张图的一个副本 ----------------------------------------------
+class GraphVersion(_Base):
+    id: str = Field(pattern=_ID_PATTERNS["ver"])
+    label: str = Field(min_length=1, max_length=40)
+    note: str = Field(default="", max_length=200)
+    node_count: int = Field(default=0, ge=0)
+    edge_count: int = Field(default=0, ge=0)
+    created_at: datetime
 
 
 # ── 事件流 ──────────────────────────────────────────────────────────────

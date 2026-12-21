@@ -125,22 +125,3 @@ def test_strict_mode_keeps_entities_without_evidence():
     assert len(strict.entities) == 1
 
 
-def test_strict_mode_drops_fabricated_quote():
-    payload = ExtractOut(
-        entities=[
-            EntityOut(name="云水镇", type="地点", evidence="起点在云水镇码头"),
-            EntityOut(name="不存在的地方", type="地点", evidence="这段字原文里没有"),
-        ]
-    )
-    loose = validate_extraction(payload, RAW)
-    strict = validate_extraction(payload, RAW, strict_quotes=True)
-    assert len(loose.entities) == 2
-    assert [item.name for item in strict.entities] == ["云水镇"]
-    assert any("严格模式" in issue.detail for issue in strict.issues)
-
-
-def test_strict_mode_keeps_entities_without_evidence():
-    """严格模式惩罚的是"编引文"，不是"没写引文"。"""
-    payload = ExtractOut(entities=[EntityOut(name="云水镇", type="地点", evidence="")])
-    strict = validate_extraction(payload, RAW, strict_quotes=True)
-    assert len(strict.entities) == 1

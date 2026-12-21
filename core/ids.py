@@ -21,6 +21,8 @@ ID_PREFIX: dict[str, str] = {
     "review": "rev",
     "export": "exp",
     "issue": "iss",
+    "attachment": "at",
+    "version": "ver",
 }
 
 

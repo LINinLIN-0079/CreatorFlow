@@ -4,7 +4,6 @@ source = .
 omit =
     tests/*
     scripts/*
-    docs/*
     build/*
     .venv/*
 
@@ -12,7 +11,6 @@ omit =
 omit =
     tests/*
     scripts/*
-    docs/*
     build/*
     .venv/*
 show_missing = True

@@ -17,9 +17,10 @@ from __future__ import annotations
 import streamlit as st
 
 from services import net_audit
+from ui.components import esc
 
 
-def badge(summary: net_audit.Summary, locked: bool) -> str:
+def badge(summary: net_audit.Summary) -> str:
     if summary.zero_outbound and summary.blocked == 0:
         return "0 次出网"
     if summary.zero_outbound and summary.blocked:
@@ -45,14 +46,17 @@ def render_audit_block(*, locked: bool, redact_on: bool, term_count: int) -> Non
     zero = summary.zero_outbound and summary.blocked == 0
     tone = "cf-net-ok" if zero else "cf-net-warn"
     st.markdown(
-        f'<div class="cf-net {tone}"><b>{badge(summary, locked)}</b>'
+        f'<div class="cf-net {tone}"><b>{badge(summary)}</b>'
         f"<span>{summary_line(summary)}</span></div>",
         unsafe_allow_html=True,
     )
 
     if summary.total:
+        # host 来自用户自填的 base_url，进 HTML 前必须转义：
+        # 否则一个形如 <img onerror=…> 的"域名"就能在这块面板里执行脚本。
         rows = "".join(
-            f'<div class="cf-net-row"><span>{kind}</span><b>{host or "（未识别）"}</b>'
+            f'<div class="cf-net-row"><span>{esc(kind)}</span>'
+            f'<b>{esc(host) or "（未识别）"}</b>'
             f"<span>{n} 次</span></div>"
             for (host, n), kind in _host_rows(summary)
         )

@@ -16,21 +16,26 @@ from typing import Any
 from core.enums import (
     Channel,
     EntityType,
+    EventAction,
     ExportFormat,
     LlmMode,
     MessageStatus,
     RelationType,
     ReviewStatus,
+    TargetType,
 )
-from core.ids import from_db_time, to_db_time
+from core.ids import from_db_time, new_id, to_db_time, utcnow
 from core.schemas import (
+    Attachment,
     CandidateEntity,
     CandidateRelation,
     ExportRecord,
     Extraction,
     GraphEdge,
     GraphNode,
+    GraphVersion,
     Message,
+    NodeProfile,
     ReviewEvent,
 )
 from storage import database
@@ -46,6 +51,143 @@ def _json_list(raw: str) -> list[str]:
 
 def _dump(value: Sequence[str]) -> str:
     return json.dumps(list(value), ensure_ascii=False)
+
+
+# 插入语句集中在这里：单条写与批量写（replace_*）共用，改列名时只改一处。
+_EXTRACTION_INSERT = (
+    "INSERT INTO extraction (id, message_id, model_name, llm_mode, prompt_version,"
+    " entity_count, relation_count, status, error, summary, attempts, latency_ms,"
+    " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_ENTITY_INSERT = (
+    "INSERT INTO candidate_entity (id, extraction_id, message_id, seq, name, etype,"
+    " aliases, description, evidence, confidence, review_status, reviewer_note, edited,"
+    " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_RELATION_INSERT = (
+    "INSERT INTO candidate_relation (id, extraction_id, message_id, seq, from_id, to_id,"
+    " rtype, description, evidence, confidence, review_status, reviewer_note,"
+    " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_ISSUE_INSERT = (
+    "INSERT INTO validation_issue (id, message_id, code, detail, source_ref, created_at)"
+    " VALUES (?, ?, ?, ?, ?, ?)"
+)
+_NODE_INSERT = (
+    "INSERT INTO graph_node (id, key, name, etype, description, aliases, message_ids,"
+    " mention_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_EDGE_INSERT = (
+    "INSERT INTO graph_edge (id, from_node, to_node, rtype, description, weight,"
+    " support, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+)
+# 增量写入用 upsert：变更集里勾中的条目才落库，没勾的保持原样。
+_NODE_UPSERT = (
+    "INSERT INTO graph_node (id, key, name, etype, description, aliases, message_ids,"
+    " mention_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    " ON CONFLICT(id) DO UPDATE SET name = excluded.name, etype = excluded.etype,"
+    " description = excluded.description, aliases = excluded.aliases,"
+    " message_ids = excluded.message_ids, mention_count = excluded.mention_count,"
+    " updated_at = excluded.updated_at"
+)
+_EDGE_UPSERT = (
+    "INSERT INTO graph_edge (id, from_node, to_node, rtype, description, weight,"
+    " support, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    " ON CONFLICT(id) DO UPDATE SET description = excluded.description,"
+    " weight = excluded.weight, support = excluded.support"
+)
+_PROFILE_UPSERT = (
+    "INSERT INTO node_profile (node_key, name, etype, description, aliases, extras,"
+    " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    " ON CONFLICT(node_key) DO UPDATE SET name = excluded.name, etype = excluded.etype,"
+    " description = excluded.description, aliases = excluded.aliases,"
+    " extras = excluded.extras, updated_at = excluded.updated_at"
+)
+
+
+def _extraction_row(item: Extraction) -> tuple[Any, ...]:
+    return (
+        item.id,
+        item.message_id,
+        item.model_name,
+        item.llm_mode.value,
+        item.prompt_version,
+        item.entity_count,
+        item.relation_count,
+        item.status,
+        item.error,
+        item.summary,
+        item.attempts,
+        item.latency_ms,
+        to_db_time(item.created_at),
+    )
+
+
+def _entity_row(entity: CandidateEntity) -> tuple[Any, ...]:
+    return (
+        entity.id,
+        entity.extraction_id,
+        entity.message_id,
+        entity.seq,
+        entity.name,
+        entity.etype.value,
+        _dump(entity.aliases),
+        entity.description,
+        entity.evidence,
+        entity.confidence,
+        entity.review_status.value,
+        entity.reviewer_note,
+        1 if entity.edited else 0,
+        to_db_time(entity.created_at),
+        to_db_time(entity.updated_at),
+    )
+
+
+def _relation_row(relation: CandidateRelation) -> tuple[Any, ...]:
+    return (
+        relation.id,
+        relation.extraction_id,
+        relation.message_id,
+        relation.seq,
+        relation.from_id,
+        relation.to_id,
+        relation.rtype.value,
+        relation.description,
+        relation.evidence,
+        relation.confidence,
+        relation.review_status.value,
+        relation.reviewer_note,
+        to_db_time(relation.created_at),
+        to_db_time(relation.updated_at),
+    )
+
+
+def _node_row(node: GraphNode) -> tuple[Any, ...]:
+    return (
+        node.id,
+        node.key,
+        node.name,
+        node.etype.value,
+        node.description,
+        _dump(node.aliases),
+        _dump(node.message_ids),
+        node.mention_count,
+        to_db_time(node.created_at),
+        to_db_time(node.updated_at),
+    )
+
+
+def _edge_row(edge: GraphEdge) -> tuple[Any, ...]:
+    return (
+        edge.id,
+        edge.from_node,
+        edge.to_node,
+        edge.rtype.value,
+        edge.description,
+        edge.weight,
+        edge.support,
+        to_db_time(edge.created_at),
+    )
 
 
 def _message(row: dict[str, Any]) -> Message:
@@ -177,6 +319,63 @@ def _export(row: dict[str, Any]) -> ExportRecord:
     )
 
 
+def _attachment(row: dict[str, Any]) -> Attachment:
+    return Attachment(
+        id=row["id"],
+        message_id=row["message_id"],
+        filename=row["filename"],
+        stored_name=row["stored_name"],
+        sha256=row["sha256"],
+        size_bytes=row["size_bytes"],
+        kind=row["kind"],
+        created_at=from_db_time(row["created_at"]),
+    )
+
+
+def _dump_obj(value: dict[str, str]) -> str:
+    return json.dumps({str(k): str(v) for k, v in value.items()}, ensure_ascii=False)
+
+
+def _json_obj(raw: str) -> dict[str, str]:
+    try:
+        value = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): str(v) for k, v in value.items()}
+
+
+def _profile(row: dict[str, Any]) -> NodeProfile:
+    aliases: list[str] | None = None
+    if row["aliases"] is not None:
+        try:
+            parsed = json.loads(row["aliases"] or "[]")
+        except json.JSONDecodeError:
+            parsed = []
+        aliases = [str(item) for item in parsed] if isinstance(parsed, list) else []
+    return NodeProfile(
+        node_key=row["node_key"],
+        name=row["name"],
+        etype=EntityType(row["etype"]) if row["etype"] else None,
+        description=row["description"],
+        aliases=aliases,
+        extras=_json_obj(row["extras"]),
+        updated_at=from_db_time(row["updated_at"]),
+    )
+
+
+def _version(row: dict[str, Any]) -> GraphVersion:
+    return GraphVersion(
+        id=row["id"],
+        label=row["label"],
+        note=row["note"],
+        node_count=row["node_count"],
+        edge_count=row["edge_count"],
+        created_at=from_db_time(row["created_at"]),
+    )
+
+
 class Repository:
     def __init__(self, db_path: Path | str) -> None:
         self.db_path = Path(db_path)
@@ -216,6 +415,9 @@ class Repository:
         return _message(dict(row)) if row else None
 
     def list_messages(self, *, limit: int | None = None) -> list[Message]:
+        # 时间只精确到秒，同一秒导入的几条要靠 rowid 分出先后；
+        # EXPLAIN 里那句 "USE TEMP B-TREE FOR LAST TERM" 只是给同秒的记录内排序，
+        # 不是全表排序——所以这里保留 rowid，不为了消掉一次小排序去改语义。
         sql = "SELECT * FROM message ORDER BY created_at DESC, rowid DESC"
         params: tuple[Any, ...] = ()
         if limit:
@@ -229,37 +431,103 @@ class Repository:
         with database.read_conn(self.db_path) as conn:
             return int(conn.execute("SELECT COUNT(*) FROM message").fetchone()[0])
 
-    def delete_message(self, message_id: str) -> None:
+    def delete_message(self, message_id: str) -> int:
+        """删消息，连同它在图谱上的痕迹，并记一条事件。返回删掉的图谱节点数。
+
+        candidate_* / extraction / validation_issue 靠外键级联；图谱是另一组表，
+        节点里挂着 message_ids 数组，必须手动把这条消息摘掉，摘空的节点连边一起删。
+        以前只删 message 一行，图上就留下"来源已被删除"的孤儿节点。
+        """
         with database.write_tx(self.db_path) as conn:
             conn.execute("DELETE FROM message WHERE id = ?", (message_id,))
+            rows = conn.execute("SELECT id, message_ids FROM graph_node").fetchall()
+            removed = 0
+            for row in rows:
+                before = _json_list(row["message_ids"])
+                kept = [mid for mid in before if mid != message_id]
+                if len(kept) == len(before):
+                    continue
+                if kept:
+                    conn.execute(
+                        "UPDATE graph_node SET message_ids = ?, updated_at = ? WHERE id = ?",
+                        (_dump(kept), to_db_time(utcnow()), row["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM graph_edge WHERE from_node = ? OR to_node = ?",
+                        (row["id"], row["id"]),
+                    )
+                    conn.execute("DELETE FROM graph_node WHERE id = ?", (row["id"],))
+                    removed += 1
+            conn.execute(
+                "INSERT INTO review_event (id, target_type, target_id, action, before_status,"
+                " after_status, before_text, after_text, actor_type, actor_label, note, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    new_id("review"),
+                    TargetType.message.value,
+                    message_id,
+                    EventAction.reset.value,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "human",
+                    "local_user",
+                    f"删除消息，同时清掉图谱里的 {removed} 个节点",
+                    to_db_time(utcnow()),
+                ),
+            )
+        return removed
 
     def set_message_status(self, message_id: str, status: MessageStatus) -> None:
         with database.write_tx(self.db_path) as conn:
             conn.execute("UPDATE message SET status = ? WHERE id = ?", (status.value, message_id))
 
+    # ── 导入原件 ────────────────────────────────────────────────────────
+    def add_attachment(self, attachment: Attachment) -> Attachment:
+        with database.write_tx(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO attachment (id, message_id, filename, stored_name, sha256,"
+                " size_bytes, kind, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    attachment.id,
+                    attachment.message_id,
+                    attachment.filename,
+                    attachment.stored_name,
+                    attachment.sha256,
+                    attachment.size_bytes,
+                    attachment.kind,
+                    to_db_time(attachment.created_at),
+                ),
+            )
+        return attachment
+
+    def find_attachment(self, message_id: str, sha256: str) -> Attachment | None:
+        """按内容找同一条消息下的附件：同一份文件重复导入不该多存一份。"""
+        with database.read_conn(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM attachment WHERE message_id = ? AND sha256 = ?",
+                (message_id, sha256),
+            ).fetchone()
+        return _attachment(dict(row)) if row else None
+
+    def list_attachments(self, message_id: str) -> list[Attachment]:
+        with database.read_conn(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT * FROM attachment WHERE message_id = ? ORDER BY created_at",
+                (message_id,),
+            ).fetchall()
+        return [_attachment(dict(row)) for row in rows]
+
+    def count_attachments(self) -> int:
+        with database.read_conn(self.db_path) as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM attachment").fetchone()[0])
+
     # ── 提取 ────────────────────────────────────────────────────────────
     def add_extraction(self, extraction: Extraction) -> Extraction:
         with database.write_tx(self.db_path) as conn:
-            conn.execute(
-                "INSERT INTO extraction (id, message_id, model_name, llm_mode, prompt_version,"
-                " entity_count, relation_count, status, error, summary, attempts, latency_ms,"
-                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    extraction.id,
-                    extraction.message_id,
-                    extraction.model_name,
-                    extraction.llm_mode.value,
-                    extraction.prompt_version,
-                    extraction.entity_count,
-                    extraction.relation_count,
-                    extraction.status,
-                    extraction.error,
-                    extraction.summary,
-                    extraction.attempts,
-                    extraction.latency_ms,
-                    to_db_time(extraction.created_at),
-                ),
-            )
+            conn.execute(_EXTRACTION_INSERT, _extraction_row(extraction))
         return extraction
 
     def latest_extraction(self, message_id: str) -> Extraction | None:
@@ -293,55 +561,56 @@ class Repository:
         relations: Sequence[CandidateRelation],
     ) -> None:
         with database.write_tx(self.db_path) as conn:
-            conn.executemany(
-                "INSERT INTO candidate_entity (id, extraction_id, message_id, seq, name, etype,"
-                " aliases, description, evidence, confidence, review_status, reviewer_note, edited,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        e.id,
-                        e.extraction_id,
-                        e.message_id,
-                        e.seq,
-                        e.name,
-                        e.etype.value,
-                        _dump(e.aliases),
-                        e.description,
-                        e.evidence,
-                        e.confidence,
-                        e.review_status.value,
-                        e.reviewer_note,
-                        1 if e.edited else 0,
-                        to_db_time(e.created_at),
-                        to_db_time(e.updated_at),
-                    )
-                    for e in entities
-                ],
+            conn.executemany(_ENTITY_INSERT, [_entity_row(item) for item in entities])
+            conn.executemany(_RELATION_INSERT, [_relation_row(item) for item in relations])
+
+    def replace_extraction(
+        self,
+        extraction: Extraction,
+        entities: Sequence[CandidateEntity],
+        relations: Sequence[CandidateRelation],
+        issues: Sequence[dict[str, Any]],
+        status: MessageStatus | None = None,
+    ) -> int:
+        """一次提取的完整落库：旧候选、新留痕、新候选、问题清单，同一个事务。
+
+        以前是六个独立事务（清旧 → 记留痕 → 写实体 → 写关系 → 写问题 → 改状态），
+        中途异常就留下"旧候选删了、新候选没写"的空消息——恰好是最难查的那种状态。
+        这里把删除数一并返回，给调用方写日志用。
+        """
+        with database.write_tx(self.db_path) as conn:
+            old = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM candidate_entity WHERE message_id = ?",
+                    (extraction.message_id,),
+                ).fetchone()[0]
             )
-            conn.executemany(
-                "INSERT INTO candidate_relation (id, extraction_id, message_id, seq, from_id, to_id,"
-                " rtype, description, evidence, confidence, review_status, reviewer_note,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                [
-                    (
-                        r.id,
-                        r.extraction_id,
-                        r.message_id,
-                        r.seq,
-                        r.from_id,
-                        r.to_id,
-                        r.rtype.value,
-                        r.description,
-                        r.evidence,
-                        r.confidence,
-                        r.review_status.value,
-                        r.reviewer_note,
-                        to_db_time(r.created_at),
-                        to_db_time(r.updated_at),
-                    )
-                    for r in relations
-                ],
-            )
+            conn.execute("DELETE FROM candidate_entity WHERE message_id = ?", (extraction.message_id,))
+            conn.execute("DELETE FROM validation_issue WHERE message_id = ?", (extraction.message_id,))
+            conn.execute(_EXTRACTION_INSERT, _extraction_row(extraction))
+            conn.executemany(_ENTITY_INSERT, [_entity_row(item) for item in entities])
+            conn.executemany(_RELATION_INSERT, [_relation_row(item) for item in relations])
+            if issues:
+                conn.executemany(
+                    _ISSUE_INSERT,
+                    [
+                        (
+                            row["id"],
+                            row["message_id"],
+                            row["code"],
+                            row["detail"],
+                            row["source_ref"],
+                            to_db_time(row["created_at"]),
+                        )
+                        for row in issues
+                    ],
+                )
+            if status is not None:
+                conn.execute(
+                    "UPDATE message SET status = ? WHERE id = ?",
+                    (status.value, extraction.message_id),
+                )
+        return old
 
     def list_entities(self, message_id: str | None = None) -> list[CandidateEntity]:
         sql = "SELECT * FROM candidate_entity"
@@ -455,10 +724,17 @@ class Repository:
         return counts
 
     def message_review_progress(self) -> dict[str, dict[str, int]]:
-        """每条消息的审核进度：{message_id: {"total": n, "pending": n, "approved": n}}。"""
+        """每条消息的审核进度：{message_id: {"total": n, "pending": n, "approved": n}}。
+
+        实体与关系都算——导入页显示"还剩 2 条待审"时，那两条可能就是关系。
+        以前只数实体，于是"实体都审完了、关系还没审"的消息会显示成 0 待审。
+        """
         with database.read_conn(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT message_id, review_status, COUNT(*) AS n FROM candidate_entity"
+                " GROUP BY message_id, review_status"
+                " UNION ALL"
+                " SELECT message_id, review_status, COUNT(*) AS n FROM candidate_relation"
                 " GROUP BY message_id, review_status"
             ).fetchall()
         progress: dict[str, dict[str, int]] = {}
@@ -523,22 +799,7 @@ class Repository:
 
     def add_node(self, node: GraphNode) -> GraphNode:
         with database.write_tx(self.db_path) as conn:
-            conn.execute(
-                "INSERT INTO graph_node (id, key, name, etype, description, aliases, message_ids,"
-                " mention_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    node.id,
-                    node.key,
-                    node.name,
-                    node.etype.value,
-                    node.description,
-                    _dump(node.aliases),
-                    _dump(node.message_ids),
-                    node.mention_count,
-                    to_db_time(node.created_at),
-                    to_db_time(node.updated_at),
-                ),
-            )
+            conn.execute(_NODE_INSERT, _node_row(node))
         return node
 
     def update_node(self, node: GraphNode) -> GraphNode:
@@ -575,21 +836,22 @@ class Repository:
 
     def add_edge(self, edge: GraphEdge) -> GraphEdge:
         with database.write_tx(self.db_path) as conn:
-            conn.execute(
-                "INSERT INTO graph_edge (id, from_node, to_node, rtype, description, weight,"
-                " support, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    edge.id,
-                    edge.from_node,
-                    edge.to_node,
-                    edge.rtype.value,
-                    edge.description,
-                    edge.weight,
-                    edge.support,
-                    to_db_time(edge.created_at),
-                ),
-            )
+            conn.execute(_EDGE_INSERT, _edge_row(edge))
         return edge
+
+    def replace_graph(
+        self, nodes: Sequence[GraphNode], edges: Sequence[GraphEdge]
+    ) -> None:
+        """整图替换：清空 + 写入在同一个事务里。
+
+        以前是"清空一个事务，然后每节点、每边各开一个事务"：480 节点 360 边
+        就是 840 次 COMMIT（实测 rebuild 1948ms），而且中途失败会留下一张半成品图。
+        """
+        with database.write_tx(self.db_path) as conn:
+            conn.execute("DELETE FROM graph_edge")
+            conn.execute("DELETE FROM graph_node")
+            conn.executemany(_NODE_INSERT, [_node_row(item) for item in nodes])
+            conn.executemany(_EDGE_INSERT, [_edge_row(item) for item in edges])
 
     def find_edge(self, from_node: str, to_node: str, rtype: RelationType) -> GraphEdge | None:
         with database.read_conn(self.db_path) as conn:
@@ -598,15 +860,6 @@ class Repository:
                 (from_node, to_node, rtype.value),
             ).fetchone()
         return _edge(dict(row)) if row else None
-
-    def bump_edge(self, edge: GraphEdge) -> GraphEdge:
-        """同一条关系被第二份消息确认：支持数 +1，权重取较高者。"""
-        with database.write_tx(self.db_path) as conn:
-            conn.execute(
-                "UPDATE graph_edge SET support = support + 1, weight = MAX(weight, ?) WHERE id = ?",
-                (edge.weight, edge.id),
-            )
-        return edge
 
     def delete_edge(self, edge_id: str) -> None:
         with database.write_tx(self.db_path) as conn:
@@ -617,6 +870,131 @@ class Repository:
             nodes = int(conn.execute("SELECT COUNT(*) FROM graph_node").fetchone()[0])
             edges = int(conn.execute("SELECT COUNT(*) FROM graph_edge").fetchone()[0])
         return nodes, edges
+
+    # ── 增量写入：变更集里只应用勾选的那几条 ──────────────────────────────
+    def upsert_graph(self, nodes: Sequence[GraphNode], edges: Sequence[GraphEdge]) -> None:
+        """"只把这几个写进去"：不删任何东西，一个事务。
+
+        「生成图谱」按用户勾选的实体生成，图上原有的点与边必须原样留着，
+        所以这里不能用 replace_graph 的那套"先清空"。
+        """
+        with database.write_tx(self.db_path) as conn:
+            conn.executemany(_NODE_UPSERT, [_node_row(item) for item in nodes])
+            conn.executemany(_EDGE_UPSERT, [_edge_row(item) for item in edges])
+
+    def upsert_node(self, node: GraphNode) -> GraphNode:
+        with database.write_tx(self.db_path) as conn:
+            conn.execute(_NODE_UPSERT, _node_row(node))
+        return node
+
+    def upsert_edge(self, edge: GraphEdge) -> GraphEdge:
+        with database.write_tx(self.db_path) as conn:
+            conn.execute(_EDGE_UPSERT, _edge_row(edge))
+        return edge
+
+    # ── 节点档案：用户手改的覆盖项 ───────────────────────────────────────
+    def save_profile(self, profile: NodeProfile) -> NodeProfile:
+        with database.write_tx(self.db_path) as conn:
+            conn.execute(
+                _PROFILE_UPSERT,
+                (
+                    profile.node_key,
+                    profile.name,
+                    profile.etype.value if profile.etype else None,
+                    profile.description,
+                    None if profile.aliases is None else _dump(profile.aliases),
+                    _dump_obj(profile.extras),
+                    to_db_time(profile.updated_at),
+                ),
+            )
+        return profile
+
+    def get_profile(self, node_key: str) -> NodeProfile | None:
+        with database.read_conn(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM node_profile WHERE node_key = ?", (node_key,)
+            ).fetchone()
+        return _profile(dict(row)) if row else None
+
+    def list_profiles(self) -> list[NodeProfile]:
+        with database.read_conn(self.db_path) as conn:
+            rows = conn.execute("SELECT * FROM node_profile ORDER BY updated_at DESC").fetchall()
+        return [_profile(dict(row)) for row in rows]
+
+    def delete_profile(self, node_key: str) -> None:
+        with database.write_tx(self.db_path) as conn:
+            conn.execute("DELETE FROM node_profile WHERE node_key = ?", (node_key,))
+
+    # ── 版本快照 ────────────────────────────────────────────────────────
+    def add_version(
+        self,
+        label: str,
+        note: str,
+        nodes: Sequence[GraphNode],
+        edges: Sequence[GraphEdge],
+    ) -> GraphVersion:
+        created = utcnow()
+        payload = json.dumps(
+            {
+                "nodes": [item.model_dump(mode="json") for item in nodes],
+                "edges": [item.model_dump(mode="json") for item in edges],
+            },
+            ensure_ascii=False,
+        )
+        version = GraphVersion(
+            id=new_id("version"),
+            label=label.strip()[:40] or "未命名",
+            note=note.strip()[:200],
+            node_count=len(nodes),
+            edge_count=len(edges),
+            created_at=created,
+        )
+        with database.write_tx(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO graph_version (id, label, note, node_count, edge_count, payload,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    version.id,
+                    version.label,
+                    version.note,
+                    version.node_count,
+                    version.edge_count,
+                    payload,
+                    to_db_time(created),
+                ),
+            )
+        return version
+
+    def list_versions(self, limit: int = 30) -> list[GraphVersion]:
+        with database.read_conn(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, label, note, node_count, edge_count, created_at FROM graph_version"
+                " ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_version(dict(row)) for row in rows]
+
+    def load_version(
+        self, version_id: str
+    ) -> tuple[GraphVersion, list[GraphNode], list[GraphEdge]] | None:
+        with database.read_conn(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT * FROM graph_version WHERE id = ?", (version_id,)
+            ).fetchone()
+        if not row:
+            return None
+        record = dict(row)
+        try:
+            payload = json.loads(record["payload"] or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        nodes = [GraphNode.model_validate(item) for item in payload.get("nodes", [])]
+        edges = [GraphEdge.model_validate(item) for item in payload.get("edges", [])]
+        return _version(record), nodes, edges
+
+    def delete_version(self, version_id: str) -> None:
+        with database.write_tx(self.db_path) as conn:
+            conn.execute("DELETE FROM graph_version WHERE id = ?", (version_id,))
 
     # ── 事件与导出 ──────────────────────────────────────────────────────
     def add_event(self, event: ReviewEvent) -> ReviewEvent:
@@ -641,11 +1019,6 @@ class Repository:
                 ),
             )
         return event
-
-    def clear_events(self) -> None:
-        """清空事件流。消息删掉之后，事件里的 target_id 已经指不到东西了。"""
-        with database.write_tx(self.db_path) as conn:
-            conn.execute("DELETE FROM review_event")
 
     def clear_events(self) -> None:
         """清空事件流。消息删掉之后，事件里的 target_id 已经指不到东西了。"""

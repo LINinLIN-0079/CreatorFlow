@@ -28,6 +28,7 @@ from config.providers import (
 )
 from config.settings import Settings
 from core.enums import ERROR_HINTS_ZH, LlmErrorClass
+from services import net_audit
 from services.compat import diagnose_error, error_class, extract_message
 
 __all__ = [
@@ -100,6 +101,8 @@ def probe_local_engine(
         )
     url = root + "/api/tags"
     started = time.perf_counter()
+    net_audit.check(url, "本机引擎探测")
+    net_audit.record("llm", url, note="本机引擎探测")
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
             resp = client.get(url)
@@ -109,7 +112,7 @@ def probe_local_engine(
             engine_root=root,
             message_zh=(
                 "本机模型服务没有响应：要么没启动，要么地址不对。"
-                "先双击仓库根目录的 `start_local.bat`（或命令行跑 `ollama serve`），再点一次检测。"
+                "先在命令行跑 `ollama serve`（或启动你的本地推理服务），再点一次检测。"
             ),
             latency_ms=int((time.perf_counter() - started) * 1000),
             error_class=LlmErrorClass.TIMEOUT.value,
@@ -165,8 +168,8 @@ def probe_local_engine(
             engine_root=root,
             models=(),
             message_zh=(
-                "引擎跑起来了，但还没有模型：先在命令行执行 `ollama pull qwen3:8b`，"
-                "或按 `docs/local-model.md` 用仓库里的 GGUF 导入（断网也能导入）。"
+                "引擎跑起来了，但还没有模型：先在命令行执行 `ollama pull qwen3:8b` 拉一个模型，"
+                "或用 `ollama create` 导入本地 GGUF 文件（断网也能导入）。"
             ),
             latency_ms=latency,
         )
@@ -261,6 +264,10 @@ def probe_connection(
     }
 
     started = time.perf_counter()
+    # 探测也是一次真实的出网请求：不经过守卫的话，勾着「完全本机」点"测试连接"，
+    # 请求照样带着真实密钥发出去，审计面板还显示 0 次外发。
+    net_audit.check(url, "模型测试")
+    net_audit.record("llm", url, note="连接测试")
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
             resp = client.post(url, json=payload, headers=headers)
@@ -345,6 +352,9 @@ def list_models(
         return [], "还没有密钥：填入后可以拉取模型列表；也可以直接手填模型名。"
     base, _profile, headers = _endpoint(settings)
     url = base.rstrip("/") + "/models"
+    # 这里同样会带着密钥出网；守卫必须先问过，否则「完全本机」只是一句话。
+    net_audit.check(url, "模型清单")
+    net_audit.record("llm", url, note="拉取模型列表")
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout_s), transport=transport) as client:
             resp = client.get(url, headers=headers)

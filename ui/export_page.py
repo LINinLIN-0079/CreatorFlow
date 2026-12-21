@@ -21,18 +21,27 @@ from config.version import __version__
 from core.enums import EXPORT_LABEL, EXPORT_SUFFIX, ExportFormat
 from services import export_service, graph_service, preferences, review_service
 from services.errors import ServiceError
-from ui import common, components, runtime
+from ui import common, components, flash, runtime
 
 _DEFAULT = (ExportFormat.markdown, ExportFormat.json, ExportFormat.mermaid)
 
 
-def _readout(repo) -> list[tuple[str, str]]:
-    stats = graph_service.stats(repo)
+@st.cache_data(show_spinner=False)
+def _read_bytes(path: str, mtime: float, size: int) -> bytes:
+    """按 (路径, 修改时间, 大小) 缓存导出件内容。
+
+    以前每次刷新都 `read_bytes()` 一遍全部历史导出——打开"含原文全文"的
+    Markdown 时，一次页面刷新就要把几 MB 重新读进内存。文件没变就复用。
+    """
+    return Path(path).read_bytes()
+
+
+def _readout(stats: dict[str, int], history: int) -> list[tuple[str, str]]:
     return [
         ("节点", str(stats["nodes"])),
         ("关系", str(stats["edges"])),
         ("来源消息", str(stats["messages"])),
-        ("历史导出", str(repo.count_exports())),
+        ("历史导出", str(history)),
     ]
 
 
@@ -88,9 +97,10 @@ def _result_block(records) -> None:
             )
         with cols[1]:
             if path.is_file():
+                stamp = path.stat()
                 st.download_button(
                     "下载",
-                    data=path.read_bytes(),
+                    data=_read_bytes(str(path), stamp.st_mtime, stamp.st_size),
                     file_name=path.name,
                     mime=_mime(record.export_format),
                     key=f"dl_{record.id}",
@@ -105,13 +115,17 @@ def _result_block(records) -> None:
     st.caption(f"导出目录：`{Path(records[0].file_path).parent}`")
 
 
-def _preview(repo) -> None:
-    try:
-        bundle = export_service.snapshot(repo)
-    except ServiceError:
+def _preview(repo, *, version_id: str | None, title: str) -> None:
+    # 预览按需生成：以前每次刷新都会 snapshot + build_markdown 一遍，
+    # 只为了折叠面板里那 4000 字——用户没点开的时候，这些计算纯属白做。
+    if not st.checkbox("先看看 Markdown 长什么样", key="cf_export_preview", value=False):
         return
-    with st.expander("先看看 Markdown 长什么样", expanded=False):
-        st.code(export_service.build_markdown(bundle)[:4000], language="markdown")
+    try:
+        bundle = export_service.snapshot(repo, version_id=version_id, title=title)
+    except ServiceError as exc:
+        components.note(exc.message_zh, tone="bad")
+        return
+    st.code(export_service.build_markdown(bundle)[:4000], language="markdown")
 
 
 def _history(repo) -> None:
@@ -137,23 +151,21 @@ def _history(repo) -> None:
 
 def render(settings: Settings) -> None:
     repo = runtime.get_repo(settings)
+    stats = graph_service.stats(repo)
     components.page_header(
         "导出",
         "图谱可以同时导出成六种格式：人读的、机器读的、能贴进文档的、能拖进图分析工具的。",
         eyebrow="CREATORFLOW · 04 导出",
-        readout=_readout(repo),
+        readout=_readout(stats, repo.count_exports()),
         page_key="export",
     )
 
-    flash = st.session_state.pop("cf_export_flash", None)
-    if flash:
-        st.success(flash)
-    stats = graph_service.stats(repo)
+    flash.show()
     summary = review_service.summarize(repo)
-    if stats["nodes"] == 0:
+    if stats["nodes"] == 0 and not repo.list_versions(limit=1):
         components.empty(
             "还没有可导出的图谱",
-            "先去 ② 采纳条目、③ 更新图谱，再回来导出。",
+            "先去 ② 采纳条目、③ 生成图谱，再回来导出。",
         )
         _history(repo)
         common.footer(settings, __version__, page="导出")
@@ -165,6 +177,25 @@ def render(settings: Settings) -> None:
 
     prefs = preferences.load(settings.db_path.parent)
     chosen = _format_picker(prefs)
+
+    # 导出哪一版：默认当前图，也可以导某一版快照（快照是"那一刻"的图，不受后来的改动影响）。
+    versions = repo.list_versions(limit=20)
+    version_labels = {"": f"当前图谱（{stats['nodes']} 节点 / {stats['edges']} 关系）"}
+    for version in versions:
+        version_labels[version.id] = (
+            f"{version.label}　·　{version.node_count} 节点 / {version.edge_count} 关系"
+        )
+    source = st.columns([1.4, 1.4, 1.6], gap="small")
+    picked_version = source[0].selectbox(
+        "导出哪一版",
+        options=list(version_labels),
+        format_func=lambda key: version_labels[key],
+        key="cf_export_version",
+        disabled=not versions,
+    )
+    source[1].caption(
+        f"共 {len(versions)} 版快照，③ 页可以存新的。" if versions else "还没有快照；③ 页存一版就能按版本导出。"
+    )
     if prefs.redact_export:
         st.caption(
             "导出前脱敏已开启（设置 04）：电话/证件/邮箱/自定义词会被换成占位符，"
@@ -179,17 +210,19 @@ def render(settings: Settings) -> None:
                 include_full_sources=prefs.include_full_sources,
                 redact_export=prefs.redact_export,
                 terms=prefs.terms,
+                version_id=picked_version or None,
+                title=prefs.graph_name,
             )
         except ServiceError as exc:
             st.error(exc.message_zh)
         else:
             st.session_state["cf_exported"] = [record.id for record in records]
-            st.session_state["cf_export_flash"] = f"已生成 {len(records)} 个文件，见下方列表。"
+            flash.put(f"已生成 {len(records)} 个文件，见下方列表。")
             st.rerun()
 
     wanted = set(st.session_state.get("cf_exported", []))
     records = [record for record in repo.list_exports(limit=12) if record.id in wanted]
     _result_block(records)
-    _preview(repo)
+    _preview(repo, version_id=picked_version or None, title=prefs.graph_name)
     _history(repo)
     common.footer(settings, __version__, page="导出")

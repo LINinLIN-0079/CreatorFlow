@@ -37,6 +37,7 @@ desktop.ini
 dist/
 dist_exe/
 *.spec
+!CreatorFlow.spec
 *.zip
 *.log
 # 免安装包的 Python 运行时（体积大，按需本地重建）

@@ -154,12 +154,12 @@ def extract_message(
     llm,
     *,
     max_entities: int = 30,
-    strict_quotes: bool = False,
+    strict_quotes: bool = True,
 ) -> ExtractResult:
     """对一条消息跑一次提取。异常统一收敛成 `ServiceError`（界面直接显示中文）。
 
-    `max_entities` / `strict_quotes` 来自设置页，默认值与推荐设置一致；
-    不传也能跑，测试与脚本不必先读偏好。
+    `max_entities` / `strict_quotes` 来自设置页，默认值与 `services/preferences.py`
+    的推荐设置一致（严格引文默认开）；不传也能跑，测试与脚本不必先读偏好。
     """
     key = f"extract-{message.id}-{uuid4().hex[:8]}"
     try:
@@ -211,15 +211,19 @@ def extract_message(
         draft, entities, extraction_id=extraction.id, message_id=message.id
     )
 
-    repo.clear_candidates(message.id)
-    repo.add_extraction(extraction)
-    repo.add_candidates(entities, relations)
     rows = []
     now = utcnow()
     for item in issue_rows(draft.issues, message.id):
         rows.append({**item, "id": new_id("issue"), "created_at": now})
-    repo.add_issues(rows)
-    repo.set_message_status(message.id, MessageStatus.extracted)
+    # 清旧候选、记留痕、写候选、写问题、改状态，五步合成一个事务：
+    # 拆开的话任何一步失败都会留下"旧候选已删、新候选没写"的空消息。
+    repo.replace_extraction(
+        extraction,
+        entities,
+        relations,
+        rows,
+        status=MessageStatus.extracted,
+    )
     _record_event(
         repo,
         message.id,
@@ -243,14 +247,21 @@ def extract_many(
     llm,
     *,
     max_entities: int = 30,
-    strict_quotes: bool = False,
+    strict_quotes: bool = True,
     on_progress: Callable[[int, int, Message], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[list[ExtractResult], list[tuple[Message, str]]]:
-    """批量提取。单条失败不打断整批——返回失败清单，让界面逐条说清原因。"""
+    """批量提取。单条失败不打断整批——返回失败清单，让界面逐条说清原因。
+
+    `should_stop` 是给后台任务用的：每开始下一条之前问一次，True 就收尾返回。
+    已经在飞的那一次请求不打断——它跑完就存进来，比丢掉强。
+    """
     results: list[ExtractResult] = []
     failures: list[tuple[Message, str]] = []
     total = len(messages)
     for index, message in enumerate(messages, start=1):
+        if should_stop is not None and should_stop():
+            break
         try:
             results.append(
                 extract_message(

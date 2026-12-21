@@ -1,5 +1,6 @@
 [project]
 name = "creatorflow"
+# 运行时显示的版本号唯一来源是 config/version.py；此处仅为包元数据，两处需手工保持一致。
 version = "1.0.0"
 description = "把聊天记录 / 邮件 / 会议纪要变成可核对、可导出的信息图谱：导入 → AI 提取 → 人工审核 → 图谱 → 多格式导出"
 readme = "README.md"
@@ -15,6 +16,10 @@ dev = [
     "websocket-client>=1.9",
     "pytest>=8,<9",
     "pytest-cov>=5,<7",
+    "ruff>=0.6,<1",
+    # 打包与图标：scripts/build_exe.ps1 → scripts/make_icon.py → PyInstaller
+    "pyinstaller>=6,<7",
+    "pillow>=10,<12",
 ]
 
 # 不把本项目自身装成包：uv sync 只装依赖，运行靠 `streamlit run app.py`
@@ -28,3 +33,16 @@ testpaths = ["tests"]
 # 连 "57 passed" 汇总行都不打印，等于给自己埋一条"看不出跑了多少条"的路。
 addopts = "--strict-markers"
 filterwarnings = ["ignore::DeprecationWarning"]
+
+# 先只落配置、不强行装依赖（离线机器上装不上会卡住启动）。
+# 装上之后 `uv run ruff check .` 就能用；F811（重名函数）是这次事故的直接防线：
+# tests/ 里曾有 11 组同名用例互相覆盖，pytest 只收集到后定义的那一个，全绿却少测了一半。
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+extend-exclude = [".venv", "build", "dist", "data", "exports", "logs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# E501 交给编辑器折行，不在 CI 层面卡人；其余保持默认。
+ignore = ["E501"]

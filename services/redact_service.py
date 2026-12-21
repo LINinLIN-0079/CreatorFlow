@@ -87,10 +87,14 @@ def redact(text: str, *, extra: tuple[str, ...] | list[str] = ()) -> Redaction:
 
 
 def restore(text: str, mapping: dict[str, str]) -> str:
-    """把占位符换回原值（只在本机用，例如甲方要复核时）。"""
+    """把占位符换回原值（只在本机用，例如甲方要复核时）。
+
+    按占位符从长到短替换：〔手机号1〕 是 〔手机号10〕 的前缀，
+    先换短的会把 〔手机号10〕 拆成"原值 + 0"，同一个文件里的联系人直接串行。
+    """
     out = text or ""
-    for token, value in mapping.items():
-        out = out.replace(token, value)
+    for token in sorted(mapping, key=len, reverse=True):
+        out = out.replace(token, mapping[token])
     return out
 
 

@@ -50,6 +50,15 @@ def quote_in_text(quote: str, raw_text: str) -> bool:
     return cleaned in norm(raw_text)
 
 
+def quote_is_verifiable(quote: str) -> bool:
+    """引文是否长到足以核验。
+
+    太短的引文（"北京""IBM"）在原文里必然能匹配上，匹配与否都不说明问题，
+    所以它既不构成证据，也不构成造假——只能算"没给有效证据"。
+    """
+    return len(norm(quote)) >= _QUOTE_MIN
+
+
 @dataclass(frozen=True)
 class Issue:
     code: IssueCode
@@ -132,7 +141,10 @@ def validate_extraction(
             continue
         evidence = item.evidence.strip()
         if evidence and not quote_in_text(evidence, raw_text):
-            if strict_quotes:
+            if not quote_is_verifiable(evidence):
+                # 太短、核验不了：不记问题（严格模式也不丢弃），交给人看。
+                pass
+            elif strict_quotes:
                 issues.append(
                     Issue(
                         IssueCode.quote_not_found,
@@ -141,9 +153,10 @@ def validate_extraction(
                     )
                 )
                 continue
-            issues.append(
-                Issue(IssueCode.quote_not_found, f"「{name}」的引文未在原文中找到", source_ref=name)
-            )
+            else:
+                issues.append(
+                    Issue(IssueCode.quote_not_found, f"「{name}」的引文未在原文中找到", source_ref=name)
+                )
         draft = EntityDraft(
             name=name,
             etype=parse_entity_type(item.type).value,
@@ -196,7 +209,10 @@ def validate_extraction(
         seen_pairs.add(triple)
         evidence = item.evidence.strip()
         if evidence and not quote_in_text(evidence, raw_text):
-            if strict_quotes:
+            if not quote_is_verifiable(evidence):
+                # 同实体分支：太短的引文不算造假，关系照常保留。
+                pass
+            elif strict_quotes:
                 issues.append(
                     Issue(
                         IssueCode.quote_not_found,
@@ -205,13 +221,14 @@ def validate_extraction(
                     )
                 )
                 continue
-            issues.append(
-                Issue(
-                    IssueCode.quote_not_found,
-                    f"「{item.source} —{item.type}→ {item.target}」的引文未在原文中找到",
-                    source_ref=item.source,
+            else:
+                issues.append(
+                    Issue(
+                        IssueCode.quote_not_found,
+                        f"「{item.source} —{item.type}→ {item.target}」的引文未在原文中找到",
+                        source_ref=item.source,
+                    )
                 )
-            )
         relations.append(
             RelationDraft(
                 from_name=by_key[left].name,

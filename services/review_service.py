@@ -44,6 +44,7 @@ ACTION_ZH: dict[EventAction, str] = {
     EventAction.rejected: "驳回",
     EventAction.merged: "合并",
     EventAction.exported: "导出",
+    EventAction.reset: "重置",
 }
 
 TARGET_ZH: dict[TargetType, str] = {
@@ -84,6 +85,15 @@ def _event(
     )
 
 
+def _status_action(status: ReviewStatus) -> EventAction:
+    """状态变更 → 事件动作：改回待审核是"重置"，不能记成"驳回"。"""
+    if status is ReviewStatus.approved:
+        return EventAction.approved
+    if status is ReviewStatus.rejected:
+        return EventAction.rejected
+    return EventAction.reset
+
+
 def _set_entity_status(
     repo: Repository,
     entity: CandidateEntity,
@@ -102,7 +112,7 @@ def _set_entity_status(
         _event(
             target_type=TargetType.entity,
             target_id=entity.id,
-            action=EventAction.approved if status is ReviewStatus.approved else EventAction.rejected,
+            action=_status_action(status),
             before_status=entity.review_status.value,
             after_status=status.value,
             before_text=entity.name,
@@ -131,7 +141,7 @@ def _set_relation_status(
         _event(
             target_type=TargetType.relation,
             target_id=relation.id,
-            action=EventAction.approved if status is ReviewStatus.approved else EventAction.rejected,
+            action=_status_action(status),
             before_status=relation.review_status.value,
             after_status=status.value,
             note=note,

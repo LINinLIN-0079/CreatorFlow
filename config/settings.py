@@ -1,6 +1,6 @@
 """配置层：全项目**唯一**读取环境变量的地方。
 
-设计口径（见 `docs/plan/01-technical-design.md` §8）：
+设计口径：
 
 - 只认 `CREATORFLOW_*` 前缀，其余环境变量一概不读。
 - 任何一项缺失都给默认值，**绝不因为缺 key 而启动失败**（门禁 G0）。
@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from dataclasses import dataclass, field
@@ -35,6 +36,9 @@ REQUIRED_PYTHON = (3, 12)
 LLM_MODES = ("live", "mock", "replay")
 CASSETTE_MODES = ("replay", "record", "off")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+# 数据目录指针文件：放 ROOT（exe 旁边 / 仓库根）。内容是 `{"data_dir": "..."}`。
+# 为什么不用 preferences.json：那个文件本身就住在数据目录里，搬目录时先有鸡还是先有蛋。
+HOME_FILE = "creatorflow.home"
 # 联网检索的服务形状。`none` = 关闭（默认）：不联网也能跑完整流程。
 # deepseek / tavily 用各自的请求体；custom 走"OpenAI 兼容的 /search"式 POST {query}。
 SEARCH_PROVIDERS = ("none", "deepseek", "tavily", "custom")
@@ -177,6 +181,50 @@ def _check_python() -> None:
         )
 
 
+def home_file() -> Path:
+    """数据目录指针文件的完整路径。"""
+    return ROOT / HOME_FILE
+
+
+def read_home_dir() -> Path | None:
+    """读用户选的数据目录；文件缺失或损坏一律当作"没设置"。
+
+    绝不因为一个几行的指针文件读不懂就启动失败——那是把自己锁在门外。
+    """
+    try:
+        payload = json.loads(home_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = payload.get("data_dir") if isinstance(payload, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    directory = Path(raw.strip()).expanduser()
+    return directory if directory.is_absolute() else (ROOT / directory)
+
+
+def set_data_dir(directory: Path | str) -> Path:
+    """把数据目录写进指针文件，返回绝对路径。
+
+    只写指针、不动数据：调用方应当**先**把旧数据复制过去（`storage_service.migrate_data`），
+    再调这里。顺序反了，界面会在复制完成前先指向空目录。
+    """
+    target = Path(str(directory)).expanduser()
+    if not target.is_absolute():
+        target = (ROOT / target).resolve()
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        probe = target / ".creatorflow-write-test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        raise SettingsError(f"这个目录写不进去：{target}（{exc.strerror or exc}）") from exc
+    home_file().write_text(
+        json.dumps({"data_dir": str(target)}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return target
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """冻结的配置快照。运行期只读，改配置=改环境变量后重启。"""
@@ -215,6 +263,8 @@ class Settings:
     export_dir: Path
     log_dir: Path
     upload_dir: Path
+    # 用户自选的数据目录（指针文件里的值）；None = 用程序目录下的 data/。
+    data_home: Path | None
     log_level: str
     debug: bool
 
@@ -227,6 +277,11 @@ class Settings:
     search_max_results: int
 
     # ── 派生属性 ─────────────────────────────────────────────
+    @property
+    def data_dir(self) -> Path:
+        """数据目录 = 数据库所在目录。偏好、上传原件都跟着它走。"""
+        return self.db_path.parent
+
     @property
     def effective_vision_model(self) -> str:
         """图片分析用的模型：没单独配就用主模型。"""
@@ -290,6 +345,11 @@ def load_settings(dotenv: Path | str | None = None) -> Settings:
         value = Path(_get(name, default))
         return value if value.is_absolute() else (ROOT / value)
 
+    # 用户选过数据目录就以它为准；环境变量仍然可以逐项覆盖（DB_PATH / UPLOAD_DIR）。
+    home = read_home_dir()
+    default_db = "data/creatorflow.db" if home is None else str(home / "creatorflow.db")
+    default_upload = "data/uploads" if home is None else str(home / "uploads")
+
     # 先定服务商，再定"没写地址/模型时用什么默认值"：只配
     # `CREATORFLOW_LLM_PROVIDER=zhipu` + 密钥 就应该能跑，不必再记住
     # 智谱的地址是 `/api/paas/v4` 而不是 `/v1`。
@@ -328,15 +388,16 @@ def load_settings(dotenv: Path | str | None = None) -> Settings:
         # 本地 Ollama 支持 response_format=json_schema：把 pydantic 的 schema 交给它，
         # 小模型就不会把 key 写错（实测 8B 会把 text 写成 message）。DeepSeek 不支持，默认关。
         json_schema=_bool("LLM_JSON_SCHEMA", False),
-    # 生成完内容后，再问模型一次"每条主张是哪份资料支持的"（只填候选来源，不等于已核实）。
-    # 本地 8B 在长提示里几乎不写来源，拆成单独一轮才写得出来；云端默认不开，省一次调用。
-    attach_sources=_bool("LLM_ATTACH_SOURCES", False),
+        # 生成完内容后，再问模型一次"每条主张是哪份资料支持的"（只填候选来源，不等于已核实）。
+        # 本地 8B 在长提示里几乎不写来源，拆成单独一轮才写得出来；云端默认不开，省一次调用。
+        attach_sources=_bool("LLM_ATTACH_SOURCES", False),
         cassette_dir=_path("LLM_CASSETTE_DIR", "tests/fixtures/llm"),
         cassette_mode=_choice("LLM_CASSETTE_MODE", "replay", CASSETTE_MODES),
-        db_path=_path("DB_PATH", "data/creatorflow.db"),
+        db_path=_path("DB_PATH", default_db),
         export_dir=_path("EXPORT_DIR", "exports"),
         log_dir=_path("LOG_DIR", "logs"),
-        upload_dir=_path("UPLOAD_DIR", "data/uploads"),
+        upload_dir=_path("UPLOAD_DIR", default_upload),
+        data_home=home,
         log_level=_choice("LOG_LEVEL", "INFO", LOG_LEVELS),
         debug=_bool("DEBUG", False),
         search_provider=_choice("SEARCH_PROVIDER", "none", SEARCH_PROVIDERS),

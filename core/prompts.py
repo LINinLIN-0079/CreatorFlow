@@ -19,7 +19,7 @@ import hashlib
 from dataclasses import dataclass
 from string import Template
 
-from core.enums import ENTITY_LABEL, RELATION_LABEL
+from core.enums import ENTITY_LABEL, GRAPH_ENTITY_TYPES, RELATION_LABEL
 
 Message = dict[str, str]
 
@@ -35,21 +35,17 @@ MESSAGE_TEXT_LIMIT = 6000
 MAX_ENTITIES = 30
 MAX_RELATIONS = 40
 
-_ENTITY_TYPE_LIST = "、".join(label for label in ENTITY_LABEL.values())
+_ENTITY_TYPE_LIST = "、".join(ENTITY_LABEL[etype] for etype in GRAPH_ENTITY_TYPES)
 _RELATION_TYPE_LIST = "、".join(label for label in RELATION_LABEL.values())
 
 EXTRACT_SYSTEM = f"""你是一个信息抽取器。输入是一段中文消息（聊天记录、邮件、会议纪要或笔记），
 你要从中抽出**实体**以及实体之间的**关系**，输出一个 JSON 对象。
 
 【实体】
-- 实体是这段消息里被提到的、可以单独指认的东西：人物、组织、地点、事件、概念、物品、时间、数量。
-- **数量与时间要克制**：只抽有明确业务含义的（金额、工期、名额、容量、截止日期）；
-  「第3条」「10分钟」这类只在描述动作时出现的数字、以及纯日期碎片，不要抽成独立实体。
-  判断标准：如果这个数字/时间单独拿出来没有任何意义，就不要给它一行。
-- **数量与时间要克制**：只抽有明确业务含义的（金额、工期、名额、容量、截止日期）；
-  「第3条」「10分钟」这类只在描述动作时出现的数字、以及纯日期碎片，不要抽成独立实体。
-  判断标准：如果这个数字/时间单独拿出来没有任何意义，就不要给它一行。
-- type 只能取：{_ENTITY_TYPE_LIST}。
+- 实体是这段消息里被提到的、可以单独指认的东西：人物、组织、地点、事件、概念、物品。
+- **时间、金额、数量不单独成实体**：把它们写进相关实体的 description（例如「合同金额 48 万」），
+  或者干脆不进 entities。单独拎出来的「48 万」「下周」「第三季度」会让图变成一堆没人看的碎点。
+- type 只能取这六种：{_ENTITY_TYPE_LIST}。没有合适的就选最接近的一种，不要造新类型。
 - name 用原文里的写法，不要改写、不要加书名号或引号；同一个东西只出现一次，别的写法放进 aliases。
 - description 一句话说清"它在这段消息里是什么"，不超过 60 字，只能使用原文信息。
 - evidence 必须是**原文里连续的一段话**（10–60 字），用来让人核对。要求：

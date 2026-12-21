@@ -24,6 +24,17 @@ def esc(value: object) -> str:
     return html.escape("" if value is None else str(value), quote=True)
 
 
+# Markdown 也不是"安全格式"：`![](http://…)` 会被浏览器直接请求出去。
+# 所以进 st.markdown 的行内文本要先过 md_inline()，把语法字符变成字面量。
+_MD_ESCAPE = str.maketrans({ch: "\\" + ch for ch in "\\`*_[]#|<>"})
+
+
+def md_inline(value: object) -> str:
+    """把文本安全地塞进 Markdown 行内（标题、引用、列表项）。"""
+    text = "" if value is None else str(value)
+    return text.replace("\r", " ").replace("\n", " ").translate(_MD_ESCAPE)
+
+
 # ── 逐行出场：给每行一个序号，CSS 用它算 animation-delay ───────────────
 # 只有换页时才会播（见 ui/theme.py 的 enter_marker），页内点按钮不会重播。
 # 序号放 session_state 而不是模块全局：AppTest 会并行跑多个会话。

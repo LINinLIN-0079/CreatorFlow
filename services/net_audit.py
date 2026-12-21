@@ -14,12 +14,13 @@
   进程行为；按进程记账才不会出现「A 会话跑了模型、B 会话显示 0 次」这种假账。
   界面文案因此写「本次运行」而不是「本次会话」。
 - **守卫可强制**：`set_guard(True)` 之后，非本机地址的请求会在发出前被拦下并计数。
-  这也是「完全本机」开关不是装饰的原因——拦在 `_call_live` / `search_service`
-  这两个唯一的出口上，其他地方绕不过去。
+  这也是「完全本机」开关不是装饰的原因——拦在 `_call_live` 这个唯一的出网出口上，
+  其他地方绕不过去（将来若接入检索服务，也必须走同一个出口）。
 """
 
 from __future__ import annotations
 
+import ipaddress
 import threading
 from dataclasses import dataclass
 from datetime import datetime
@@ -32,7 +33,6 @@ __all__ = [
     "Entry",
     "GuardTripped",
     "Summary",
-    "clear",
     "guard_enabled",
     "host_of",
     "is_local_host",
@@ -102,12 +102,40 @@ def host_of(url: str) -> str:
     text = (url or "").strip()
     if not text:
         return ""
-    parts = urlsplit(text if "//" in text else f"//{text}")
+    try:
+        parts = urlsplit(text if "//" in text else f"//{text}")
+    except ValueError:
+        # 畸形 URL（如 "http://["）：urlsplit 会抛 ValueError，与 ui 侧 _is_local_url 同口径兜底。
+        return text
     return (parts.hostname or "").lower()
 
 
+def _normalize_host(host: str) -> str:
+    text = (host or "").strip().lower()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    return text.rstrip(".") if text not in {".", ""} else text
+
+
 def is_local_host(host: str) -> bool:
-    return (host or "").strip().lower() in _LOCAL_HOSTS
+    """是不是连本机。
+
+    不能只比四个字面量：127.0.0.0/8 整个网段都是环回，::ffff:127.0.0.1 是 IPv4 映射写法，
+    localhost. 带根点也指本机，0.0.0.0/:: 是"未指定"（连自己）。按字符串精确比对时，
+    这些等价写法会被判成"外发"——勾着「完全本机」连本机模型的人反而被自己的守卫拦下。
+    """
+    text = _normalize_host(host)
+    if not text:
+        return False
+    if text in _LOCAL_HOSTS:
+        return True
+    if text.startswith("::ffff:"):
+        text = text[len("::ffff:") :]
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
 
 
 def _now() -> str:
@@ -176,12 +204,8 @@ def blocked() -> tuple[Blocked, ...]:
         return tuple(_BLOCKED)
 
 
-def clear() -> None:
-    """清空流水账（不改变守卫状态）。界面上的「清零重记」用它。"""
-    reset()
-
-
 def reset() -> None:
+    """清空流水账（不改变守卫状态）。界面上的「清零重记」用它。"""
     global _ENTRIES, _BLOCKED
     with _LOCK:
         _ENTRIES = []

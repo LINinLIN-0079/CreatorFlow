@@ -14,10 +14,24 @@ import streamlit as st
 
 from config.settings import Settings
 from config.version import __version__
-from core.enums import ENTITY_LABEL, RELATION_LABEL, EntityType, RelationType, ReviewStatus
+from core.enums import (
+    ENTITY_LABEL,
+    GRAPH_ENTITY_TYPES,
+    RELATION_LABEL,
+    RelationType,
+    ReviewStatus,
+    is_graph_type,
+)
 from services import preferences, review_service
 from services.errors import ServiceError
-from ui import common, components, runtime
+from ui import common, components, flash, runtime
+
+# 两个 session 键的差别很关键：
+# _PICK_KEY 绑在 selectbox 上——控件实例化之后再写它会抛
+# StreamlitWidgetAlreadyInstantiatedError（只有删除是允许的）；
+# _ADVANCE_KEY 不绑控件，任何时刻都能写，用来表达"采纳完请跳到下一条"。
+_PICK_KEY = "cf_review_pick"
+_ADVANCE_KEY = "cf_review_advance"
 
 _STATUS_TONE: dict[ReviewStatus, str] = {
     ReviewStatus.needs_review: "",
@@ -26,8 +40,7 @@ _STATUS_TONE: dict[ReviewStatus, str] = {
 }
 
 
-def _readout(repo) -> list[tuple[str, str]]:
-    summary = review_service.summarize(repo)
+def _readout(summary: review_service.ReviewSummary) -> list[tuple[str, str]]:
     return [
         ("待审实体", f"!{summary.entity_pending}" if summary.entity_pending else "0"),
         ("待审关系", f"!{summary.relation_pending}" if summary.relation_pending else "0"),
@@ -74,14 +87,20 @@ def _entity_card(repo, entity, names: dict[str, str], *, cascade: bool = False) 
     with st.container(border=True):
         head, evidence, actions = st.columns([3, 4, 2], gap="small")
         with head:
-            st.markdown(f"**{entity.name}**　{_chip(entity.review_status)}", unsafe_allow_html=True)
-            st.caption(f"{ENTITY_LABEL[entity.etype]} · 把握 {entity.confidence:.2f}"
-                       + ("　·　人工改写过" if entity.edited else ""))
+            st.markdown(
+                f"**{components.esc(entity.name)}**　{_chip(entity.review_status)}",
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                f"{ENTITY_LABEL[entity.etype]} · 把握 {entity.confidence:.2f}"
+                + ("　·　属性，不单独成点" if not is_graph_type(entity.etype) else "")
+                + ("　·　人工改写过" if entity.edited else "")
+            )
             if entity.aliases:
                 st.caption("别名：" + "、".join(entity.aliases[:5]))
         with evidence:
             if entity.evidence:
-                st.markdown(f"> {entity.evidence}")
+                st.markdown(f"> {components.md_inline(entity.evidence)}")
             else:
                 st.caption("（模型没给原文依据——这条要格外小心）")
             if entity.description:
@@ -106,8 +125,9 @@ def _entity_card(repo, entity, names: dict[str, str], *, cascade: bool = False) 
                 new_name = st.text_input("名称", value=entity.name, key=f"en_{entity.id}")
                 etype = st.selectbox(
                     "类型",
-                    options=list(EntityType),
-                    index=list(EntityType).index(entity.etype),
+                    options=list(GRAPH_ENTITY_TYPES),
+                    index=(list(GRAPH_ENTITY_TYPES).index(entity.etype)
+                           if entity.etype in GRAPH_ENTITY_TYPES else 0),
                     format_func=lambda item: ENTITY_LABEL[item],
                     key=f"et_{entity.id}",
                 )
@@ -124,7 +144,7 @@ def _entity_card(repo, entity, names: dict[str, str], *, cascade: bool = False) 
                         description=description,
                         note=note,
                     ):
-                        st.success("已保存。修改过的条目会在导出时标注为「人工改写」。")
+                        flash.put("已保存。修改过的条目会在导出时标注为「人工改写」。")
                         st.rerun()
 
 
@@ -138,12 +158,15 @@ def _relation_card(repo, relation, names: dict[str, str], status_by_id: dict[str
     with st.container(border=True):
         head, evidence, actions = st.columns([3, 4, 2], gap="small")
         with head:
-            st.markdown(f"**{left}** —{RELATION_LABEL[relation.rtype]}→ **{right}**　{_chip(relation.review_status)}",
-                        unsafe_allow_html=True)
+            st.markdown(
+                f"**{components.esc(left)}** —{RELATION_LABEL[relation.rtype]}→ "
+                f"**{components.esc(right)}**　{_chip(relation.review_status)}",
+                unsafe_allow_html=True,
+            )
             st.caption(f"把握 {relation.confidence:.2f}" + ("　·　两端需先采纳" if blocked else ""))
         with evidence:
             if relation.evidence:
-                st.markdown(f"> {relation.evidence}")
+                st.markdown(f"> {components.md_inline(relation.evidence)}")
             if relation.description:
                 st.caption(relation.description)
         with actions:
@@ -182,7 +205,7 @@ def _relation_card(repo, relation, names: dict[str, str], status_by_id: dict[str
                         description=description,
                         note=note,
                     ):
-                        st.success("已保存。")
+                        flash.put("已保存。")
                         st.rerun()
 
 
@@ -213,11 +236,12 @@ def _message_section(repo, message, prefs: preferences.Preferences) -> None:
         if pending:
             if st.button("本条一键采纳", key=f"bulk_{message.id}", type="primary"):
                 approved_e, approved_r = review_service.approve_message(repo, message.id)
-                st.success(f"已采纳 {approved_e} 个实体、{approved_r} 条关系。")
+                flash.put(f"已采纳 {approved_e} 个实体、{approved_r} 条关系。")
                 if prefs.auto_advance:
                     nxt = _next_pending_message(repo, message.id)
                     if nxt:
-                        st.session_state["cf_review_pick"] = nxt
+                        # 只记意图，不碰 selectbox 的 key（它本轮已经实例化了）。
+                        st.session_state[_ADVANCE_KEY] = nxt
                 st.rerun()
         else:
             st.caption("本条已审完。")
@@ -235,7 +259,7 @@ def _message_section(repo, message, prefs: preferences.Preferences) -> None:
             )
             with st.expander(f"程序发现的 {len(issues)} 条问题", expanded=False):
                 for issue in issues:
-                    st.markdown(f"- `{issue['code']}` · {issue['detail']}")
+                    st.markdown(f"- `{issue['code']}` · {components.md_inline(issue['detail'])}")
 
         st.markdown("**实体**")
         if entities:
@@ -264,15 +288,16 @@ def _message_section(repo, message, prefs: preferences.Preferences) -> None:
 def render(settings: Settings) -> None:
     repo = runtime.get_repo(settings)
     prefs = preferences.load(settings.db_path.parent)
+    summary = review_service.summarize(repo)
     components.page_header(
         "人工审核",
         "模型只负责提，你负责定。采纳的才进图谱，驳回的不会出现在任何导出里。",
         eyebrow="CREATORFLOW · 02 审核",
-        readout=_readout(repo),
+        readout=_readout(summary),
         page_key="review",
     )
+    flash.show()
 
-    summary = review_service.summarize(repo)
     if summary.entity_total + summary.relation_total == 0:
         components.empty("还没有待审内容", "先去 ① 导入一条消息并跑一次 AI 提取。")
         common.footer(settings, __version__, page="人工审核")
@@ -284,23 +309,24 @@ def render(settings: Settings) -> None:
         f"（实体 {summary.entity_pending} / 关系 {summary.relation_pending}）"
     )
 
+    # 这一份进度同时供"全部采纳"循环和下面的下拉框用，别在循环里反复查库。
+    progress = repo.message_review_progress()
     top_left, top_right = st.columns([2, 3])
     if top_left.button("全部采纳（所有待审）", type="primary", use_container_width=True):
         total_e = total_r = 0
         for message in repo.list_messages():
-            if repo.message_review_progress().get(message.id, {}).get("pending", 0) == 0:
+            if progress.get(message.id, {}).get("pending", 0) == 0:
                 continue
             approved_e, approved_r = review_service.approve_message(repo, message.id)
             total_e += approved_e
             total_r += approved_r
-        st.success(f"已采纳 {total_e} 个实体、{total_r} 条关系。")
+        flash.put(f"已采纳 {total_e} 个实体、{total_r} 条关系。")
         st.rerun()
     top_right.caption(
         "「全部采纳」= 相信这一批提取结果。只有在消息本身可信、"
         "且你打算稍后逐条抽查时才这么用；否则一条条点更稳。"
     )
 
-    progress = repo.message_review_progress()
     candidates = [m for m in repo.list_messages() if progress.get(m.id, {}).get("total", 0) > 0]
     if not candidates:
         components.empty("没有可审核的候选", "所有消息都还没提取，去 ① 跑一次。")
@@ -311,10 +337,21 @@ def render(settings: Settings) -> None:
         slot = progress.get(message.id, {})
         return f"{message.title}（待审 {slot.get('pending', 0)}）"
 
+    option_ids = [item.id for item in candidates]
+    default_index = 0
+    advance = st.session_state.pop(_ADVANCE_KEY, None)
+    if advance in option_ids:
+        default_index = option_ids.index(advance)
+        # selectbox 只要还有旧状态，传进去的 index 就不生效；删掉它再重建。
+        # 删除 step 没有"控件已实例化"的守卫（只有赋值才有），所以这是安全的。
+        st.session_state.pop(_PICK_KEY, None)
+
     picked_id = st.selectbox(
-        "选择消息", options=[item.id for item in candidates], format_func=lambda key: label(
-            next(item for item in candidates if item.id == key)
-        ), key="cf_review_pick"
+        "选择消息",
+        options=option_ids,
+        index=default_index,
+        format_func=lambda key: label(next(item for item in candidates if item.id == key)),
+        key=_PICK_KEY,
     )
     picked = next(item for item in candidates if item.id == picked_id)
     _message_section(repo, picked, prefs)

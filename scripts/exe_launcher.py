@@ -40,6 +40,16 @@ def _bundle_dir() -> Path:
     return Path(getattr(sys, "_MEIPASS", _exe_dir()))
 
 
+def _data_dir(workdir: Path) -> Path:
+    """横幅里报的目录必须和真正落盘的地方一致：环境变量与 creatorflow.home 都算数。"""
+    try:
+        from config.settings import load_settings
+
+        return load_settings().data_dir
+    except Exception:  # 配置坏了也别让人看不到横幅，app.py 自己会报得清楚楚
+        return workdir / "data"
+
+
 def _streamlit_env(port: int) -> dict[str, str]:
     """固定 Streamlit 的配置。
 
@@ -67,7 +77,12 @@ def _streamlit_env(port: int) -> dict[str, str]:
 
 
 def _open_browser_when_ready(port: int) -> None:
-    """等健康检查通过再开浏览器；没有 Chromium 浏览器时退回系统默认。"""
+    """等健康检查通过再开浏览器；没有 Chromium 浏览器时退回系统默认。
+
+    `CREATORFLOW_NO_BROWSER=1` 时不开窗口（打包冒烟测试、或自己已经开着页面时用）。
+    """
+    if os.environ.get("CREATORFLOW_NO_BROWSER") == "1":
+        return
 
     def run() -> None:
         try:
@@ -105,7 +120,7 @@ def main() -> int:
     print("=" * 46)
     print(f"  {APP_NAME} · 本地运行")
     print(f"  地址 http://127.0.0.1:{port}")
-    print(f"  数据 {workdir / 'data'}")
+    print(f"  数据 {_data_dir(workdir)}")
     print("  关掉这个窗口 = 停止服务")
     print("=" * 46)
 

@@ -74,47 +74,6 @@ def test_settings_page_renders(app_env):
     assert any("应用" in str(button.label) for button in at.button)
 
 
-SETTINGS_PAGE = "设置"
-
-
-def test_sidebar_only_has_flow_items(app_env):
-    """侧栏只有流程四项：模型/密钥/出网/版本都搬进设置页了。"""
-    at = _run(PAGES[0])
-    assert not at.exception
-    flow_radios = [radio for radio in at.radio if len(radio.options) == len(PAGES)]
-    assert flow_radios, "侧栏应该是一个四步流程的单选"
-    assert set(flow_radios[0].options) == set(PAGES)
-    assert any("设置" in str(button.label) for button in at.button)
-
-
-def test_settings_page_renders(app_env):
-    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
-    at.query_params["page"] = SETTINGS_PAGE
-    at.run()
-    assert not at.exception, f"设置页渲染失败：{at.exception}"
-    assert at.title and "设置" in at.title[0].value
-    # 默认落在「01 模型连接」：右侧的「当前生效」卡片是这一段的标志
-    text = " ".join(str(item.value) for item in at.markdown)
-    assert "当前生效" in text
-    assert any("应用" in str(button.label) for button in at.button)
-
-
-def test_settings_page_has_key_persistence_block(app_env):
-    """01 模型连接下面必须有「密钥持久化」：默认关闭、说明是明文。"""
-    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
-    at.query_params["page"] = SETTINGS_PAGE
-    at.run()
-    assert not at.exception
-    text = " ".join(str(item.value) for item in at.markdown)
-    assert "密钥持久化" in text
-    assert "明文" in text
-    labels = [str(toggle.label) for toggle in at.toggle]
-    assert any("记住 API Key" in label for label in labels)
-    # 默认没有保存过 → 开关是关的
-    persist = next(toggle for toggle in at.toggle if "记住 API Key" in str(toggle.label))
-    assert persist.value is False
-
-
 def test_settings_page_has_key_persistence_block(app_env):
     """01 模型连接下面必须有「密钥持久化」：默认关闭、说明是明文。"""
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
@@ -146,35 +105,6 @@ def test_saved_key_is_used_on_next_start(app_env, tmp_path):
     assert "本机已保存密钥" in text
     # 面板那句"模式：live（密钥来自本机保存）"是这条链路是否真正生效的判据
     assert "模式：`live`（密钥来自本机保存）" in text
-
-
-def test_saved_key_is_used_on_next_start(app_env, tmp_path):
-    """本机保存的密钥：重开页面就能用，且自动切到 live。"""
-    from services import credentials
-
-    credentials.save(tmp_path, "sk-demo-1234567890abcdef")
-    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
-    at.query_params["page"] = SETTINGS_PAGE
-    at.run()
-    assert not at.exception
-    text = " ".join(
-        str(item.value) for item in [*at.markdown, *at.caption]
-    )
-    assert "本机已保存密钥" in text
-    # 面板那句"模式：live（密钥来自本机保存）"是这条链路是否真正生效的判据
-    assert "模式：`live`（密钥来自本机保存）" in text
-
-
-def test_settings_expose_timeout_control(app_env):
-    """超时/重试是设置页里的可改项：默认值来自 .env（默认 60s）。"""
-    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=40)
-    at.query_params["page"] = SETTINGS_PAGE
-    at.run()
-    assert not at.exception
-    nums = [num for num in at.number_input if "超时" in str(num.label)]
-    assert nums, "设置页应该有「超时（秒）」输入框"
-    assert nums[0].value == 60
-    assert any("重试" in str(num.label) for num in at.number_input)
 
 
 def test_settings_expose_timeout_control(app_env):

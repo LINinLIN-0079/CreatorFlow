@@ -23,8 +23,9 @@ import csv
 import hashlib
 import io
 import json
+import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
@@ -59,24 +60,51 @@ class Bundle:
     edges: tuple[GraphEdge, ...]
     messages: tuple[Message, ...]
     generated_at: datetime
+    # 图谱名称由用户起（设置里改），导出件的大标题与文件名都跟着它走。
+    title: str = TITLE
 
-    @property
-    def node_by_id(self) -> dict[str, GraphNode]:
-        return {node.id: node for node in self.nodes}
+    # 索引在快照时算一次。以前是 property，每次访问都重建一遍——
+    # 在"逐节点取来源消息"的循环里，480 个节点要重建 480 次消息字典。
+    node_by_id: dict[str, GraphNode] = field(init=False, repr=False, compare=False)
+    message_by_id: dict[str, Message] = field(init=False, repr=False, compare=False)
+    type_counts: Counter[str] = field(init=False, repr=False, compare=False)
 
-    @property
-    def message_by_id(self) -> dict[str, Message]:
-        return {message.id: message for message in self.messages}
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "node_by_id", {node.id: node for node in self.nodes})
+        object.__setattr__(
+            self, "message_by_id", {message.id: message for message in self.messages}
+        )
+        object.__setattr__(
+            self,
+            "type_counts",
+            Counter(ENTITY_LABEL[node.etype] for node in self.nodes),
+        )
 
-    @property
-    def type_counts(self) -> Counter[str]:
-        return Counter(ENTITY_LABEL[node.etype] for node in self.nodes)
 
+def snapshot(
+    repo: Repository, *, version_id: str | None = None, title: str = TITLE
+) -> Bundle:
+    """取一份导出材料。`version_id` 有值就导那一版快照，否则导当前图谱。"""
+    if version_id:
+        loaded = repo.load_version(version_id)
+        if loaded is None:
+            raise ServiceError("这一版快照不见了（可能已被删除）。刷新页面挑一版再导。")
+        _, nodes, edges = loaded
+        if not nodes:
+            raise ServiceError("这一版快照里没有节点，换一版再导。")
+        used = {message_id for node in nodes for message_id in node.message_ids}
+        messages = [message for message in repo.list_messages() if message.id in used]
+        return Bundle(
+            nodes=tuple(nodes),
+            edges=tuple(edges),
+            messages=tuple(messages),
+            generated_at=utcnow(),
+            title=title,
+        )
 
-def snapshot(repo: Repository) -> Bundle:
     view = graph_service.load(repo)
     if view.empty:
-        raise ServiceError("图谱还是空的：先去 ③ 信息图谱页点「更新图谱」，把已采纳的条目录进去。")
+        raise ServiceError("图谱还是空的：先去 ③ 信息图谱页点「生成图谱」，把已采纳的条目录进去。")
     messages = repo.list_messages()
     used = {message_id for node in view.nodes for message_id in node.message_ids}
     return Bundle(
@@ -84,6 +112,7 @@ def snapshot(repo: Repository) -> Bundle:
         edges=view.edges,
         messages=tuple(message for message in messages if message.id in used),
         generated_at=utcnow(),
+        title=title,
     )
 
 
@@ -110,7 +139,7 @@ def _cell(text: str, limit: int = 80) -> str:
 
 
 def build_markdown(bundle: Bundle, *, include_full_sources: bool = False) -> str:
-    lines: list[str] = [f"# {TITLE}", ""]
+    lines: list[str] = [f"# {bundle.title}", ""]
     lines.append(
         f"> 生成时间：{_stamp(bundle.generated_at)}　·　"
         f"{len(bundle.nodes)} 个实体　·　{len(bundle.edges)} 条关系　·　"
@@ -192,9 +221,25 @@ def build_markdown(bundle: Bundle, *, include_full_sources: bool = False) -> str
     return "\n".join(lines)
 
 
-def build_json(bundle: Bundle) -> str:
+def build_json(bundle: Bundle, *, include_full_sources: bool = False) -> str:
+    """JSON：默认不写原文全文。
+
+    `include_full_sources` 以前只对 Markdown 生效，JSON 无论开关都带 `raw_text`——
+    用户以为导出的是一份"结构"，实际拿到的是全部原始内容。
+    """
+    messages = [
+        {
+            "id": message.id,
+            "title": message.title,
+            "channel": message.channel.value,
+            "sender": message.sender,
+            "sent_at": message.sent_at.isoformat() if message.sent_at else None,
+            **({"raw_text": message.raw_text} if include_full_sources else {}),
+        }
+        for message in bundle.messages
+    ]
     payload = {
-        "title": TITLE,
+        "title": bundle.title,
         "generated_at": bundle.generated_at.isoformat(),
         "counts": {
             "nodes": len(bundle.nodes),
@@ -227,19 +272,22 @@ def build_json(bundle: Bundle) -> str:
             }
             for edge in bundle.edges
         ],
-        "messages": [
-            {
-                "id": message.id,
-                "title": message.title,
-                "channel": message.channel.value,
-                "sender": message.sender,
-                "sent_at": message.sent_at.isoformat() if message.sent_at else None,
-                "raw_text": message.raw_text,
-            }
-            for message in bundle.messages
-        ],
+        "messages": messages,
     }
     return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+_FORMULA_PREFIX = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cell(value: object) -> str:
+    """CSV 不是纯文本：以 = + - @ 开头的单元格会被 Excel 当公式执行。
+
+    模型写的 description、用户粘贴的标题都可能以这些字符开头，
+    导出的文件一被双击打开就等于替别人跑了一段公式，所以统一前置单引号。
+    """
+    text = "" if value is None else str(value)
+    return "'" + text if text.startswith(_FORMULA_PREFIX) else text
 
 
 def build_csv(bundle: Bundle) -> str:
@@ -253,12 +301,12 @@ def build_csv(bundle: Bundle) -> str:
             [
                 "实体",
                 node.id,
-                node.name,
+                _csv_cell(node.name),
                 ENTITY_LABEL[node.etype],
                 "",
-                node.description,
+                _csv_cell(node.description),
                 node.mention_count,
-                _source_titles(bundle, node),
+                _csv_cell(_source_titles(bundle, node)),
             ]
         )
     node_by_id = bundle.node_by_id
@@ -269,10 +317,10 @@ def build_csv(bundle: Bundle) -> str:
             [
                 "关系",
                 edge.id,
-                left.name if left else "",
+                _csv_cell(left.name if left else ""),
                 RELATION_LABEL[edge.rtype],
-                right.name if right else "",
-                edge.description,
+                _csv_cell(right.name if right else ""),
+                _csv_cell(edge.description),
                 edge.support,
                 "",
             ]
@@ -283,8 +331,13 @@ def build_csv(bundle: Bundle) -> str:
 def build_mermaid(bundle: Bundle) -> str:
     """Mermaid：文本即图。节点用 id（保证唯一），标签里放中文名与类型。"""
 
+    # Mermaid 的标签语法里，方括号/引号/分号/百分号都能提前结束或改变形状，
+    # 所以不是"转义一个引号"就够——把这些字符统一换成空格，图才会按预期画出来。
+    _SPECIAL = str.maketrans({ch: " " for ch in '[]{}()<>"`;|%'})
+
     def label(text: str) -> str:
-        return text.replace('"', "＂").replace("\n", " ")
+        cleaned = " ".join(str(text or "").split()).translate(_SPECIAL).strip()
+        return cleaned or "（未命名）"
 
     lines = ["%% 信息图谱（仅含人工采纳的条目）", "graph LR"]
     for node in bundle.nodes:
@@ -312,6 +365,14 @@ def build_mermaid(bundle: Bundle) -> str:
     return "\n".join(lines)
 
 
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _xml_text(value: object) -> str:
+    """GraphML 是严格 XML：模型偶尔吐出 \x00–\x1f 的控制字符，直接塞进去会让整份文件解析失败。"""
+    return xml_escape(_CONTROL_CHARS.sub("", "" if value is None else str(value)))
+
+
 def build_graphml(bundle: Bundle) -> str:
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
@@ -330,9 +391,9 @@ def build_graphml(bundle: Bundle) -> str:
     for node in bundle.nodes:
         lines.append(
             f'    <node id="{node.id}">'
-            f'<data key="label">{xml_escape(node.name)}</data>'
+            f'<data key="label">{_xml_text(node.name)}</data>'
             f'<data key="type">{node.etype.value}</data>'
-            f'<data key="description">{xml_escape(node.description)}</data>'
+            f'<data key="description">{_xml_text(node.description)}</data>'
             f'<data key="mentions">{node.mention_count}</data>'
             "</node>"
         )
@@ -341,7 +402,7 @@ def build_graphml(bundle: Bundle) -> str:
             f'    <edge id="{edge.id}" source="{edge.from_node}" target="{edge.to_node}">'
             f'<data key="label">{xml_escape(RELATION_LABEL[edge.rtype])}</data>'
             f'<data key="type">{edge.rtype.value}</data>'
-            f'<data key="description">{xml_escape(edge.description)}</data>'
+            f'<data key="description">{_xml_text(edge.description)}</data>'
             f'<data key="weight">{edge.weight}</data>'
             f'<data key="support">{edge.support}</data>'
             "</edge>"
@@ -404,7 +465,7 @@ def build_html(bundle: Bundle) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{TITLE} · {generated}</title>
+<title>{bundle.title} · {generated}</title>
 <style>
   * {{ box-sizing: border-box; }}
   body {{ margin:0; background:#f4f1e9; color:#23211d;
@@ -434,7 +495,7 @@ def build_html(bundle: Bundle) -> str:
 </head>
 <body>
 <header>
-  <h1>{TITLE}</h1>
+  <h1>{bundle.title}</h1>
   <div class="meta">生成 {generated} · {len(bundle.nodes)} 实体 · {len(bundle.edges)} 关系 · {len(bundle.messages)} 条来源消息</div>
   <div class="legend">{legend}</div>
 </header>
@@ -526,9 +587,21 @@ _BUILDERS = {
 }
 
 
-def _target_path(settings: Settings, fmt: ExportFormat, generated_at: datetime) -> Path:
+_BAD_IN_NAME = '<>:"/\\|?*'
+
+
+def _slug(title: str) -> str:
+    """把图谱名折成能当文件名的前缀。默认名回落到 graph。"""
+    text = "".join(" " if ch in _BAD_IN_NAME or ch.isspace() else ch for ch in str(title or ""))
+    text = "-".join(part for part in text.split("-") if part).strip(" .-")[:24]
+    return "graph" if not text or text == TITLE else text
+
+
+def _target_path(
+    settings: Settings, fmt: ExportFormat, generated_at: datetime, *, slug: str = "graph"
+) -> Path:
     settings.export_dir.mkdir(parents=True, exist_ok=True)
-    base = f"graph-{_file_stamp(generated_at)}"
+    base = f"{slug}-{_file_stamp(generated_at)}"
     candidate = settings.export_dir / f"{base}{EXPORT_SUFFIX[fmt]}"
     index = 2
     while candidate.exists():
@@ -540,6 +613,24 @@ def _target_path(settings: Settings, fmt: ExportFormat, generated_at: datetime) 
 def mapping_path_for(path: Path) -> Path:
     """反查表的固定命名：与导出件同目录、同前缀，UI 不用再记状态。"""
     return path.with_name(f"{path.stem}-反查表.txt")
+
+
+def _write_exclusive(path: Path, content: str) -> Path:
+    """独占创建目标文件。
+
+    文件名精确到秒，`path.exists()` 到真正写入之间还有一段窗口——两次导出落在同一秒，
+    后写的那份会把先写的悄悄替换掉。用 "x" 打开，撞名就换 -2、-3，谁都不会被覆盖。
+    """
+    candidate = path
+    index = 2
+    while True:
+        try:
+            with candidate.open("x", encoding="utf-8") as handle:
+                handle.write(content)
+            return candidate
+        except FileExistsError:
+            candidate = path.with_name(f"{path.stem}-{index}{path.suffix}")
+            index += 1
 
 
 def write_one(
@@ -555,25 +646,31 @@ def write_one(
     try:
         if fmt is ExportFormat.markdown:
             content = build_markdown(bundle, include_full_sources=include_full_sources)
+        elif fmt is ExportFormat.json:
+            content = build_json(bundle, include_full_sources=include_full_sources)
         else:
             content = _BUILDERS[fmt](bundle)
     except Exception as exc:  # pragma: no cover - 生成器自身的意外
         raise ServiceError(f"{EXPORT_LABEL[fmt]} 生成失败：{exc}") from exc
 
-    path = _target_path(settings, fmt, bundle.generated_at)
     # 脱敏只作用在**离开本机的那份文本**上：库里、界面里仍然是原文，
     # 否则审核时看到 〔电话1〕 根本没法判断这条信息对不对。
+    redaction = None
     if redact_export:
         redaction = redact_service.redact(content, extra=terms)
         content = redaction.text
-        if redaction.changed:
-            try:
-                mapping_path_for(path).write_text(
-                    redact_service.redact_mapping_text(redaction.mapping), encoding="utf-8"
-                )
-            except OSError as exc:  # pragma: no cover - 磁盘写失败极少见
-                raise ServiceError(f"反查表写入失败：{exc}") from exc
-    path.write_text(content, encoding="utf-8")
+
+    path = _write_exclusive(
+        _target_path(settings, fmt, bundle.generated_at, slug=_slug(bundle.title)), content
+    )
+    # 反查表在正文之后写：正文没落盘就先写反查表，导出目录里会留下一份指向不存在文件的表。
+    if redaction is not None and redaction.changed:
+        try:
+            mapping_path_for(path).write_text(
+                redact_service.redact_mapping_text(redaction.mapping), encoding="utf-8"
+            )
+        except OSError as exc:  # pragma: no cover - 磁盘写失败极少见
+            raise ServiceError(f"反查表写入失败：{exc}") from exc
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     record = ExportRecord(
         id=new_id("export"),
@@ -610,11 +707,13 @@ def export_formats(
     include_full_sources: bool = False,
     redact_export: bool = False,
     terms: tuple[str, ...] = (),
+    version_id: str | None = None,
+    title: str = TITLE,
 ) -> list[ExportRecord]:
     chosen = list(dict.fromkeys(formats))
     if not chosen:
         raise ServiceError("至少选一种导出格式。")
-    bundle = snapshot(repo)
+    bundle = snapshot(repo, version_id=version_id, title=title)
     return [
         write_one(
             repo,

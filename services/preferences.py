@@ -48,6 +48,7 @@ class Preferences:
     node_label_mode: str = "name"
     graph_cluster: str = "type"
     show_edge_labels: bool = True
+    graph_name: str = "信息图谱"
 
     # ③ 导出
     default_formats: tuple[str, ...] = tuple(item.value for item in DEFAULT_FORMATS)
@@ -78,6 +79,13 @@ class Preferences:
         if cluster != self.graph_cluster:
             notes.append(f"graph_cluster={self.graph_cluster!r} 不合法，已回到 type")
 
+        name = self.graph_name.strip() if isinstance(self.graph_name, str) else ""
+        if len(name) > 30:
+            name = name[:30]
+        if not name:
+            notes.append(f"graph_name={self.graph_name!r} 为空，已回到「信息图谱」")
+            name = Preferences.graph_name
+
         formats = [item for item in self.default_formats if item in {f.value for f in ExportFormat}]
         if not formats:
             formats = [item.value for item in DEFAULT_FORMATS]
@@ -92,6 +100,7 @@ class Preferences:
             low_confidence=float(low),
             node_label_mode=label,
             graph_cluster=cluster,
+            graph_name=name,
             default_formats=tuple(dict.fromkeys(formats)),
         )
 

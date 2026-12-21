@@ -15,6 +15,8 @@ import json
 import random
 import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -43,7 +45,9 @@ from services.compat import AdaptAction, diagnose_error, error_class, extract_me
 
 log = get_logger(__name__)
 
-MAX_TOTAL_ATTEMPTS = 3  # 1 次首轮 + 最多 2 次自动重试（schema.sql 的 attempt CHECK 允许 1..5）
+# 总尝试次数上界：与 settings._RANGES 的 max_attempts 区间、schema.sql 的 attempt CHECK 同为 1..5，
+# 配置填多少就真的跑多少轮（此前写死 3，导致配置填 4/5 无效）。
+MAX_TOTAL_ATTEMPTS_CEILING = 5
 MAX_REPAIR_ATTEMPTS = 2  # 内容/格式类修复重试的上限：最多 2 次
 MAX_TRANSIENT_RETRIES = 2  # 网络超时 / 限流 / 空响应：有限重试 + 指数退避
 # 截断时最多自动放宽两次上限：2000 → 4000 → 8000
@@ -61,7 +65,7 @@ MAX_PARAM_ADAPTATIONS = 3
 FORMAT_ERRORS = frozenset({LlmErrorClass.INVALID_JSON, LlmErrorClass.SCHEMA_MISMATCH})
 TRANSIENT_ERRORS = frozenset(RETRYABLE_ERRORS)
 CONFIG_ERRORS = frozenset({LlmErrorClass.CONFIG_MISSING, LlmErrorClass.AUTH})
-BACKOFF_CAP_S = 8.0
+BACKOFF_CAP_S = 30.0  # 与设置页 backoff_base_s 的 0–30 区间对齐；以前钉死 8 秒，配置调大后也不生效
 RESPONSE_TEXT_LIMIT = 2000
 
 
@@ -173,12 +177,16 @@ class _BackendError(Exception):
         *,
         http_status: int | None = None,
         detail: str = "",
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message_zh)
         self.error_class = error_class
         self.message_zh = message_zh
         self.http_status = http_status
         self.detail = detail
+        # 服务端在 429/503 里给了 Retry-After 就按它等：自己算的指数退避
+        # 和服务商"请 30 秒后再试"常常差一个数量级，抢跑只会再吃一次限流。
+        self.retry_after = retry_after
 
 
 def _parse_base_url(url: str) -> bool:
@@ -198,10 +206,34 @@ def _parse_base_url(url: str) -> bool:
 _STAGE_BY_MODULE: dict[str, Stage] = {module: Stage(stage) for module, stage in STAGE_BY_MODULE.items()}
 
 
+def _retry_after_seconds(response: httpx.Response) -> float | None:
+    """读 Retry-After：允许秒数与 HTTP 日期两种写法，读不懂就当没给。"""
+    raw = (response.headers.get("retry-after") or "").strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+
 _SCHEMA_KEEP = {
     "type", "properties", "required", "items", "enum", "const",
     "anyOf", "oneOf", "allOf", "description", "minimum", "maximum",
     "minLength", "maxLength", "minItems", "maxItems", "pattern",
+    # 契约里的 extra="forbid" 会生成 additionalProperties: false。
+    # 不保留它，模型就能随手塞契约外的字段，直到 pydantic 校验才失败——
+    # 等于把"格式约束"从服务端挪到了本地重试里。
+    "additionalProperties",
 }
 
 
@@ -354,7 +386,7 @@ class LLMClient:
         self.registry = registry or DEFAULT_REGISTRY
         self._transport = transport
         self._sleep = sleep or time.sleep
-        self._rng = rng or random.Random(0)
+        self._rng = rng or random.Random()
         self._clock = clock or time.perf_counter
 
     # ── 对外入口 ─────────────────────────────────────────────
@@ -398,8 +430,9 @@ class LLMClient:
         call_max_tokens: int | None = None
         working_messages = list(messages)
         last_error: LlmError | None = None
+        total_attempts = min(MAX_TOTAL_ATTEMPTS_CEILING, max(1, self.settings.max_attempts))
 
-        for number in range(1, MAX_TOTAL_ATTEMPTS + 1):
+        for number in range(1, total_attempts + 1):
             attempt_started = self._clock()
             try:
                 call = self._call(
@@ -433,6 +466,8 @@ class LLMClient:
                 )
                 if exc.error_class in CONFIG_ERRORS:
                     # 缺密钥 / 鉴权失败：重试和"让模型改"都不会有用，直接报配置问题。
+                    self._log_outcome(module, ok=False, first_error=first_error_class,
+                                      retries=retry_count, attempts=attempts, started=started)
                     log.error("llm config-error module=%s error=%s", module, exc.error_class)
                     raise LlmError(
                         exc.error_class,
@@ -445,7 +480,7 @@ class LLMClient:
                 if exc.error_class in TRANSIENT_ERRORS and retries_left > 0:
                     retries_left -= 1
                     retry_count += 1
-                    self._sleep(self._backoff(number))
+                    self._sleep(self._backoff(number, retry_after=exc.retry_after))
                     log.warning(
                         "llm retry module=%s attempt=%s error=%s detail=%s",
                         module,
@@ -459,7 +494,9 @@ class LLMClient:
                 raise last_error from exc
 
             text = call.text.strip()
-            if not text:
+            # 先说截断、再说空内容：被 max_tokens 截断时正文完全可能是空的，
+            # 先抛空响应就把"放宽上限重问"这条路彻底堵死了（以前就是这个顺序）。
+            if not text and not call.truncated:
                 latency = int((self._clock() - attempt_started) * 1000)
                 attempts.append(
                     LlmAttempt(
@@ -792,6 +829,7 @@ class LLMClient:
                 diag.hint_zh,
                 http_status=status,
                 detail=diag.message[:300],
+                retry_after=_retry_after_seconds(response),
             )
 
         try:
@@ -811,6 +849,17 @@ class LLMClient:
                 detail="content_filter",
             )
         if not message.text.strip():
+            # 被长度上限截断时正文可以为空：这不是"模型不说话"，
+            # 交给上层走放宽上限重问，别在这里提前判死。
+            if message.truncated:
+                return _CallResult(
+                    text="",
+                    http_status=status,
+                    input_tokens=message.input_tokens,
+                    output_tokens=message.output_tokens,
+                    truncated=True,
+                    used_reasoning=message.used_reasoning,
+                )
             raise _BackendError(LlmErrorClass.EMPTY_RESPONSE, "模型返回空内容")
         if message.used_reasoning:
             log.warning("llm 正文取自推理通道 model=%s", self.settings.model)
@@ -887,14 +936,42 @@ class LLMClient:
         return body
 
     def _post(self, url: str, headers: dict[str, str], body: dict[str, Any]) -> httpx.Response:
-        """发一次请求，只把"传输层"的失败翻译成带分类的错误。"""
+        """发一次请求，只把"传输层"的失败翻译成带分类的错误。
+
+        读响应时自己记总时长：httpx 的 Timeout 只管"两次读到数据之间"，
+        服务端每 10 秒吐一个字节就能让一次请求挂上几分钟——界面上看起来是死机。
+        """
+        timeout = float(self.settings.timeout_s)
+        deadline = time.monotonic() + timeout
         try:
             with httpx.Client(
-                timeout=httpx.Timeout(self.settings.timeout_s, connect=5.0),
+                timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
                 transport=self._transport,
                 headers=headers,
             ) as client:
-                return client.post(url, json=body)
+                with client.stream("POST", url, json=body) as response:
+                    chunks: list[bytes] = []
+                    for chunk in response.iter_bytes():
+                        chunks.append(chunk)
+                        if time.monotonic() > deadline:
+                            raise _BackendError(
+                                LlmErrorClass.TIMEOUT,
+                                f"模型响应超过 {timeout:.0f} 秒仍未结束，已中止这一次请求",
+                                detail="总时长超过 timeout_s",
+                            )
+                    # iter_bytes() 已经解掉了压缩，重建响应时不能再带 Content-Encoding：
+                    # 否则后续 .json() 会按 gzip 再解一次（incorrect header check）。
+                    headers_out = [
+                        (name, value)
+                        for name, value in response.headers.multi_items()
+                        if name.lower() not in {"content-encoding", "content-length"}
+                    ]
+                    return httpx.Response(
+                        status_code=response.status_code,
+                        headers=headers_out,
+                        content=b"".join(chunks),
+                        request=response.request,
+                    )
         except httpx.TimeoutException as exc:
             raise _BackendError(
                 LlmErrorClass.TIMEOUT, "模型响应超时，可重试或缩短资料", detail=str(exc)
@@ -931,8 +1008,17 @@ class LLMClient:
     def _fixture_path(self, module: str) -> Path:
         return self.settings.cassette_dir / f"{module}.json"
 
-    def _backoff(self, attempt: int) -> float:
-        return min(self.settings.backoff_base_s * 2 ** (attempt - 1), BACKOFF_CAP_S) + self._rng.uniform(0, 0.3)
+    def _backoff(self, attempt: int, *, retry_after: float | None = None) -> float:
+        """等服务端多久再发下一次。
+
+        服务端给了 Retry-After（429/503 常见）就听它的——自己算的指数退避
+        和服务商"请 30 秒后再试"常常差一个数量级，抢跑只会再吃一次限流。
+        上限 60 秒：再长就不如直接把错误抛给用户，让他自己决定要不要重试。
+        """
+        if retry_after is not None:
+            return min(max(retry_after, 0.0), 60.0)
+        base = min(self.settings.backoff_base_s * 2 ** (attempt - 1), BACKOFF_CAP_S)
+        return base + self._rng.uniform(0, 0.3)
 
     def _repair_messages(
         self,
@@ -981,10 +1067,14 @@ class LLMClient:
             ]
         summary = "\n".join(lines)
         repair = self.registry.render_repair(errors=summary)
+        # 修复指令是"system + user"两条，只回喂最后一条会把"不要编造"这类硬约束丢掉；
+        # 坏输出留尾部：JSON 通常是从中段开始崩的，开头那句 `{` 对模型没有信息量，
+        # 而截断/写错的位置恰恰在结尾。
+        bad = bad_text if len(bad_text) <= RESPONSE_TEXT_LIMIT else "…（前文省略）\n" + bad_text[-RESPONSE_TEXT_LIMIT:]
         return [
             *original,
-            {"role": "assistant", "content": bad_text[:RESPONSE_TEXT_LIMIT]},
-            repair[-1],
+            {"role": "assistant", "content": bad},
+            *repair,
         ]
 
     def _log_outcome(

@@ -103,18 +103,40 @@ def test_export_page_uses_default_formats_from_settings(seeded_db):
     assert markdown is False
 
 
-def test_export_page_uses_default_formats_from_settings(seeded_db):
-    """设置页选了什么，④ 页打开时就默认勾上什么。"""
-    from services import preferences
+def test_graph_page_has_editable_profile_and_no_text_list(seeded_db):
+    """图谱页只留"图 + 节点档案 + 版本"，那段会跟图失步的文字版清单已经删掉。"""
+    at = _run("③ 信息图谱")
+    assert not at.exception, at.exception
+    texts = [
+        str(item.value)
+        for item in list(at.markdown) + list(at.caption)
+        if not str(item.value).lstrip().startswith("<style")
+    ]
+    joined = "\n".join(texts)
+    assert "节点档案" in joined
+    # 主题 CSS 的注释里还留着「文字版清单」四个字，所以只看正文元素
+    assert "文字版清单" not in joined
+    # 档案表单：名称 / 说明 / 自定义字段都要能编辑
+    assert len(at.text_input) >= 2
+    assert len(at.text_area) >= 2
+    assert at.selectbox, "要有可选的节点与分类"
 
-    preferences.save(
-        seeded_db.db_path.parent,
-        preferences.Preferences(default_formats=("mermaid",)),
+
+def test_saved_profile_rename_shows_up_in_picker(seeded_db):
+    """改了名之后，下拉里立刻是新名字——不然用户会以为没保存成功。"""
+    settings = load_settings(dotenv="")
+    repo = Repository(settings.db_path)
+    node = repo.list_nodes()[0]
+    graph_service.save_profile(
+        repo,
+        node_key=node.key,
+        name="改过的名字",
+        etype=node.etype,
+        description=node.description,
+        aliases=node.aliases,
+        extras={},
     )
-    at = _run("④ 导出")
-    assert not at.exception
-    boxes = {str(box.label): box.value for box in at.checkbox}
-    mermaid = next(value for label, value in boxes.items() if "Mermaid" in label)
-    markdown = next(value for label, value in boxes.items() if "Markdown" in label)
-    assert mermaid is True
-    assert markdown is False
+    at = _run("③ 信息图谱")
+    assert not at.exception, at.exception
+    options = " ".join(str(item) for box in at.selectbox for item in box.options)
+    assert "改过的名字" in options

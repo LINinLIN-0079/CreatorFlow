@@ -19,8 +19,8 @@ DeepSeek。接第二家时就暴露出三类问题，而且它们都不在网络
 **设计口径**
 
 - 这里只放**纯数据**与**纯函数**（无 httpx、无日志、无 Settings），所以
-  `config.settings` 可以 import 它而不产生循环依赖，`services/` 三处调用方
-  （llm_client / llm_probe / vision_service）也能共用同一份判断。
+  `config.settings` 可以 import 它而不产生循环依赖，`services/` 调用方
+  （llm_client / llm_probe）也能共用同一份判断。
 - 能力用三值 `yes / no / unknown`，**不把"不确定"当成"不支持"**：不知道就先发，
   被拒了再降级。反过来（不确定就阉割）会让本来能用的服务商白白退化。
 - 模型 id 只作"拉不到 `/models` 时的兜底候选"，不做硬编码契约——模型名由服务商

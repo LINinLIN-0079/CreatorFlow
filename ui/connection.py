@@ -67,7 +67,7 @@ SESSION_SEARCH_KEY = "cf_session_search_key"
 SESSION_PROBE = "cf_session_probe"
 SESSION_MODEL_OPTIONS = "cf_session_model_options"
 SESSION_MODEL_NOTE = "cf_session_model_note"
-# 本地模型的三个开关：与 `start_local.bat` 里写进环境变量的是同一组，
+# 本地模型的三个开关：与 `.env` 里 `LLM_NO_THINK` 等环境变量是同一组，
 # 只是这里只作用于本次会话（评委现场点一下就能试，不用改文件、不用重启）。
 SESSION_NO_THINK = "cf_session_no_think"
 SESSION_JSON_SCHEMA = "cf_session_json_schema"
@@ -83,7 +83,7 @@ _FLAG_FIELDS = {
     SESSION_ATTACH_SOURCES: "attach_sources",
 }
 
-# 一键切到本机：地址、模型名与 `start_local.bat` 保持同一套口径。
+# 一键切到本机：地址、模型名与 `.env` 的本地模型默认值保持同一套口径。
 LOCAL_BASE_URL = LOCAL_DEFAULT_BASE_URL
 LOCAL_KEY = "ollama"  # Ollama 不校验密钥，但本项目要求非空才进 live
 LOCAL_MODEL = LOCAL_DEFAULT_MODELS[0]
@@ -335,7 +335,7 @@ def _apply() -> None:
         st.session_state.get(_WIDGET_MODEL) if pick == CUSTOM_OPTION else pick
     ) or ""
     vision = st.session_state.get(_WIDGET_VISION_PICK) or ""
-    provider_label = st.session_state.get(_WIDGET_SEARCH_PROVIDER) or SEARCH_LABELS["none"]
+    search_label = st.session_state.get(_WIDGET_SEARCH_PROVIDER) or SEARCH_LABELS["none"]
     endpoint = (st.session_state.get(_WIDGET_SEARCH_ENDPOINT) or "").strip()
     search_key = (st.session_state.get(_WIDGET_SEARCH_KEY) or "").strip()
 
@@ -347,7 +347,7 @@ def _apply() -> None:
     st.session_state[SESSION_MODEL] = model.strip()
     st.session_state[SESSION_PROVIDER] = _PROVIDER_BY_LABEL.get(provider_label, "auto")
     st.session_state[SESSION_VISION_MODEL] = "" if vision == FOLLOW_MODEL else vision.strip()
-    st.session_state[SESSION_SEARCH_PROVIDER] = _SEARCH_BY_LABEL.get(provider_label, "none")
+    st.session_state[SESSION_SEARCH_PROVIDER] = _SEARCH_BY_LABEL.get(search_label, "none")
     st.session_state[SESSION_SEARCH_ENDPOINT] = endpoint
     if search_key:
         st.session_state[SESSION_SEARCH_KEY] = search_key

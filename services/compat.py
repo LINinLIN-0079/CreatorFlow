@@ -19,7 +19,7 @@
   这类错误重试同一个请求一万次也一样，必须**改请求**再发。
 
 本文件只做纯函数：输入 dict / 文本，输出结构化判断。不碰 httpx、不读 Settings、
-不写日志——这样 `llm_client`、`llm_probe`、`vision_service` 三处可以共用同一套判断，
+不写日志——这样 `llm_client`、`llm_probe` 两处可以共用同一套判断，
 而各自的错误分类与重试策略仍由自己决定。
 """
 
@@ -56,7 +56,10 @@ ErrorKind = Literal[
 ]
 
 # 参数降级动作名。由调用方解释成具体改法（去掉哪个键 / 追加什么提示）。
-AdaptAction = Literal["response_format", "json_keyword", "temperature", "max_tokens", "top_p"]
+# 只保留"我们真的会发、也真的能改"的三个参数：
+# top_p 从来没进过请求体，把它列成可降级动作只会让 400 走进一个空分支
+# （降级前后 caps 相同），最后还是同一句报错——死动作，不如直接报清楚。
+AdaptAction = Literal["response_format", "json_keyword", "temperature", "max_tokens"]
 
 _QUOTA_RE = re.compile(
     r"余额|欠费|额度|充值|可用额度|quota|insufficient[_ ]?(quota|balance)|arrears|"
@@ -107,7 +110,6 @@ _PARAM_ACTIONS: tuple[tuple[re.Pattern[str], AdaptAction], ...] = (
     (re.compile(r"response[_ ]?format|json[_ ]?(object|schema)", re.IGNORECASE), "response_format"),
     (re.compile(r"temperature", re.IGNORECASE), "temperature"),
     (re.compile(r"max[_ ]?(completion[_ ]?)?tokens", re.IGNORECASE), "max_tokens"),
-    (re.compile(r"top[_ ]?p", re.IGNORECASE), "top_p"),
 )
 
 _TEXT_LIMIT = 600

@@ -18,24 +18,22 @@ from pathlib import Path
 
 import streamlit as st
 
+from config import settings as config_settings
 from config.settings import Settings
 from config.version import __version__
 from core.enums import EXPORT_LABEL, ExportFormat
-from services import credentials, preferences, review_service
-from ui import common, components, connection, runtime, security_panel
+from services import credentials, preferences, review_service, storage_service
+from ui import common, components, connection, flash, runtime, security_panel, worker
 from services.credentials import mask
-
-_SAVED_FLAG = "cf_pref_saved"
 
 
 def _flash_saved() -> None:
-    message = st.session_state.pop(_SAVED_FLAG, None)
-    if message:
-        st.success(message)
+    """兼容旧调用点：保存提示统一走 ui.flash。"""
+    flash.show()
 
 
 def _say_saved(message: str) -> None:
-    st.session_state[_SAVED_FLAG] = message
+    flash.put(message)
     st.rerun()
 
 
@@ -356,6 +354,28 @@ def _data_tab(repo, settings: Settings, data_dir: Path) -> None:
     )
 
     st.divider()
+    st.markdown("**存储位置**")
+    origin = "自定义" if settings.data_home is not None else "默认（程序目录下 data/）"
+    st.caption(
+        f"当前数据目录：`{settings.data_dir}`　·　{origin}。"
+        "数据库、偏好设置、导入的原件都在这里；"
+        f"导出文件在 `{settings.export_dir}`，日志在 `{settings.log_dir}`。"
+    )
+    if settings.data_home is not None:
+        st.caption(f"由 `{config_settings.home_file()}` 指定；删掉这个文件就回到默认目录。")
+    with st.form("cf_data_dir"):
+        target = st.text_input(
+            "新的数据目录",
+            value="",
+            placeholder=r"例如 D:\CreatorFlowData",
+            help="留空不提交。相对路径按程序目录解析；目录不存在会自动创建。",
+        )
+        copy_existing = st.checkbox("把现有数据复制过去（推荐）", value=True)
+        moved = st.form_submit_button("切换数据目录")
+    if moved:
+        _switch_data_dir(settings, target.strip(), copy_existing)
+
+    st.divider()
     st.markdown("**清空内容数据**")
     st.caption(
         "删除所有消息、候选、图谱与审核事件；**导出目录里的文件不会动**，"
@@ -367,9 +387,9 @@ def _data_tab(repo, settings: Settings, data_dir: Path) -> None:
             repo.delete_message(message.id)
         repo.clear_graph()
         repo.clear_events()
-        repo.clear_events()
         st.session_state.pop(runtime.SELECTED_MESSAGE, None)
-        st.warning("已清空。偏好设置保留。")
+        st.session_state.pop("cf_clear_confirm", None)
+        flash.put("已清空。偏好设置保留。", tone="warning")
         st.rerun()
 
     st.divider()
@@ -387,6 +407,38 @@ def _as_dict(prefs: preferences.Preferences) -> dict:
     from dataclasses import asdict
 
     return asdict(prefs)
+
+
+def _switch_data_dir(settings: Settings, raw: str, copy_existing: bool) -> None:
+    """换数据目录：先把旧数据复制过去，再写指针文件（顺序不能反）。"""
+    if not raw:
+        st.warning("先填一个目录。")
+        return
+    if worker.busy():
+        st.warning("有提取任务在跑，等它结束再换目录——否则正在写的那条会落在旧库里。")
+        return
+    target = Path(raw).expanduser()
+    if not target.is_absolute():
+        target = (Path(settings.root) / target).resolve()
+    current = Path(settings.data_dir).resolve()
+    if target == current:
+        st.info("这就是当前目录。")
+        return
+    try:
+        counts = (
+            storage_service.migrate_data(current, target, db_name=Path(settings.db_path).name)
+            if copy_existing
+            else {"uploads": 0}
+        )
+        config_settings.set_data_dir(target)
+    except Exception as exc:  # noqa: BLE001 - 任何失败都要如实显示，而不是白屏
+        st.error(f"切换失败：{exc}")
+        return
+    runtime.repo_for.clear()
+    st.session_state.pop(runtime.SELECTED_MESSAGE, None)
+    copied = f"，连同 {counts['uploads']} 个原件一起复制" if counts.get("uploads") else ""
+    flash.put(f"数据目录已切到 {target}{copied}。")
+    st.rerun()
 
 
 def render(settings: Settings, base: Settings | None = None) -> None:

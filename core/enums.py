@@ -67,6 +67,29 @@ ENTITY_LABEL: dict[EntityType, str] = {
     EntityType.other: "其他",
 }
 
+# ── 图谱只在六个"点样"的类型上建节点 ─────────────────────────────────────
+# 时间 / 数量 / 其他 是**属性**：它们对一条事实有意义，单独拿出来当节点只会把图撑成蜘蛛网。
+# 这几个取值仍然保留在枚举里，因为旧库里已经有这些行、并且抽取结果要能原样展示；
+# 只是在构图那一步被跳过（见 services/graph_service.py 的 _build_nodes）。
+GRAPH_ENTITY_TYPES: tuple[EntityType, ...] = (
+    EntityType.person,
+    EntityType.organization,
+    EntityType.place,
+    EntityType.event,
+    EntityType.concept,
+    EntityType.object,
+)
+ATTRIBUTE_ENTITY_TYPES: tuple[EntityType, ...] = (
+    EntityType.time,
+    EntityType.quantity,
+    EntityType.other,
+)
+
+
+def is_graph_type(etype: EntityType) -> bool:
+    """这一类实体要不要单独成点。"""
+    return etype in GRAPH_ENTITY_TYPES
+
 RELATION_LABEL: dict[RelationType, str] = {
     RelationType.part_of: "属于",
     RelationType.participates: "参与",
@@ -173,6 +196,7 @@ class EventAction(StrEnum):
     rejected = "rejected"
     merged = "merged"
     exported = "exported"
+    reset = "reset"
 
 
 class ActorType(StrEnum):

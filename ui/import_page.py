@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import date
 
 import streamlit as st
@@ -17,24 +18,20 @@ import streamlit as st
 from config.settings import Settings
 from config.version import __version__
 from core.enums import Channel, MessageStatus
-from services import extract_service, ingest_service, preferences, review_service
+from services import (
+    extract_service,
+    file_service,
+    ingest_service,
+    preferences,
+    review_service,
+    storage_service,
+    vision_service,
+)
 from services.errors import ServiceError
 from services.llm_client import LlmError
-from ui import common, components, runtime
+from ui import common, components, flash, runtime, worker
 
-_FLASH = "cf_import_flash"
-
-
-def _flash() -> None:
-    """把上一轮的成功提示补出来（rerun 会把当轮的 st.success 冲掉）。"""
-    message = st.session_state.pop(_FLASH, None)
-    if message:
-        st.success(message)
-
-
-def _say(message: str) -> None:
-    st.session_state[_FLASH] = message
-    st.rerun()
+_MSG_LIMIT = 50
 
 
 CHANNEL_ZH: dict[Channel, str] = {
@@ -50,6 +47,22 @@ STATUS_ZH: dict[MessageStatus, str] = {
     MessageStatus.extracted: "待审核",
     MessageStatus.reviewed: "已审核",
 }
+
+
+_FORM_KEYS: dict[str, tuple[str, ...]] = {
+    "cf_paste": ("cf_paste_text", "cf_paste_title", "cf_paste_sender", "cf_paste_date"),
+    "cf_batch": ("cf_batch_text", "cf_batch_sender_input"),
+}
+
+
+def _clear_form(form_key: str) -> None:
+    """导入成功后清空表单。
+
+    只在成功分支调用：失败时那段粘贴必须留在原地，否则用户重打一遍。
+    widget key 用 pop 删除是允许的（Streamlit 只禁止对已实例化的 key 赋值）。
+    """
+    for key in _FORM_KEYS[form_key]:
+        st.session_state.pop(key, None)
 
 
 def _readout(repo) -> list[tuple[str, str]]:
@@ -74,16 +87,19 @@ def _import_block(repo, settings: Settings) -> None:
         tab_paste, tab_batch = st.tabs(["粘贴一条", "批量粘贴"])
 
         with tab_paste:
-            with st.form("cf_paste", clear_on_submit=True):
+            # 不再用 clear_on_submit：校验失败时那几百字粘贴会被一起清掉，
+            # 而用户刚看到的是一条"导入失败"。改成成功后由代码显式清空。
+            with st.form("cf_paste"):
                 text = st.text_area(
                     "消息正文",
                     height=170,
+                    key="cf_paste_text",
                     placeholder="把一段聊天记录、邮件、会议纪要或笔记粘在这里……",
                 )
                 col_a, col_b = st.columns(2)
-                title = col_a.text_input("标题（可留空，自动取第一行）")
-                sender = col_b.text_input("发送者（可留空）")
-                sent = st.date_input("日期（可留空）", value=None)
+                title = col_a.text_input("标题（可留空，自动取第一行）", key="cf_paste_title")
+                sender = col_b.text_input("发送者（可留空）", key="cf_paste_sender")
+                sent = st.date_input("日期（可留空）", value=None, key="cf_paste_date")
                 submitted = st.form_submit_button("导入这条消息", type="primary")
             if submitted:
                 try:
@@ -103,13 +119,17 @@ def _import_block(repo, settings: Settings) -> None:
                     st.error(exc.message_zh)
                 else:
                     runtime.set_selected_message(message.id)
-                    _say(f"已导入：{message.title}")
+                    _clear_form("cf_paste")
+                    flash.put(f"已导入：{message.title}")
+                    st.rerun()
 
         with tab_batch:
             st.caption("每行一条消息。适合把导出的聊天记录、问卷短答一次搬进来。")
-            with st.form("cf_batch", clear_on_submit=True):
-                bulk = st.text_area("每行一条", height=170)
-                batch_sender = st.text_input("统一发送者（可留空）", key="cf_batch_sender")
+            with st.form("cf_batch"):
+                bulk = st.text_area("每行一条", height=170, key="cf_batch_text")
+                batch_sender = st.text_input(
+                    "统一发送者（可留空）", key="cf_batch_sender_input"
+                )
                 submitted = st.form_submit_button("批量导入")
             if submitted:
                 lines = ingest_service.split_lines(bulk)
@@ -130,14 +150,17 @@ def _import_block(repo, settings: Settings) -> None:
                         st.error(exc.message_zh)
                     else:
                         runtime.set_selected_message(messages[0].id)
-                        _say(f"已导入 {len(messages)} 条消息。")
+                        _clear_form("cf_batch")
+                        flash.put(f"已导入 {len(messages)} 条消息。")
+                        st.rerun()
 
         st.divider()
         st.markdown("**或上传文件**")
         st.caption(
             "支持：.txt/.log（整篇一条）、.md（剥掉 front matter）、"
             ".json/.jsonl/.ndjson（数组或每行一个对象）、.csv/.tsv（自动识别分隔符与正文列）、"
-            ".html（去标签取正文）。Excel/Word/PDF 请先另存为 CSV 或纯文本。"
+            ".html（去标签取正文）、.xlsx（工作表逐行读成文字）、.docx（段落与表格读成文字）、"
+            "图片 .png/.jpg/.webp（交给视觉模型转写成文字，需要配密钥）。"
         )
         uploads = st.file_uploader(
             "选择文件",
@@ -146,17 +169,24 @@ def _import_block(repo, settings: Settings) -> None:
                 "json", "jsonl", "ndjson",
                 "csv", "tsv",
                 "html", "htm",
+                "xlsx", "docx",
+                "png", "jpg", "jpeg", "webp",
             ],
             accept_multiple_files=True,
         )
         if st.button("导入文件", disabled=not uploads):
             drafts: list[ingest_service.Draft] = []
+            originals: list[tuple[object, int]] = []
             failures: list[str] = []
-            for upload in uploads or []:
-                try:
-                    drafts.extend(ingest_service.parse_upload(upload.name, upload.getvalue()))
-                except ServiceError as exc:
-                    failures.append(f"{upload.name}：{exc.message_zh}")
+            with st.spinner("正在读文件……（图片要过一次视觉模型，会慢几秒）"):
+                for upload in uploads or []:
+                    try:
+                        parsed = _drafts_from_upload(upload, settings)
+                    except ServiceError as exc:
+                        failures.append(f"{upload.name}：{exc.message_zh}")
+                        continue
+                    drafts.extend(parsed)
+                    originals.append((upload, len(parsed)))
             if failures:
                 for line in failures:
                     st.error(line)
@@ -166,8 +196,17 @@ def _import_block(repo, settings: Settings) -> None:
                 except ServiceError as exc:
                     st.error(exc.message_zh)
                 else:
+                    saved, store_failed = _store_originals(repo, settings, messages, originals)
                     runtime.set_selected_message(messages[0].id)
-                    _say(f"已从文件导入 {len(messages)} 条消息。")
+                    note = f"，原件另存了 {saved} 份" if saved else ""
+                    flash.put(f"已从文件导入 {len(messages)} 条消息{note}。")
+                    if store_failed:
+                        flash.put(
+                            f"{len(store_failed)} 个原件没能存下（{ '、'.join(store_failed) }），"
+                            "消息本身已经导入，可以继续用。",
+                            tone="warning",
+                        )
+                    st.rerun()
 
     with right:
         with components.plate("A", "没有素材？用示例走一遍", "三条虚构消息"):
@@ -178,7 +217,8 @@ def _import_block(repo, settings: Settings) -> None:
             if st.button("载入三条示例消息", use_container_width=True):
                 added = runtime.load_demo(repo)
                 if added:
-                    _say(f"已载入 {added} 条示例消息。")
+                    flash.put(f"已载入 {added} 条示例消息。")
+                    st.rerun()
                 else:
                     st.info("示例已经在库里了。")
 
@@ -187,6 +227,57 @@ def _import_block(repo, settings: Settings) -> None:
             st.caption(f"模型：`{settings.model}`")
             if settings.effective_mode == "mock":
                 st.caption("离线演示模式用规则抽取，只用于走通流程；真实效果请配密钥。")
+
+
+def _drafts_from_upload(upload, settings: Settings) -> list[ingest_service.Draft]:
+    """按文件类型分流：表格/文档本地解析，图片先过一次视觉模型，其余走文本解析。"""
+    name = upload.name
+    data = upload.getvalue()
+    if file_service.is_office(name):
+        document = file_service.read_document(name, data)
+        return [
+            ingest_service.Draft(
+                text=document.text,
+                title=name,
+                channel=Channel.file,
+                note=f"{document.note}：{name}",
+            )
+        ]
+    if file_service.is_image(name):
+        text = vision_service.describe_image(settings, name, data)
+        model = settings.effective_vision_model or settings.model
+        return [
+            ingest_service.Draft(
+                text=text,
+                title=f"图片识别：{name}",
+                channel=Channel.file,
+                note=f"由图片识别（{model}）：{name}",
+            )
+        ]
+    return ingest_service.parse_upload(name, data)
+
+
+def _store_originals(repo, settings: Settings, messages, originals) -> tuple[int, list[str]]:
+    """把这一批上传的原件各存一份，挂到该文件产生的第一条消息上。
+
+    导入已经成功，所以这里失败只报告、不回滚——文字进库了就是进库了，
+    因为一个附件没存下就把消息删掉，比不存附件更糟。
+    """
+    saved = 0
+    failed: list[str] = []
+    offset = 0
+    for upload, count in originals:
+        if count > 0 and offset < len(messages):
+            try:
+                storage_service.store_original(
+                    repo, settings, upload.name, upload.getvalue(), messages[offset].id
+                )
+            except (OSError, ValueError):
+                failed.append(upload.name)
+            else:
+                saved += 1
+        offset += count
+    return saved, failed
 
 
 def _as_datetime(value: object):
@@ -199,7 +290,7 @@ def _as_datetime(value: object):
 
 def _messages_block(repo, settings: Settings) -> None:
     components.section("02", "消息与提取", "选一条，看原文，跑提取")
-    messages = repo.list_messages()
+    messages = repo.list_messages(limit=_MSG_LIMIT)
     if not messages:
         components.empty("还没有消息", "在上面粘一段，或者载入示例。")
         return
@@ -230,6 +321,11 @@ def _messages_block(repo, settings: Settings) -> None:
     with st.expander("查看原文", expanded=False):
         st.text(message.raw_text if len(message.raw_text) <= 4000 else message.raw_text[:4000] + "…")
 
+    attachments = repo.list_attachments(message.id)
+    if attachments:
+        names = "、".join(f"{item.filename}（{item.size_label}）" for item in attachments)
+        st.caption(f"原件：{names}　·　存在 {settings.data_dir / 'uploads'}")
+
     latest = repo.latest_extraction(message.id)
     summary = progress.get(message.id)
     if summary and latest and latest.status == "ok":
@@ -238,33 +334,54 @@ def _messages_block(repo, settings: Settings) -> None:
             f"　·　待审 {summary.get('pending', 0)} 条"
         )
 
+    running = worker.busy()
     action_cols = st.columns([2, 2, 3])
-    if action_cols[0].button("AI 提取这条", type="primary", use_container_width=True):
-        _run_extract(repo, [message], settings)
-    if action_cols[1].button("提取全部待提取", use_container_width=True):
+    if action_cols[0].button(
+        "AI 提取这条", type="primary", use_container_width=True, disabled=running
+    ):
+        _start_extract([message], repo, settings)
+    if action_cols[1].button("提取全部待提取", use_container_width=True, disabled=running):
         pending = [item for item in messages if item.status is MessageStatus.imported]
         if not pending:
             st.info("没有待提取的消息（已提取过的不会重复跑，想重跑请用单个提取）。")
         else:
-            _run_extract(repo, pending, settings)
+            _start_extract(pending, repo, settings)
     if action_cols[2].button("删除这条消息", use_container_width=True):
-        repo.delete_message(message.id)
+        removed = repo.delete_message(message.id)
         st.session_state.pop(runtime.SELECTED_MESSAGE, None)
-        st.warning("已删除。它带来的候选条目与问题清单一并删掉了。")
+        detail = f"，图谱里同时清掉 {removed} 个节点" if removed else ""
+        flash.put(f"已删除。候选条目、问题清单和图谱痕迹一并删掉了{detail}。", tone="warning")
         st.rerun()
+
+    _job_panel()
 
     _show_extraction(repo, message)
 
 
-def _run_extract(repo, messages, settings) -> None:
+def _start_extract(messages, repo, settings: Settings) -> None:
+    """把提取交给后台线程：进度能动、能按「停止」。"""
+    if worker.busy():
+        st.info("上一条提取还没结束，等它跑完或按「停止」。")
+        return
+    worker.start("AI 提取", lambda job: _extract_task(job, repo, messages, settings))
+    st.rerun()
+
+
+def _extract_task(job: dict, repo, messages, settings: Settings) -> dict:
+    """在后台线程里跑。只写 job dict，不碰任何 st.*。"""
     from ui.runtime import get_llm  # 局部导入：避免 UI 顶层依赖客户端
 
     prefs = preferences.load(settings.db_path.parent)
     llm = get_llm(settings)
-    bar = st.progress(0.0)
+    job["total"] = len(messages)
 
     def on_progress(index: int, total: int, message) -> None:
-        bar.progress(index / total)
+        job["done"] = index
+        job["total"] = total
+        job["note"] = message.title
+
+    def should_stop() -> bool:
+        return bool(job["cancel"].is_set())
 
     results, failures = extract_service.extract_many(
         repo,
@@ -273,16 +390,58 @@ def _run_extract(repo, messages, settings) -> None:
         max_entities=prefs.max_entities,
         strict_quotes=prefs.strict_quotes,
         on_progress=on_progress,
+        should_stop=should_stop,
     )
-    bar.empty()
-    if results:
-        total_entities = sum(len(item.entities) for item in results)
-        total_relations = sum(len(item.relations) for item in results)
-        st.success(
-            f"完成 {len(results)} 条：抽出 {total_entities} 个实体、{total_relations} 条关系。"
+    return {"results": results, "failures": failures}
+
+
+def _job_panel() -> None:
+    """后台任务的进度与收尾。有任务在跑时每轮重跑一次读进度。"""
+    job = worker.current()
+    if job is None:
+        return
+    if job["status"] in {"running", "cancelling"}:
+        total = int(job.get("total") or 0)
+        done = int(job.get("done") or 0)
+        label = f"{job['label']}：{done}/{total}" if total else f"{job['label']}：正在等模型"
+        if job.get("note"):
+            label += f"　·　{job['note']}"
+        bar = st.progress(min(1.0, done / total) if total else 0.0, text=label)
+        cols = st.columns([1, 4])
+        if job["status"] == "running" and cols[0].button("停止", key="cf_job_stop"):
+            worker.cancel(job)
+            st.rerun()
+        cols[1].caption(
+            f"已用 {worker.elapsed(job):.0f} 秒。停止在两条消息之间生效，"
+            "已经发出去的那一次请求会跑完。"
         )
-    for message, reason in failures:
-        st.error(f"「{message.title}」提取失败：{reason}")
+        del bar
+        time.sleep(worker.POLL_SECONDS)
+        st.rerun()
+
+    finished = worker.finish()
+    if finished is None:
+        return
+    status = finished["status"]
+    if status == "cancelled":
+        flash.put(
+            f"已停止：完成 {finished.get('done', 0)}/{finished.get('total', 0)} 条，剩下的没有跑。",
+            tone="warning",
+        )
+    elif status == "failed":
+        flash.put(f"{finished['label']}失败：{finished['error']}", tone="error")
+    else:
+        result = finished.get("result") or {}
+        results = result.get("results") or []
+        failures = result.get("failures") or []
+        if results:
+            entities = sum(len(item.entities) for item in results)
+            relations = sum(len(item.relations) for item in results)
+            flash.put(f"完成 {len(results)} 条：抽出 {entities} 个实体、{relations} 条关系。")
+        for message, reason in failures:
+            flash.put(f"「{message.title}」提取失败：{reason}", tone="error")
+        if not results and not failures:
+            flash.put("没有可提取的消息。", tone="info")
     st.rerun()
 
 
@@ -376,7 +535,7 @@ def render(settings: Settings) -> None:
         page_key="import",
     )
     common.mode_banner(settings)
-    _flash()
+    flash.show()
 
     if repo.count_messages() == 0:
         components.guide_steps(current=1, done=0)

@@ -9,9 +9,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 from core.enums import (
     Channel,
     EntityType,
+    EventAction,
     ExportFormat,
     MessageStatus,
     RelationType,
@@ -49,6 +52,7 @@ def test_enum_values_match_schema():
     assert _check_values("export_record", "export_format") == {
         item.value for item in ExportFormat
     }
+    assert _check_values("review_event", "action") == {item.value for item in EventAction}
 
 
 def test_message_roundtrip(repo, sample_message):
@@ -78,7 +82,27 @@ def test_delete_message_cascades_candidates(repo, sample_message, llm):
     assert repo.list_issues(sample_message.id) == []
 
 
-def test_schema_version_is_one(repo):
+def test_schema_version_matches_code(repo):
     with database.read_conn(repo.db_path) as conn:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    assert version == database.SCHEMA_VERSION == 1
+    assert version == database.SCHEMA_VERSION == 3
+
+
+def test_old_database_is_upgraded_in_place(tmp_path):
+    """版本 1 的库（没有 attachment 表）打开后应该被补齐，而不是报"结构不完整"。"""
+    db_path = tmp_path / "old.db"
+    database.init_db(db_path)
+    with database.write_tx(db_path) as conn:
+        conn.execute("DROP TABLE attachment")
+        conn.execute("PRAGMA user_version = 1")
+    assert database.init_db(db_path) == database.SCHEMA_VERSION
+    with database.read_conn(db_path) as conn:
+        assert "attachment" in database.table_names(conn)
+
+
+def test_missing_schema_file_fails_loudly(tmp_path, monkeypatch):
+    from storage import database
+
+    monkeypatch.setattr(database, "SCHEMA_PATH", tmp_path / "nope.sql")
+    with pytest.raises(RuntimeError, match="建库脚本不见了"):
+        database.init_db(tmp_path / "quiet.db")
